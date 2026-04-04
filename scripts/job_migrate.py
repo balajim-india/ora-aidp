@@ -280,40 +280,40 @@ async def _inline_child_notebook(
 
     Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N, "error": "..."}
     """
-    # Read the child notebook - try migrated version first, then original
-    child_nb = None
-    child_source_path = child_path
+    # Read the child notebook cells.
+    # First get the count, then read each cell individually to avoid
+    # large JSON serialization through the AIDP output wrapper.
+    from context_tools import _unwrap_aidp_text
 
-    # Try reading from AIDP filesystem (via session)
-    read_result = await session.execute(f"""
+    # Step 1: Get cell count
+    safe_path = child_path.replace("'", "\\'")
+    count_result = await session.execute(f"""
 import json, os
-path = "{child_path}"
-if not path.endswith(".ipynb"):
-    path += ".ipynb"
+path = '{safe_path}'
+if not path.endswith('.ipynb'):
+    path += '.ipynb'
 if os.path.exists(path):
     with open(path) as f:
         nb = json.load(f)
-    cells = []
-    for cell in nb.get("cells", []):
-        if cell.get("cell_type") == "code":
-            src = "".join(cell.get("source", []))
-            if src.strip():
-                cells.append(src)
-    print(json.dumps({{"path": path, "count": len(cells), "cells": cells}}))
+    code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    print(json.dumps({{'count': len(code_cells), 'indices': code_cells}}))
 else:
-    print(json.dumps({{"error": f"File not found: {{path}}"}}))
+    print(json.dumps({{'error': 'not_found'}}))
 """, timeout=30)
+    count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
 
-    from context_tools import _unwrap_aidp_text
-    child_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
     try:
-        child_data = json.loads(child_output)
+        count_data = json.loads(count_output)
     except:
-        return {"status": "error", "error": f"Failed to read child notebook: {child_output[:200]}"}
+        # Fallback: try downloading via AIDP API
+        count_data = {"error": "parse_failed"}
 
-    if child_data.get("error"):
+    if count_data.get("error"):
         # Try downloading from AIDP API
-        content = download_notebook(child_path.replace("/Workspace/", "").replace(MIGRATED_BASE + "/", ""))
+        nb_rel = child_path.replace("/Workspace/", "")
+        if MIGRATED_BASE.startswith("/Workspace"):
+            nb_rel = child_path.replace(MIGRATED_BASE + "/", "")
+        content = download_notebook(nb_rel)
         if content:
             try:
                 nb = json.loads(content)
@@ -323,13 +323,25 @@ else:
                         src = "".join(cell.get("source", []))
                         if src.strip():
                             child_cells.append(src)
-                child_data = {"path": child_path, "count": len(child_cells), "cells": child_cells}
             except:
-                return {"status": "error", "error": f"Child notebook not found: {child_path}"}
+                return {"status": "error", "error": f"Child notebook parse failed: {child_path}"}
         else:
             return {"status": "error", "error": f"Child notebook not found: {child_path}"}
-
-    child_cells = child_data.get("cells", [])
+    else:
+        # Step 2: Read each cell individually
+        cell_indices = count_data.get("indices", [])
+        child_cells = []
+        for idx in cell_indices:
+            cell_result = await session.execute(f"""
+import json
+with open('{safe_path}') as f:
+    nb = json.load(f)
+src = ''.join(nb['cells'][{idx}].get('source', []))
+print(src)
+""", timeout=30)
+            cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
+            if cell_src.strip():
+                child_cells.append(cell_src)
     log.log(f"    [child] {child_path}: {len(child_cells)} code cells")
 
     cells_ok = 0
