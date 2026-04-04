@@ -508,7 +508,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
                                     if src.strip():
                                         code_parts.append(src)
                             full_src = "\n\n# ---\n\n".join(code_parts)
-                            return full_src[:5000] if len(full_src) > 5000 else full_src
+                            return full_src[:50000] if len(full_src) > 50000 else full_src
             return f"Notebook not found: {path}"
         except Exception as e:
             return f"Error reading notebook: {str(e)[:300]}"
@@ -588,11 +588,11 @@ def _extract_output(result: dict) -> str:
         half = len(text) // 2
         if text[:half] == text[half:]:
             text = text[:half]
-    return text[:3000] if text else "(no output)"
+    return text[:50000] if text else "(no output)"
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 64000, max_tool_rounds: int = 10,
+                                max_tokens: int = 64000, max_tool_rounds: int = 30,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.6 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
