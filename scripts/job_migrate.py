@@ -325,17 +325,17 @@ async def process_notebook(
         total_tokens += usage["input"] + usage["output"]
         log.log(f"Analysis complete ({usage['input']+usage['output']} tokens)")
 
-        # ── Step 2: Inject parameters ──
-        if parameters:
-            params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
-            await session.execute(params_code, timeout=30)
+        # ── Step 2: Inject parameters + bootstrap (only if executing) ──
+        if run_all:
+            if parameters:
+                params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
+                await session.execute(params_code, timeout=30)
+            bootstrap = "from aidp_compat import dbutils, display, displayHTML, sql, translate_path"
+            await session.execute(bootstrap, timeout=30)
 
-        # ── Step 3: Bootstrap aidp_compat ──
-        bootstrap = "from aidp_compat import dbutils, display, displayHTML, sql, translate_path"
-        await session.execute(bootstrap, timeout=30)
-
-        # ── Step 4: Cell-by-cell migrate + execute + fix ──
-        log.log(f"Processing {total_cells} cells ({code_cells} code to migrate+execute)...")
+        # ── Step 3: Cell-by-cell migrate (+ execute + fix if run_all) ──
+        mode = "migrate+execute" if run_all else "migrate-only"
+        log.log(f"Processing {total_cells} cells ({code_cells} code to {mode})...")
         cell_results = []
         executed_code = []
         migrated_cells = []
@@ -425,6 +425,13 @@ async def process_notebook(
             migrated_cell["source"] = [migrated_code]
             migrated_cell["outputs"] = []
             migrated_cells.append(migrated_cell)
+
+            # ── Code-only mode (deps): skip execution, just save migrated code ──
+            if not run_all:
+                cell_results.append({"cell": i, "status": "migrated", "code": migrated_code[:2000]})
+                cells_ok += 1
+                log.log(f"Cell {i}/{total_cells}: MIGRATED (code-only, no execution)")
+                continue
 
             # ── Execute + Verify + Fix loop (up to 10 attempts) ──
             MAX_CELL_RETRIES = 10
@@ -997,16 +1004,17 @@ else:
             if not dep_path.startswith("/Workspace/"):
                 dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
 
-    # Now migrate this notebook
+    # Now migrate this notebook - deps are code-only (no execution)
+    # They'll be executed in the parent's namespace via dbutils.notebook.run()
     result = await process_notebook(
         normalized, session, job_name, f"dep_{os.path.basename(normalized)}",
-        parameters={}, run_all=True, session_pool=None,
+        parameters={}, run_all=False, session_pool=None,
         dep_path_map=dep_path_map,
     )
 
     if result.get("status") in ("PASS", "PARTIAL"):
         _migration_cache[normalized] = migrated_path
-        print(f"{indent}[dep] Migrated OK: {normalized} -> {migrated_path}")
+        print(f"{indent}[dep] Migrated OK (code-only): {normalized} -> {migrated_path}")
         return migrated_path
     else:
         print(f"{indent}[dep] MIGRATION FAILED: {normalized}")
