@@ -779,30 +779,63 @@ def _extract_code_from_response(resp: str) -> str:
     # Look for the first line that looks like Python code
     lines = resp.split("\n")
     code_start = 0
+
+    # Patterns that indicate prose/explanation (NOT Python code)
+    prose_starters = (
+        "The ", "This ", "I ", "Note", "Here", "We ", "Since ", "Good", "Now ",
+        "Let ", "First", "OK", "Alright", "Sure", "Based ", "After ", "Looking ",
+        "To ", "In ", "However", "But ", "Also", "So ", "My ", "Actually",
+    )
+
     for i, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
             continue
+
         # Check if this line looks like Python code
         if any(stripped.startswith(kw) for kw in [
             "import ", "from ", "def ", "class ", "if ", "for ", "while ", "try:",
             "with ", "return ", "raise ", "yield ", "async ", "await ",
-            "#", "spark.", "dbutils.", "display(", "sql(",
-        ]) or "=" in stripped and not stripped.endswith(".") and ":" not in stripped.split("=")[0]:
+            "#", "spark.", "dbutils.", "display(", "sql(", "print(",
+        ]) or ("=" in stripped and not stripped.endswith(".")
+               and ":" not in stripped.split("=")[0]
+               and not stripped[0].isdigit()
+               and not any(stripped.startswith(p) for p in prose_starters)):
             code_start = i
             break
-        # If line contains markdown-like content, it's explanation
-        if stripped.startswith(("The ", "This ", "I ", "Note", "Here", "We ", "Since ")):
+
+        # Prose indicators - skip these lines
+        if stripped.startswith(prose_starters):
             continue
-        # If line starts with backtick, it's inline code reference
         if stripped.startswith("`"):
             continue
+        # Numbered list items (1. 2. etc)
+        if stripped[0].isdigit() and ("." in stripped[:3] or ")" in stripped[:3]):
+            continue
+        # Bullet points
+        if stripped.startswith(("- ", "* ", "• ")):
+            continue
+
         # Otherwise assume it's code
         code_start = i
         break
 
     if code_start > 0:
         resp = "\n".join(lines[code_start:]).strip()
+
+    # Also strip trailing prose after the last line of code
+    lines = resp.split("\n")
+    code_end = len(lines)
+    for i in range(len(lines) - 1, -1, -1):
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+        if stripped.startswith(prose_starters) or (stripped[0].isdigit() and "." in stripped[:3]):
+            code_end = i
+            continue
+        break
+    if code_end < len(lines):
+        resp = "\n".join(lines[:code_end]).strip()
 
     return resp
 
