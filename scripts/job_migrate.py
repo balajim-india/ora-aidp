@@ -930,16 +930,34 @@ async def ensure_migrated(
         print(f"{indent}[dep] Already migrated: {normalized}")
         return _migration_cache[normalized]
 
-    # Check if already on workspace from a previous run
+    # Check if already on workspace from a previous run (validate it's valid JSON)
     check_path = migrated_path
     try:
         check_result = await session.execute(
-            f"import os; print(os.path.exists('{check_path}'))", timeout=10)
+            f"""
+import os, json
+p = '{check_path}'
+if os.path.exists(p):
+    try:
+        with open(p) as _f:
+            nb = json.load(_f)
+        if nb.get('cells') and len(nb['cells']) > 0:
+            print('VALID')
+        else:
+            print('EMPTY')
+    except:
+        print('CORRUPT')
+else:
+    print('MISSING')
+""", timeout=15)
         check_output = format_outputs(check_result.get("outputs", []))
-        if "True" in check_output:
+        if "VALID" in check_output:
             print(f"{indent}[dep] Found existing migration: {check_path}")
             _migration_cache[normalized] = check_path
             return check_path
+        elif "CORRUPT" in check_output or "EMPTY" in check_output:
+            print(f"{indent}[dep] Found CORRUPT migration, will re-migrate: {check_path}")
+            await session.execute(f"import os; os.remove('{check_path}')", timeout=10)
     except:
         pass
 
