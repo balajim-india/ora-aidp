@@ -424,11 +424,13 @@ print(src)
             if attempt < MAX_CHILD_RETRIES - 1:
                 log.log(f"    [child] Cell {ci}: FAIL (attempt {attempt+1}): {output[:150]}")
                 try:
+                    bucket_ctx = get_bucket_mapping_context()
                     fix_context = f"{bucket_ctx[:3000]}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available."
                     current_code = await call_fix(current_code, output[:5000], [], attempt + 1,
                                                   extra_context=fix_context, session=session, log_fn=log.log)
-                except:
-                    break
+                except Exception as fix_err:
+                    log.log(f"    [child] Cell {ci}: fix call failed: {str(fix_err)[:150]}")
+                    continue  # retry with same code rather than giving up
             else:
                 log.log(f"    [child] Cell {ci}: FAILED after {MAX_CHILD_RETRIES} attempts")
                 return {"status": "error", "error": f"Child cell {ci} failed: {output[:200]}",
@@ -641,6 +643,8 @@ async def process_notebook(
                         cell_results.append({"cell": i, "status": "error", "code": migrated_code, "child": child_path,
                                             "child_error": child_result.get("error", "")})
                         log.log(f"Cell {i}/{total_cells}: CHILD FAILED: {child_result.get('error', '')[:150]}")
+                        # Stop parent - namespace is incomplete without the child
+                        job_should_stop = True
                     continue
                 else:
                     # Code-only: just convert to notebook.run reference
