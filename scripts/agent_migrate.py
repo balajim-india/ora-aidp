@@ -436,7 +436,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
         code = tool_input.get("code", "")
         if session:
             try:
-                result = await session.execute(code, timeout=30)
+                result = await session.execute(code, timeout=120)
                 return _extract_output(result)
             except Exception as e:
                 return f"Execution error: {str(e)[:300]}"
@@ -449,7 +449,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
             try:
                 result = await session.execute(
                     f"spark.sql('DESCRIBE TABLE {table_name}').show(100, truncate=False)",
-                    timeout=30)
+                    timeout=120)
                 return _extract_output(result)
             except Exception as e:
                 return f"Error describing {table_name}: {str(e)[:300]}"
@@ -463,11 +463,11 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
                 if schema:
                     result = await session.execute(
                         f"for t in spark.sql('SHOW TABLES IN {schema}').collect()[:50]: print(f'{{t.tableName}}')",
-                        timeout=30)
+                        timeout=120)
                 else:
                     result = await session.execute(
                         "for s in spark.sql('SHOW SCHEMAS').collect()[:50]: print(f'{s[0]}')",
-                        timeout=30)
+                        timeout=120)
                 return _extract_output(result)
             except Exception as e:
                 return f"Error listing: {str(e)[:300]}"

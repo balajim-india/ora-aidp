@@ -135,7 +135,7 @@ async def get_table_schema(session, table_name: str) -> str:
     from aidp_executor import format_outputs
     result = await session.execute(
         f"spark.sql('DESCRIBE TABLE {table_name}').show(100, truncate=False)",
-        timeout=30
+        timeout=120
     )
     return format_outputs(result.get("outputs", []))
 
@@ -569,7 +569,7 @@ result = explore_path('{safe_path}')
 print(json.dumps(result))
 '''
 
-    exec_result = await session.execute(code, timeout=30)
+    exec_result = await session.execute(code, timeout=120)
     output = format_outputs(exec_result.get("outputs", []))
     # AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"text"}]
     output = _unwrap_aidp_text(output)
