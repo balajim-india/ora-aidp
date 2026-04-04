@@ -1,0 +1,40 @@
+"""
+AIDP Compatibility Layer for Databricks
+=========================================
+Complete drop-in replacement for Databricks-specific APIs on OCI AIDP (Spark 3.5).
+
+Provides:
+- dbutils.fs       -> OCI Object Storage / HDFS operations
+- dbutils.secrets  -> OCI Vault secrets
+- dbutils.widgets  -> Environment variables / notebook parameters
+- dbutils.notebook -> Notebook orchestration
+- dbutils.jobs     -> Job parameters via environment variables
+- display()        -> DataFrame/visualization display
+- sql()            -> %sql magic replacement
+- translate_path() -> DBFS/S3/mount path translation to OCI
+
+Usage in migrated notebooks:
+    # Full import (recommended at top of every migrated notebook)
+    from aidp_compat import dbutils, display, displayHTML, sql, translate_path
+
+    # The above makes these globally available, matching Databricks behavior
+"""
+
+from aidp_compat.dbutils_shim import DBUtils
+from aidp_compat.display import display, displayHTML
+from aidp_compat.sql_magic import sql
+from aidp_compat.path_translator import translate_path, PathTranslator
+
+# Global dbutils instance - mimics Databricks behavior
+dbutils = DBUtils()
+
+__version__ = "0.3.0"
+__all__ = [
+    "dbutils",
+    "DBUtils",
+    "display",
+    "displayHTML",
+    "sql",
+    "translate_path",
+    "PathTranslator",
+]

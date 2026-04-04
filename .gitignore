@@ -1,0 +1,53 @@
+# Notebooks - customer data
+*.ipynb
+notebooks/
+migrated/
+
+# Customer data and reports
+reports/deep_analysis/
+reports/*.json
+reports/*.csv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+*.egg
+
+# Environment / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OCI config (contains credentials)
+.oci/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# JARs (large binaries)
+jars/
+*.jar
+
+# Temp files
+*.tmp
+*.log
+/tmp/
+
+# Migration dependencies (downloaded notebooks)
+migration-dependencies/
+
+# Tools output
+tools/

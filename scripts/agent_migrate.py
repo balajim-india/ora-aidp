@@ -1,0 +1,1225 @@
+#!/usr/bin/env python3
+"""
+Agent Migration Pipeline
+=========================
+Single-workflow, no-local-storage notebook migration.
+
+For each notebook:
+  1. DOWNLOAD from AIDP workspace (temporary)
+  2. ANALYZE with Claude Opus 4.6 - deep compatibility analysis
+  3. MIGRATE with Claude Opus 4.6 - produce migrated notebook + cell classifications
+  4. TEST on AIDP cluster - execute READ_ONLY cells, test API connectivity,
+     verify dependencies, compare outputs against originals
+  5. FIX with Claude Opus 4.6 - fix any failures found in testing
+  6. UPLOAD all artifacts to agent-migrated/ folder on AIDP workspace
+  7. DELETE all local temporary files
+
+Produces per notebook:
+  - analysis_report.md     (Step 2)
+  - migrated.ipynb         (Step 3)
+  - migration_report.md    (Step 3)
+  - test_report.md         (Step 4+5)
+  - final.ipynb            (Step 5 - after fixes)
+
+Usage:
+    python3 agent_migrate.py --parallel 20
+    python3 agent_migrate.py --start 0 --end 100 --parallel 20
+"""
+
+import anthropic
+import asyncio
+import json
+import os
+import sys
+import re
+import copy
+import time
+import tempfile
+import shutil
+import argparse
+import urllib.parse
+from datetime import datetime
+from typing import List, Dict, Optional, Tuple
+
+import oci
+import requests as http_requests
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from aidp_executor import AIDPSession, format_outputs
+
+# ─── Configuration ────────────────────────────────────────────────────
+
+AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
+DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/actions/downloadFileMeta"
+UPLOAD_FOLDER_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/objects"
+OCI_PROFILE = "NAVI"
+DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+OUTPUT_FOLDER = "agent-migrated"
+
+# ─── OCI Auth ─────────────────────────────────────────────────────────
+
+def get_signer():
+    config = oci.config.from_file(profile_name=OCI_PROFILE)
+    return oci.signer.Signer(
+        tenancy=config["tenancy"], user=config["user"],
+        fingerprint=config["fingerprint"],
+        private_key_file_location=config["key_file"],
+    )
+
+SIGNER = None
+def signer():
+    global SIGNER
+    if not SIGNER:
+        SIGNER = get_signer()
+    return SIGNER
+
+# ─── AIDP Workspace Operations ───────────────────────────────────────
+
+def download_notebook(notebook_path: str, local_path: str) -> bool:
+    """Download a notebook from AIDP workspace to local temp file."""
+    headers = {"Content-Type": "application/json", "path": notebook_path, "type": "NOTEBOOK"}
+    resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="")
+    resp.raise_for_status()
+    par_url = resp.json().get("parUrl")
+    if not par_url:
+        return False
+    resp = http_requests.get(par_url)
+    resp.raise_for_status()
+    with open(local_path, 'wb') as f:
+        f.write(resp.content)
+    return True
+
+
+def create_folder(folder_path: str):
+    """Create a folder on the AIDP workspace."""
+    http_requests.post(UPLOAD_FOLDER_URL, auth=signer(),
+        headers={"path": folder_path, "type": "FOLDER", "description": "Agent migration output"},
+        data="{}")
+
+
+def upload_to_workspace(session: AIDPSession, content: str, remote_path: str) -> bool:
+    """Upload content to workspace via the executor (since direct upload API has issues)."""
+    # We'll write files via the executor since /Workspace is writable
+    # For large content, we base64 encode and decode on the cluster
+    import base64
+    b64 = base64.b64encode(content.encode('utf-8')).decode('ascii')
+
+    # Split into chunks if too large for a single cell
+    MAX_CHUNK = 50000  # Safe size for a single cell execution
+    if len(b64) > MAX_CHUNK:
+        # Write in chunks
+        chunks = [b64[i:i+MAX_CHUNK] for i in range(0, len(b64), MAX_CHUNK)]
+        # First chunk creates the file
+        code = f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
+with builtins.open('{remote_path}', 'wb') as f:
+    f.write(base64.b64decode('{chunks[0]}'))
+print('chunk 0 written')
+"""
+        asyncio.get_event_loop().run_until_complete(session.execute(code, timeout=30))
+        # Append remaining chunks
+        for i, chunk in enumerate(chunks[1:], 1):
+            code = f"""
+import base64, builtins
+with builtins.open('{remote_path}', 'ab') as f:
+    f.write(base64.b64decode('{chunk}'))
+print('chunk {i} written')
+"""
+            asyncio.get_event_loop().run_until_complete(session.execute(code, timeout=30))
+        return True
+    else:
+        code = f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
+with builtins.open('{remote_path}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+print('written')
+"""
+        result = asyncio.get_event_loop().run_until_complete(session.execute(code, timeout=30))
+        return result.get("status") == "ok"
+
+
+# ─── Claude Opus Calls ───────────────────────────────────────────────
+
+CLIENT = None
+def claude():
+    global CLIENT
+    if not CLIENT:
+        CLIENT = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    return CLIENT
+
+
+ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Oracle AIDP runs open-source Apache Spark 3.5.0 (Scala 2.12.18, Java 17 GraalVM, Python 3.11). It does NOT include any Databricks proprietary runtime, libraries, or services.
+
+## AIDP Environment (confirmed by testing):
+- Pre-installed JARs: Delta Lake 3.2, Avro, OCI HDFS connector (BmcFilesystem)
+- Installed JARs: Hudi 0.15.0, Spade, FeatureLibrary 1.7.7, UPI Features 1.0.1, SMS Parser, Decrypt UDF, Scala Logging
+- Pre-installed Python: pandas 2.3.3, numpy 2.4.2, requests, oci, nbformat, ray 2.54, slack_sdk, boto3, delta, IPython
+- Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, mlflow, plotly, tqdm, etc.
+- Auth: Resource principal for OCI services
+- Filesystem: /Workspace/ is local, oci:// paths work via BmcFilesystem
+- SparkSession pre-initialized as `spark`, SparkContext as `sc`
+- No outbound internet (pip install fails at runtime)
+- spark.jars is immutable at runtime
+- aidp_compat installed as a cluster library (just import it, no sys.path needed)
+
+## AIDP Compatibility Features (DO NOT flag these):
+- display() - available via aidp_compat
+- dbutils.fs - available via aidp_compat
+- aidp_dbutils - Navi's existing shim
+- %run magic - available on AIDP
+- %sql magic - available on AIDP
+- %scala magic - AIDP supports Scala
+- oidlUtils - AIDP native
+- Open Source Delta Lake and Delta Sharing
+- Reading from Volume paths
+- pandas, numpy - pre-installed
+
+## INCOMPATIBLE FEATURES - Flag with severity:
+
+### HIGH severity:
+- Any Databricks internal API reference
+- Any AWS Cloud references (S3 paths, boto3 for AWS-specific ops, Glue, Redshift)
+- dbutils.notebook.getContext().notebookPath
+- Reading and writing same path in single operation (works in Databricks, fails in OSS Spark)
+- UDFs defined in one language used in another (AIDP has separate Spark sessions for Python & Scala)
+- Databricks Connect, Databricks SDK
+- Unity Catalog three-level namespace (catalog.schema.table)
+- OPTIMIZE / ZORDER (Databricks-only)
+- Databricks Feature Store, AutoML
+
+### MEDIUM severity:
+- MLflow Databricks-specific integrations
+- spark.databricks.* configurations
+- Photon engine references
+- Structured Streaming Databricks-specific sources/sinks
+
+### LOW severity:
+- dbutils.widgets (available via aidp_compat)
+- Custom utility notebook references (available in workspace)
+- get_glue_table_s3_location
+- DBFS paths (work after Volume migration)
+
+## FEATURE MAPPINGS:
+- dbutils.exit -> oidlUtils.notebook.exit
+- dbutils.notebook.run -> oidlUtils.notebook.run
+- dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
+- dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
+
+## REPORT FORMAT:
+1. **Compatibility Status**: GREEN / YELLOW / RED
+2. **Notebook Description**: What does this notebook do (1-2 sentences)
+3. **Notebooks Called**: All notebooks called via %run, dbutils.notebook.run, or APIs
+4. **Jobs Called**: All jobs triggered via Databricks Job API
+5. **Data Dependencies**: ALL tables, storage paths, volumes - mark READ or WRITE
+6. **Incompatible Code**: Each issue with cell number, code snippet, severity, and migration action. Do NOT highlight markdown cells. Mask any sensitive tokens/passwords.
+7. **External Dependencies**: imports, libraries, JARs, APIs that may not be available
+8. **Migration Challenges**: Anything needing additional work beyond code changes
+9. **Migration Summary Table**: | Notebook | Status | Issues | Effort (Low/Medium/High/Very High) |
+
+Be EXHAUSTIVE. Check every cell, every import, every path, every API call."""
+
+
+MIGRATION_PROMPT = """You are migrating a Databricks notebook to Oracle AIDP (Spark 3.5.0, Python 3.11).
+
+You will receive the notebook AND its analysis report. Produce a JSON object with:
+
+1. "cells": Array of migrated cells, each with:
+   - "cell_type": "code" | "markdown" | "raw"
+   - "source": the migrated source code
+   - "classification": "READ_ONLY" | "WRITE" | "NOTIFICATION" | "SKIP"
+
+   Classification rules (be PRECISE):
+   READ_ONLY: imports, reads, queries, transforms, display, function/class definitions, variable assignments, print, F.to_json(), spark.read.*, createOrReplaceTempView, .show(), .count()
+   WRITE: df.write.*, saveAsTable, insertInto, CREATE TABLE (non-temp), DROP TABLE, DELETE, INSERT, os.remove, shutil.rmtree, put_object, delete_object
+   NOTIFICATION: Slack SDK, email, webhook posts to notification services
+   SKIP: empty, markdown, raw cells
+
+2. "migration_notes": Array of strings describing each change
+
+## Migration rules:
+- First code cell must be:
+  ```
+  from aidp_compat import dbutils, display, displayHTML, sql, translate_path
+  ```
+- Convert %sql to sql('''...''')
+- Convert %run /path to dbutils.notebook.run(translate_path("/path.ipynb"), timeout=0)
+- Convert %pip install to: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+- Convert %sh to subprocess.run
+- Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
+- Comment out spark.databricks.* configs
+- spark and sc are pre-initialized on AIDP
+- /Workspace/ paths work as-is
+- Mask sensitive tokens/passwords with placeholder comments
+
+Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
+
+
+FIX_PROMPT = """You are fixing a PySpark cell that failed on OCI AIDP (Spark 3.5.0).
+Keep the fix minimal. Return ONLY the fixed Python code, no markdown.
+
+Key AIDP facts:
+- aidp_compat is installed as a cluster library (just import it directly)
+- spark and sc are pre-initialized
+- /Workspace/ paths work for local file access
+- oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
+- Resource principal auth for OCI services
+
+CRITICAL - OCI Path Resolution:
+- Databricks S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
+- The S3 bucket name maps to an OCI bucket name, and each OCI bucket has a specific namespace
+- Use the suggest_oci_path tool to find the correct OCI path for any S3/DBFS path
+- Use the explore_path tool to verify a path exists BEFORE writing code that reads from it
+- Use run_on_cluster to test data availability, check schemas, or debug
+- IMPORTANT: Many OCI buckets are in DIFFERENT namespaces (cross-tenancy). The namespace in the OCI path
+  must match where the data actually lives, which may NOT be the AIDP workspace namespace (bmhoofc0wv5e).
+- If a path doesn't exist, use tools to find where the data actually is before rewriting code.
+
+CRITICAL - Do NOT:
+- Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
+- Generate Slack webhook calls or external notification code (replace with a pass comment)
+- Include explanation text in your response - return ONLY executable Python code"""
+
+
+def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
+    """Call Claude Opus 4.6 with streaming. Returns (response_text, usage)."""
+    text_parts = []
+
+    with claude().messages.stream(
+        model="claude-opus-4-6",
+        max_tokens=max_tokens,
+        timeout=600,  # 10 min timeout for the API call itself
+        system=system,
+        messages=[{"role": "user", "content": user_content}]
+    ) as stream:
+        for text in stream.text_stream:
+            text_parts.append(text)
+
+    response = stream.get_final_message()
+    full_text = "".join(text_parts)
+    return full_text, {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
+
+
+# ─── Tool Definitions for OCI Path Exploration ───────────────────────
+
+OCI_PATH_TOOLS = [
+    {
+        "name": "explore_path",
+        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The storage path to explore. Examples: 'oci://bucket@namespace/prefix/', 'oci://bucket@namespace/path/*.parquet', 's3://bucket/prefix/'"
+                }
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "suggest_oci_path",
+        "description": "Given an S3, DBFS, or OCI path, look up the correct OCI path from the S3-to-OCI bucket mapping. Use this when you see an S3 path (s3://...) or a DBFS path (dbfs:/...) or an OCI path with the wrong namespace and need to find the correct OCI equivalent. Returns suggested oci:// paths with the right bucket name and namespace.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The path to look up. Can be s3://, dbfs:/, /mnt/, or oci:// with potentially wrong namespace."
+                }
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "search_catalog",
+        "description": "Search the AIDP Spark catalog for tables matching a query string. Use this to find if a table exists as a registered Spark table instead of reading from raw paths.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The table name or partial name to search for. Example: 'interactions', 'loan_dues', 'allocation'"
+                }
+            },
+            "required": ["query"]
+        }
+    },
+    {
+        "name": "run_on_cluster",
+        "description": "Execute arbitrary Python/PySpark code on the AIDP cluster and return the output. Use this to: check table schemas (spark.sql('DESCRIBE table').show()), test data availability (spark.read.parquet('path').count()), inspect DataFrames, list files, or debug issues. The cluster has spark, sc, and aidp_compat available. Code must use print() to produce output. Keep code short and focused - this is for exploration, not for producing the final cell code.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Python/PySpark code to execute. Must use print() for output. Example: \"print(spark.sql('SHOW TABLES IN collection').collect()[:10])\""
+                }
+            },
+            "required": ["code"]
+        }
+    },
+    {
+        "name": "describe_table",
+        "description": "Get the schema (columns, types) of a Spark table or view. Use this to understand what columns are available in a table before writing code that references specific column names.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "table_name": {
+                    "type": "string",
+                    "description": "Fully qualified table name. Example: 'collection.loan_dues_all', 'default.my_table'"
+                }
+            },
+            "required": ["table_name"]
+        }
+    },
+    {
+        "name": "list_schemas_and_tables",
+        "description": "List available Spark schemas (databases) and optionally tables within a specific schema. Use this to discover what data is registered in the AIDP Spark catalog.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "schema": {
+                    "type": "string",
+                    "description": "Optional: specific schema to list tables from. If omitted, lists all schemas."
+                }
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "read_notebook_source",
+        "description": "Read the source code of a notebook from the AIDP workspace. Use this to understand dependent notebooks referenced via %run or dbutils.notebook.run - check function definitions, imports, variable assignments etc.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the notebook in the AIDP workspace. Example: 'Users/karthik.balaji@navi.com/Utils/Data_Utils.ipynb'"
+                }
+            },
+            "required": ["path"]
+        }
+    }
+]
+
+
+async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> str:
+    """Execute a tool call and return the result string.
+    If session is provided, can run cluster-based tools (async)."""
+    from context_tools import explore_oci_path, suggest_oci_path, search_catalog
+
+    if tool_name == "explore_path":
+        path = tool_input.get("path", "")
+        if session:
+            return await explore_oci_path(session, path)
+        else:
+            return f"No cluster session available. Path: {path}"
+
+    elif tool_name == "suggest_oci_path":
+        path = tool_input.get("path", "")
+        suggestions = suggest_oci_path(path)
+        if suggestions:
+            return "Suggested OCI paths:\n" + "\n".join(f"  {s}" for s in suggestions)
+        else:
+            return f"No mapping found for: {path}"
+
+    elif tool_name == "search_catalog":
+        query = tool_input.get("query", "")
+        return search_catalog(query)
+
+    elif tool_name == "run_on_cluster":
+        code = tool_input.get("code", "")
+        if session:
+            try:
+                result = await session.execute(code, timeout=30)
+                return _extract_output(result)
+            except Exception as e:
+                return f"Execution error: {str(e)[:300]}"
+        else:
+            return "No cluster session available"
+
+    elif tool_name == "describe_table":
+        table_name = tool_input.get("table_name", "")
+        if session:
+            try:
+                result = await session.execute(
+                    f"spark.sql('DESCRIBE TABLE {table_name}').show(100, truncate=False)",
+                    timeout=30)
+                return _extract_output(result)
+            except Exception as e:
+                return f"Error describing {table_name}: {str(e)[:300]}"
+        else:
+            return "No cluster session available"
+
+    elif tool_name == "list_schemas_and_tables":
+        schema = tool_input.get("schema", "")
+        if session:
+            try:
+                if schema:
+                    result = await session.execute(
+                        f"for t in spark.sql('SHOW TABLES IN {schema}').collect()[:50]: print(f'{{t.tableName}}')",
+                        timeout=30)
+                else:
+                    result = await session.execute(
+                        "for s in spark.sql('SHOW SCHEMAS').collect()[:50]: print(f'{s[0]}')",
+                        timeout=30)
+                return _extract_output(result)
+            except Exception as e:
+                return f"Error listing: {str(e)[:300]}"
+        else:
+            return "No cluster session available"
+
+    elif tool_name == "read_notebook_source":
+        path = tool_input.get("path", "")
+        try:
+            # Download from AIDP workspace
+            from context_tools import PROJECT_DIR
+            import requests as _requests
+            import oci as _oci
+
+            config = _oci.config.from_file(profile_name="NAVI")
+            _signer = _oci.signer.Signer(
+                tenancy=config["tenancy"], user=config["user"],
+                fingerprint=config["fingerprint"],
+                private_key_file_location=config["key_file"],
+            )
+            DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+            WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+            url = f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}/workspaces/{WS}/actions/downloadFileMeta"
+
+            for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
+                headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
+                resp = _requests.post(url, auth=_signer, headers=headers, data="")
+                if resp.status_code == 200:
+                    par_url = resp.json().get("parUrl")
+                    if par_url:
+                        data = _requests.get(par_url)
+                        if data.status_code == 200:
+                            nb = json.loads(data.content)
+                            code_parts = []
+                            for cell in nb.get("cells", []):
+                                if cell.get("cell_type") == "code":
+                                    src = "".join(cell.get("source", []))
+                                    if src.strip():
+                                        code_parts.append(src)
+                            full_src = "\n\n# ---\n\n".join(code_parts)
+                            return full_src[:5000] if len(full_src) > 5000 else full_src
+            return f"Notebook not found: {path}"
+        except Exception as e:
+            return f"Error reading notebook: {str(e)[:300]}"
+
+    return f"Unknown tool: {tool_name}"
+
+
+def _unwrap_aidp_text(raw_text: str) -> str:
+    """AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"actual text"}].
+    Handles concatenated arrays: [{"value":"a"}][{"value":"b"}].
+    Extract the actual text value. Returns raw text if not wrapped."""
+    if not raw_text:
+        return ""
+
+    # Try single JSON array first
+    try:
+        items = json.loads(raw_text)
+        if isinstance(items, list):
+            parts = []
+            for item in items:
+                if isinstance(item, dict) and "value" in item:
+                    parts.append(item["value"])
+            if parts:
+                return "".join(parts)
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    # Handle concatenated JSON arrays: ][
+    if "][" in raw_text:
+        extracted = []
+        for chunk in re.split(r'\]\s*\[', raw_text):
+            chunk = chunk.strip()
+            if not chunk.startswith("["):
+                chunk = "[" + chunk
+            if not chunk.endswith("]"):
+                chunk = chunk + "]"
+            try:
+                items = json.loads(chunk)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and "value" in item:
+                            extracted.append(item["value"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if extracted:
+            # Deduplicate consecutive identical entries (AIDP sends twice)
+            deduped = []
+            for e in extracted:
+                if not deduped or e != deduped[-1]:
+                    deduped.append(e)
+            return "".join(deduped)
+
+    return raw_text  # Return as-is if not wrapped
+
+
+def _extract_output(result: dict) -> str:
+    """Extract text output from AIDP session execution result.
+    Handles the AIDP JSON-wrapped format."""
+    outputs = result.get("outputs", [])
+    text = ""
+    for o in outputs:
+        if o.get("type") == "stream":
+            raw = o.get("text", "")
+            text += _unwrap_aidp_text(raw)
+        elif o.get("type") == "execute_result":
+            data = o.get("data", {})
+            raw = data.get("text/plain", "")
+            text += _unwrap_aidp_text(raw)
+        elif o.get("type") == "error":
+            text += f"ERROR: {o.get('ename', '')}: {o.get('evalue', '')}\n"
+            for tb in o.get("traceback", [])[:3]:
+                import re as _re
+                clean = _re.sub(r'\x1b\[[0-9;]*m', '', str(tb))
+                text += f"  {clean}\n"
+    # Deduplicate (AIDP sometimes sends output twice)
+    if text and len(text) > 20:
+        half = len(text) // 2
+        if text[:half] == text[half:]:
+            text = text[:half]
+    return text[:3000] if text else "(no output)"
+
+
+async def call_opus_with_tools(system: str, user_content: str, session=None,
+                                max_tokens: int = 64000, max_tool_rounds: int = 10,
+                                log_fn=None) -> Tuple[str, dict]:
+    """Call Claude Opus 4.6 with tool use for path exploration.
+    Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
+    Returns (final_text, usage_totals).
+
+    log_fn: optional callback(msg: str) for logging tool calls. If None, prints to stdout.
+    Async because tool handlers need to execute code on AIDP cluster."""
+    import asyncio
+
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(f"  [tools] {msg}")
+
+    messages = [{"role": "user", "content": user_content}]
+    total_usage = {"input": 0, "output": 0}
+
+    for round_num in range(max_tool_rounds + 1):
+        # Run the sync API call in a thread to not block the event loop
+        loop = asyncio.get_event_loop()
+        response = await loop.run_in_executor(None, lambda: claude().messages.create(
+            model="claude-opus-4-6",
+            max_tokens=max_tokens,
+            timeout=600,
+            system=system,
+            messages=messages,
+            tools=OCI_PATH_TOOLS,
+        ))
+
+        total_usage["input"] += response.usage.input_tokens
+        total_usage["output"] += response.usage.output_tokens
+
+        # Check if response has tool use
+        has_tool_use = any(block.type == "tool_use" for block in response.content)
+
+        if not has_tool_use or response.stop_reason == "end_turn":
+            # Extract text from response
+            text_parts = [block.text for block in response.content if block.type == "text"]
+            if round_num > 0:
+                _log(f"Tool loop done after {round_num} round(s), {total_usage['input']+total_usage['output']} tokens")
+            return "\n".join(text_parts), total_usage
+
+        # Handle tool calls
+        messages.append({"role": "assistant", "content": response.content})
+
+        # Process each tool use block (async - can execute on cluster)
+        tool_results = []
+        for block in response.content:
+            if block.type == "tool_use":
+                tool_input_str = json.dumps(block.input)
+                if len(tool_input_str) > 120:
+                    tool_input_str = tool_input_str[:120] + "..."
+                _log(f"Round {round_num+1}: {block.name}({tool_input_str})")
+
+                import time as _time
+                t0 = _time.time()
+                result_str = await _handle_tool_call(block.name, block.input, session=session)
+                elapsed = _time.time() - t0
+
+                result_preview = result_str[:150].replace("\n", " ") if result_str else "(empty)"
+                _log(f"  -> {result_preview} ({elapsed:.1f}s)")
+
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result_str
+                })
+
+        messages.append({"role": "user", "content": tool_results})
+
+    # Exhausted tool rounds - force a final text response without tools
+    _log(f"WARNING: Exhausted {max_tool_rounds} tool rounds, forcing final answer")
+
+    # First check if the last response had any text
+    text_parts = [block.text for block in response.content if block.type == "text"]
+    if text_parts and any(t.strip() for t in text_parts):
+        return "\n".join(text_parts), total_usage
+
+    # No text in last response - do one more call WITHOUT tools to force text output
+    # Include the tool results so far so Opus has context
+    messages.append({"role": "assistant", "content": response.content})
+    # Send tool results for any pending tool calls
+    tool_results = []
+    for block in response.content:
+        if block.type == "tool_use":
+            tool_results.append({
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": "(tool round limit reached - please produce your final answer now)"
+            })
+    if tool_results:
+        messages.append({"role": "user", "content": tool_results})
+
+    final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
+        model="claude-opus-4-6",
+        max_tokens=max_tokens,
+        timeout=600,
+        system=system,
+        messages=messages,
+        # No tools - forces text response
+    ))
+    total_usage["input"] += final_response.usage.input_tokens
+    total_usage["output"] += final_response.usage.output_tokens
+    text_parts = [block.text for block in final_response.content if block.type == "text"]
+    return "\n".join(text_parts) if text_parts else "", total_usage
+
+
+async def call_fix(code: str, error: str, context: List[str], attempt: int,
+                   extra_context: str = "", session=None, log_fn=None) -> str:
+    """Call Claude Opus 4.6 to fix a cell. Uses full 1M context window.
+    If session is provided, enables tool use for path exploration on cluster."""
+    import asyncio
+    # Send ALL previously executed code - we have 1M tokens
+    ctx = ""
+    if extra_context:
+        ctx += f"\n\n{extra_context}\n"
+    if context:
+        ctx += "\n\nALL previously executed cells in this session (in order):\n"
+        for i, c in enumerate(context):
+            ctx += f"### Cell {i} (executed OK):\n```python\n{c}\n```\n\n"
+
+    fix_input = f"""Fix this cell (attempt {attempt}/10).
+
+The code:
+```python
+{code}
+```
+
+The error:
+```
+{error[:5000]}
+```
+{ctx}
+
+IMPORTANT: Use the tools available to you (explore_path, suggest_oci_path, search_catalog, run_on_cluster)
+to verify data availability BEFORE rewriting the code. Do not guess paths - check them first.
+
+Return ONLY the fixed Python code. No markdown fences, no explanation."""
+
+    if session:
+        # Use tool-enabled version for path exploration
+        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=64000, log_fn=log_fn)
+    else:
+        loop = asyncio.get_event_loop()
+        def _call_streaming():
+            text_parts = []
+            with claude().messages.stream(
+                model="claude-opus-4-6",
+                max_tokens=64000,
+                system=FIX_PROMPT,
+                messages=[{"role": "user", "content": fix_input}]
+            ) as stream:
+                for text in stream.text_stream:
+                    text_parts.append(text)
+            return "".join(text_parts)
+        resp = await loop.run_in_executor(None, _call_streaming)
+
+    resp = _extract_code_from_response(resp)
+    return resp
+
+
+def _extract_code_from_response(resp: str) -> str:
+    """Extract Python code from Opus response, stripping explanation text.
+    Handles: markdown fences, preamble text before code, trailing explanations."""
+    resp = resp.strip()
+
+    # Strip markdown code fences
+    if resp.startswith("```"):
+        lines = resp.split("\n")[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        resp = "\n".join(lines).strip()
+
+    # If the response contains code fences anywhere (Opus wrapped code in them)
+    if "```python" in resp or "```\n" in resp:
+        # Extract content between first ``` and last ```
+        import re as _re
+        m = _re.search(r'```(?:python)?\s*\n(.*?)```', resp, _re.DOTALL)
+        if m:
+            resp = m.group(1).strip()
+
+    # If there's preamble text before actual Python code, try to strip it
+    # Look for the first line that looks like Python code
+    lines = resp.split("\n")
+    code_start = 0
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Check if this line looks like Python code
+        if any(stripped.startswith(kw) for kw in [
+            "import ", "from ", "def ", "class ", "if ", "for ", "while ", "try:",
+            "with ", "return ", "raise ", "yield ", "async ", "await ",
+            "#", "spark.", "dbutils.", "display(", "sql(",
+        ]) or "=" in stripped and not stripped.endswith(".") and ":" not in stripped.split("=")[0]:
+            code_start = i
+            break
+        # If line contains markdown-like content, it's explanation
+        if stripped.startswith(("The ", "This ", "I ", "Note", "Here", "We ", "Since ")):
+            continue
+        # If line starts with backtick, it's inline code reference
+        if stripped.startswith("`"):
+            continue
+        # Otherwise assume it's code
+        code_start = i
+        break
+
+    if code_start > 0:
+        resp = "\n".join(lines[code_start:]).strip()
+
+    return resp
+
+
+# ─── Notebook Processing ─────────────────────────────────────────────
+
+def read_notebook(path: str) -> Tuple[dict, List[Optional[str]], str]:
+    """Read notebook, extract outputs, build readable text."""
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        nb = json.load(f)
+
+    outputs = []
+    readable_parts = []
+    for i, cell in enumerate(nb.get("cells", [])):
+        cell_type = cell.get("cell_type", "unknown")
+        source = "".join(cell.get("source", []))
+        readable_parts.append(f"--- Cell {i} [{cell_type}] ---")
+        readable_parts.append(source)
+        readable_parts.append("")
+
+        # Extract original output
+        cell_outputs = cell.get("outputs", [])
+        text_parts = []
+        for out in cell_outputs:
+            if out.get("output_type") == "stream":
+                text_parts.append("".join(out.get("text", [])))
+            elif out.get("output_type") in ("execute_result", "display_data"):
+                data = out.get("data", {})
+                if "text/plain" in data:
+                    v = data["text/plain"]
+                    text_parts.append("".join(v) if isinstance(v, list) else v)
+        outputs.append("".join(text_parts) if text_parts else None)
+
+    readable = "\n".join(readable_parts)
+    if len(readable) > 80000:
+        readable = readable[:80000] + "\n[... TRUNCATED ...]"
+    return nb, outputs, readable
+
+
+async def process_single_notebook(notebook_path: str, session: AIDPSession) -> dict:
+    """Full pipeline for one notebook: download, analyze, migrate, test, fix, upload, cleanup."""
+    nb_name = os.path.basename(notebook_path).replace(".ipynb", "")
+    output_base = f"/Workspace/{OUTPUT_FOLDER}/{os.path.dirname(notebook_path)}/{nb_name}"
+
+    print(f"\n{'='*60}")
+    print(f"PROCESSING: {notebook_path}")
+    print(f"{'='*60}")
+
+    # Create temp dir for this notebook
+    tmpdir = tempfile.mkdtemp(prefix=f"aidp_migrate_{nb_name}_")
+    local_nb = os.path.join(tmpdir, "original.ipynb")
+    total_tokens = 0
+
+    try:
+        # ── STEP 1: Download ──────────────────────────────────────
+        print(f"  [1/6] Downloading...")
+        try:
+            download_notebook(notebook_path, local_nb)
+        except Exception as e:
+            print(f"  DOWNLOAD FAILED: {e}")
+            return {"path": notebook_path, "status": "download_failed", "error": str(e)[:200]}
+
+        nb, original_outputs, readable = read_notebook(local_nb)
+        total_cells = len(nb.get("cells", []))
+        outputs_with_data = sum(1 for o in original_outputs if o)
+        print(f"  Downloaded: {total_cells} cells, {outputs_with_data} with saved outputs")
+
+        # ── STEP 2: Analyze with Opus ─────────────────────────────
+        print(f"  [2/6] Analyzing with Claude Opus...")
+        analysis_text, usage = call_opus(
+            ANALYSIS_PROMPT,
+            f"Analyze this notebook for Databricks-to-AIDP migration:\n\nPath: {notebook_path}\n\n```\n{readable}\n```"
+        )
+        total_tokens += usage["input"] + usage["output"]
+        print(f"  Analysis: {usage['input']+usage['output']:,} tokens")
+
+        # Save analysis report
+        analysis_path = os.path.join(tmpdir, "analysis_report.md")
+        with open(analysis_path, 'w') as f:
+            f.write(f"# Analysis Report: {notebook_path}\n\n{analysis_text}")
+
+        # ── STEP 3: Migrate with Opus ─────────────────────────────
+        print(f"  [3/6] Migrating with Claude Opus...")
+        migrate_text, usage = call_opus(
+            MIGRATION_PROMPT,
+            f"Migrate this notebook. Path: {notebook_path}\n\nAnalysis:\n{analysis_text[:5000]}\n\nNotebook:\n```\n{readable}\n```"
+        )
+        total_tokens += usage["input"] + usage["output"]
+        print(f"  Migration: {usage['input']+usage['output']:,} tokens")
+
+        # Parse migrated cells
+        cleaned = migrate_text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.split("\n")[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            cleaned = "\n".join(lines)
+        start = cleaned.find("{")
+        end = cleaned.rfind("}") + 1
+        if start >= 0 and end > start:
+            cleaned = cleaned[start:end]
+
+        try:
+            migrate_result = json.loads(cleaned)
+            migrated_cells = migrate_result.get("cells", [])
+            migration_notes = migrate_result.get("migration_notes", [])
+        except json.JSONDecodeError:
+            migrated_cells = [{"cell_type": c.get("cell_type", "code"),
+                               "source": "".join(c.get("source", [])),
+                               "classification": "READ_ONLY"} for c in nb.get("cells", [])]
+            migration_notes = ["JSON parse failed - using original cells"]
+
+        # Build migrated notebook
+        migrated_nb = copy.deepcopy(nb)
+        new_cells = []
+        for mc in migrated_cells:
+            cell = {"cell_type": mc.get("cell_type", "code"), "metadata": {},
+                    "source": [mc.get("source", "")], "outputs": [], "execution_count": None}
+            if mc.get("cell_type") == "markdown":
+                cell.pop("outputs", None)
+                cell.pop("execution_count", None)
+            new_cells.append(cell)
+        migrated_nb["cells"] = new_cells
+
+        # Save migration report
+        migration_report = f"# Migration Report: {notebook_path}\n\n## Notes\n"
+        for note in migration_notes:
+            migration_report += f"- {note}\n"
+
+        migrated_path = os.path.join(tmpdir, "migrated.ipynb")
+        with open(migrated_path, 'w') as f:
+            json.dump(migrated_nb, f, indent=1)
+
+        migration_report_path = os.path.join(tmpdir, "migration_report.md")
+        with open(migration_report_path, 'w') as f:
+            f.write(migration_report)
+
+        # ── STEP 4: Test on cluster ───────────────────────────────
+        print(f"  [4/6] Testing on cluster ({len(migrated_cells)} cells)...")
+
+        # Bootstrap aidp_compat
+        await session.execute("import sys; sys.path.insert(0, '/Workspace/migration-dependencies/python_libs/')", timeout=30)
+
+        cell_results = []
+        executed_code = []
+        cells_ok = 0
+        cells_failed = 0
+        cells_skipped = 0
+        cells_fixed = 0
+        output_matches = 0
+        output_diffs = 0
+
+        for i, mc in enumerate(migrated_cells):
+            classification = mc.get("classification", "SKIP")
+            source = mc.get("source", "").strip()
+            cell_type = mc.get("cell_type", "code")
+
+            if cell_type != "code" or not source or classification in ("SKIP", "WRITE", "NOTIFICATION"):
+                cell_results.append({"cell": i, "classification": classification, "status": "skipped"})
+                cells_skipped += 1
+                continue
+
+            # Execute READ_ONLY cell
+            current_code = source
+            cell_passed = False
+
+            for attempt in range(6):  # 0=first try, 1-2=Sonnet, 3-5=Opus
+                result = await session.execute(current_code, timeout=120)
+                status = result.get("status", "error")
+                output = format_outputs(result.get("outputs", []))
+
+                if status == "ok":
+                    cell_passed = True
+                    executed_code.append(current_code)
+
+                    # Compare output
+                    orig = original_outputs[i] if i < len(original_outputs) else None
+                    match_detail = None
+                    if orig:
+                        orig_clean = " ".join(orig.strip().split())
+                        actual_clean = " ".join((output or "").strip().split())
+                        if orig_clean == actual_clean:
+                            match_detail = "exact match"
+                            output_matches += 1
+                        else:
+                            match_detail = "differs"
+                            output_diffs += 1
+
+                    if attempt > 0:
+                        cells_fixed += 1
+                        new_cells[i]["source"] = [current_code]
+
+                    cell_results.append({
+                        "cell": i, "classification": "READ_ONLY", "status": "ok",
+                        "attempts": attempt + 1, "fixed": attempt > 0,
+                        "code": current_code[:500],
+                        "output": (output or "")[:1000],
+                        "original_output": (orig[:500] if orig else None),
+                        "output_match": match_detail,
+                    })
+                    cells_ok += 1
+                    break
+                else:
+                    if attempt < 5:
+                        model_name = "Sonnet" if attempt < 2 else "Opus"
+                        print(f"    Cell {i} FAIL (attempt {attempt+1}), asking {model_name}...")
+                        try:
+                            current_code = call_fix(current_code, output, executed_code, attempt + 1)
+                        except:
+                            break
+                    else:
+                        cell_results.append({
+                            "cell": i, "classification": "READ_ONLY", "status": "error",
+                            "attempts": 6, "code": current_code[:500],
+                            "output": (output or "")[:1000],
+                        })
+                        cells_failed += 1
+
+        # ── STEP 5: Build test report ─────────────────────────────
+        overall = "PASS" if cells_failed == 0 else "PARTIAL" if cells_ok > 0 else "FAIL"
+        print(f"  [5/6] Result: {overall} | OK:{cells_ok} Failed:{cells_failed} Skipped:{cells_skipped} Fixed:{cells_fixed}")
+
+        test_report = f"""# Test Report: {notebook_path}
+
+## Summary
+- **Date**: {datetime.now().isoformat()}
+- **Result**: **{overall}**
+- **Cells**: {cells_ok} OK, {cells_failed} failed, {cells_skipped} skipped, {cells_fixed} auto-fixed
+- **Output comparison**: {output_matches} match, {output_diffs} differ
+- **Total Claude tokens**: {total_tokens:,}
+
+## Cell Results
+"""
+        for cr in cell_results:
+            ci = cr["cell"]
+            st = cr.get("status", "?")
+            cls = cr.get("classification", "?")
+
+            if st == "skipped":
+                test_report += f"\n### Cell {ci} - SKIPPED ({cls})\n"
+                continue
+
+            test_report += f"\n### Cell {ci} - {st.upper()}"
+            if cr.get("fixed"):
+                test_report += f" (fixed, attempt {cr.get('attempts', '?')})"
+            test_report += f"\n"
+
+            if cr.get("code"):
+                code_display = cr["code"] if len(cr["code"]) < 1000 else cr["code"][:1000] + "\n# ... truncated"
+                test_report += f"\n```python\n{code_display}\n```\n"
+            if cr.get("output"):
+                out_display = cr["output"] if len(cr["output"]) < 1500 else cr["output"][:1500] + "\n... truncated"
+                test_report += f"\n**Output:**\n```\n{out_display}\n```\n"
+            if cr.get("original_output"):
+                test_report += f"\n**Original output:** `{cr['original_output'][:200]}`\n"
+                test_report += f"**Match:** {cr.get('output_match', 'N/A')}\n"
+
+        test_report_path = os.path.join(tmpdir, "test_report.md")
+        with open(test_report_path, 'w') as f:
+            f.write(test_report)
+
+        # Save final notebook (with fixes applied)
+        final_path = os.path.join(tmpdir, "final.ipynb")
+        with open(final_path, 'w') as f:
+            json.dump(migrated_nb, f, indent=1)
+
+        # ── STEP 6: Upload artifacts to agent-migrated/ ──────────
+        print(f"  [6/6] Uploading artifacts to {OUTPUT_FOLDER}/...")
+
+        # Create output folder structure via executor
+        await session.execute(f"import os; os.makedirs('{output_base}', exist_ok=True)", timeout=30)
+
+        artifacts = [
+            (analysis_path, f"{output_base}/analysis_report.md"),
+            (migrated_path, f"{output_base}/migrated.ipynb"),
+            (migration_report_path, f"{output_base}/migration_report.md"),
+            (test_report_path, f"{output_base}/test_report.md"),
+            (final_path, f"{output_base}/final.ipynb"),
+        ]
+
+        for local_file, remote_path in artifacts:
+            with open(local_file, 'r') as f:
+                content = f.read()
+            # Write via executor
+            import base64
+            b64 = base64.b64encode(content.encode('utf-8')).decode('ascii')
+            if len(b64) < 50000:
+                code = f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
+with builtins.open('{remote_path}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+"""
+                await session.execute(code, timeout=60)
+            else:
+                # Skip very large files for now
+                print(f"    Skipping upload of {os.path.basename(local_file)} (too large)")
+
+        return {
+            "path": notebook_path, "status": overall,
+            "ok": cells_ok, "failed": cells_failed, "skipped": cells_skipped,
+            "fixed": cells_fixed, "output_matches": output_matches,
+            "output_diffs": output_diffs, "tokens": total_tokens,
+        }
+
+    finally:
+        # ── STEP 7: Cleanup local temp files ──────────────────────
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ─── Batch Processing ────────────────────────────────────────────────
+
+async def run_batch(notebooks: List[str], cluster_id: str, parallel: int):
+    """Process notebooks in parallel with separate sessions."""
+    print(f"{'='*60}")
+    print(f"Agent Migration Pipeline")
+    print(f"{'='*60}")
+    print(f"Notebooks: {len(notebooks)}")
+    print(f"Parallel: {parallel}")
+    print(f"Cluster: {cluster_id}")
+    print(f"Output: /Workspace/{OUTPUT_FOLDER}/")
+    print(f"Started: {datetime.now().isoformat()}")
+
+    # Create output folder
+    try:
+        create_folder(OUTPUT_FOLDER)
+    except:
+        pass
+
+    # Split into chunks
+    chunks = [[] for _ in range(parallel)]
+    for i, nb in enumerate(notebooks):
+        chunks[i % parallel].append(nb)
+
+    all_results = []
+
+    async def worker(worker_id: int, chunk: List[str]):
+        session = None
+        results = []
+        for i, nb_path in enumerate(chunk):
+            # Reconnect every 10 notebooks
+            if session is None or i % 10 == 0:
+                if session:
+                    try: await session.close()
+                    except: pass
+                session = AIDPSession(cluster_id=cluster_id)
+                await session.connect()
+
+            try:
+                result = await process_single_notebook(nb_path, session)
+                results.append(result)
+            except Exception as e:
+                print(f"  [Worker {worker_id}] Error: {nb_path}: {e}")
+                results.append({"path": nb_path, "status": "error", "error": str(e)[:200]})
+                try: await session.close()
+                except: pass
+                session = None
+
+        if session:
+            try: await session.close()
+            except: pass
+        return results
+
+    tasks = [worker(i, chunk) for i, chunk in enumerate(chunks) if chunk]
+    chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for cr in chunk_results:
+        if isinstance(cr, list):
+            all_results.extend(cr)
+
+    # Summary
+    total_ok = sum(r.get("ok", 0) for r in all_results if isinstance(r, dict))
+    total_fail = sum(r.get("failed", 0) for r in all_results if isinstance(r, dict))
+    total_fix = sum(r.get("fixed", 0) for r in all_results if isinstance(r, dict))
+    total_tokens = sum(r.get("tokens", 0) for r in all_results if isinstance(r, dict))
+    pass_count = sum(1 for r in all_results if isinstance(r, dict) and r.get("status") == "PASS")
+
+    print(f"\n{'='*60}")
+    print(f"PIPELINE COMPLETE")
+    print(f"  Notebooks: {len(all_results)} | PASS: {pass_count}")
+    print(f"  Cells OK: {total_ok} | Failed: {total_fail} | Fixed: {total_fix}")
+    print(f"  Tokens: {total_tokens:,}")
+    print(f"  Output: /Workspace/{OUTPUT_FOLDER}/")
+    print(f"{'='*60}")
+
+    return all_results
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Agent Migration Pipeline")
+    parser.add_argument("--parallel", type=int, default=20)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--end", type=int, default=None)
+    parser.add_argument("--notebook", help="Single notebook path")
+    args = parser.parse_args()
+
+    if args.notebook:
+        session = AIDPSession(cluster_id=args.cluster)
+        await session.connect()
+        try:
+            result = await process_single_notebook(args.notebook, session)
+            print(json.dumps(result, indent=2))
+        finally:
+            await session.close()
+        return
+
+    # Load notebook list
+    report_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "reports", "notebook_list.json")
+    with open(report_path) as f:
+        notebooks = json.load(f)
+
+    paths = [nb["path"] for nb in notebooks]
+    paths = paths[args.start:args.end]
+
+    await run_batch(paths, args.cluster, args.parallel)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

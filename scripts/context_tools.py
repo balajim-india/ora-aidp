@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""
+Context Tools for Opus
+=======================
+Gathers context that helps Claude Opus make better migration decisions:
+1. Catalog snapshot (schemas, tables, columns)
+2. Dependent notebook content
+3. Kernel state after execution
+4. OCI path validation
+"""
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Set
+
+import oci
+import requests as http_requests
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _unwrap_aidp_text(raw_text: str) -> str:
+    """AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"actual text"}].
+    Handles concatenated arrays: [{"value":"a"}][{"value":"b"}].
+    Extract the actual text value. Returns raw text if not wrapped."""
+    if not raw_text:
+        return ""
+
+    # Try single JSON array first
+    try:
+        items = json.loads(raw_text)
+        if isinstance(items, list):
+            parts = []
+            for item in items:
+                if isinstance(item, dict) and "value" in item:
+                    parts.append(item["value"])
+            if parts:
+                return "".join(parts)
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    # Handle concatenated JSON arrays: ][
+    if "][" in raw_text:
+        extracted = []
+        for chunk in re.split(r'\]\s*\[', raw_text):
+            chunk = chunk.strip()
+            if not chunk.startswith("["):
+                chunk = "[" + chunk
+            if not chunk.endswith("]"):
+                chunk = chunk + "]"
+            try:
+                items = json.loads(chunk)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and "value" in item:
+                            extracted.append(item["value"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if extracted:
+            # Deduplicate consecutive identical entries (AIDP sends twice)
+            deduped = []
+            for e in extracted:
+                if not deduped or e != deduped[-1]:
+                    deduped.append(e)
+            return "".join(deduped)
+
+    return raw_text
+
+# AIDP config for log fetching
+AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
+DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+OCI_PROFILE = "NAVI"
+
+
+# ─── Catalog Context ─────────────────────────────────────────────────
+
+def load_catalog_snapshot() -> str:
+    """Load catalog snapshot as a compact string for Opus context.
+    With Opus 4.6 1M context, we can include the full catalog."""
+    cache = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
+    if os.path.exists(cache):
+        with open(cache) as f:
+            catalog = json.load(f)
+    else:
+        return "(no catalog snapshot available)"
+
+    # Full representation - Opus has 1M context, include everything
+    parts = ["## Available Catalog on AIDP (full snapshot)"]
+    parts.append("These are the schemas and tables that exist on AIDP right now.")
+    parts.append("If a notebook references a table not in this list, it may not exist yet.\n")
+
+    schemas = catalog.get("schemas", [])
+    tables = catalog.get("tables", {})
+
+    for schema in sorted(schemas):
+        schema_tables = tables.get(schema, [])
+        if isinstance(schema_tables, list) and schema_tables:
+            parts.append(f"### {schema}")
+            parts.append(", ".join(schema_tables))
+            parts.append("")
+
+    return "\n".join(parts)
+
+
+def search_catalog(query: str) -> str:
+    """Search the catalog for tables matching a query string."""
+    cache = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
+    if not os.path.exists(cache):
+        return "No catalog available"
+
+    with open(cache) as f:
+        catalog = json.load(f)
+
+    query_lower = query.lower()
+    matches = []
+    for schema, tables in catalog.get("tables", {}).items():
+        if isinstance(tables, list):
+            for table in tables:
+                if query_lower in f"{schema}.{table}".lower():
+                    matches.append(f"{schema}.{table}")
+
+    if matches:
+        return f"Tables matching '{query}': " + ", ".join(matches[:20])
+    return f"No tables matching '{query}'"
+
+
+async def get_table_schema(session, table_name: str) -> str:
+    """Get column names and types for a specific table."""
+    from aidp_executor import format_outputs
+    result = await session.execute(
+        f"spark.sql('DESCRIBE TABLE {table_name}').show(100, truncate=False)",
+        timeout=30
+    )
+    return format_outputs(result.get("outputs", []))
+
+
+async def check_table_exists(session, table_name: str) -> bool:
+    """Check if a table exists in the catalog."""
+    from aidp_executor import format_outputs
+    result = await session.execute(
+        f"print(spark.catalog.tableExists('{table_name}'))",
+        timeout=15
+    )
+    output = format_outputs(result.get("outputs", []))
+    return "True" in output
+
+
+async def build_catalog_cache(session) -> dict:
+    """Build full catalog snapshot via executor."""
+    from aidp_executor import format_outputs
+    result = await session.execute("""
+import json
+catalog = {}
+schemas = [row[0] for row in spark.sql('SHOW SCHEMAS').collect()]
+catalog['schemas'] = schemas
+catalog['tables'] = {}
+for schema in schemas:
+    try:
+        tables = spark.sql(f'SHOW TABLES IN {schema}').collect()
+        catalog['tables'][schema] = [t.tableName for t in tables[:50]]
+    except:
+        catalog['tables'][schema] = []
+print(json.dumps(catalog))
+""", timeout=120)
+    output = format_outputs(result.get("outputs", []))
+    try:
+        catalog = json.loads(output)
+        # Save locally
+        cache_path = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
+        with open(cache_path, 'w') as f:
+            json.dump(catalog, f, indent=2)
+        return catalog
+    except:
+        return {}
+
+
+# ─── Dependent Notebook Context ──────────────────────────────────────
+
+def extract_notebook_dependencies(source: str) -> List[str]:
+    """Extract %run and dbutils.notebook.run paths from source."""
+    deps = []
+    # %run magic
+    for match in re.findall(r'%run\s+(/[^\s$]+)', source):
+        clean = re.sub(r'\$\w+', '', match).strip()
+        deps.append(clean)
+    # dbutils.notebook.run
+    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+        deps.append(match)
+    # oidlUtils.notebook.run
+    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+        deps.append(match)
+    return deps
+
+
+def get_dependent_notebook_context(nb_content: str, all_downloaded: Dict[str, bytes]) -> str:
+    """Get function signatures and key definitions from dependent notebooks."""
+    try:
+        nb = json.loads(nb_content)
+    except:
+        return ""
+
+    full_source = ""
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") == "code":
+            full_source += "".join(cell.get("source", [])) + "\n"
+
+    deps = extract_notebook_dependencies(full_source)
+    if not deps:
+        return ""
+
+    parts = ["## Dependent Notebook Definitions"]
+    for dep_path in deps:
+        # Normalize path
+        normalized = dep_path.lstrip("/")
+        if normalized.startswith("Workspace/"):
+            normalized = normalized[len("Workspace/"):]
+        if not normalized.endswith(".ipynb"):
+            normalized += ".ipynb"
+
+        # Check if we have the content
+        content = all_downloaded.get(normalized)
+        if not content:
+            # Try alternate paths
+            alt = normalized.replace(" ", "_").replace("(", "").replace(")", "")
+            content = all_downloaded.get(alt)
+
+        if content:
+            try:
+                dep_nb = json.loads(content.decode('utf-8', errors='replace'))
+                # With 1M context, include full source code of dependent notebooks
+                code_parts = []
+                for cell in dep_nb.get("cells", []):
+                    if cell.get("cell_type") != "code":
+                        continue
+                    src = "".join(cell.get("source", []))
+                    if src.strip():
+                        code_parts.append(src)
+
+                full_dep_source = "\n\n".join(code_parts)
+                # Cap at 20K chars per dependent notebook (still generous with 1M context)
+                if len(full_dep_source) > 20000:
+                    full_dep_source = full_dep_source[:20000] + "\n# ... (truncated)"
+
+                parts.append(f"\n### {dep_path}")
+                parts.append("```python")
+                parts.append(full_dep_source)
+                parts.append("```")
+            except:
+                pass
+        else:
+            parts.append(f"\n### {dep_path} (not available)")
+
+    return "\n".join(parts) if len(parts) > 1 else ""
+
+
+# ─── Kernel State ────────────────────────────────────────────────────
+
+async def get_kernel_state(session) -> str:
+    """Get current kernel state - defined variables, their types, registered tables."""
+    from aidp_executor import format_outputs
+
+    result = await session.execute("""
+import json
+state = {}
+
+# User-defined variables (not builtins)
+skip = {'__builtins__', '__name__', '__doc__', '__package__', '__loader__', '__spec__',
+        'In', 'Out', 'get_ipython', 'exit', 'quit', 'open', 'spark', 'sc', 'sqlContext',
+        'sql', 'table', 'sys', 'os', 'json', 'display', 'dbutils', 'displayHTML',
+        'translate_path', 'base64', 'builtins'}
+user_vars = {}
+for name, val in list(globals().items()):  # list() to avoid dict mutation during iteration
+    if name.startswith('_') or name in skip:
+        continue
+    try:
+        user_vars[name] = type(val).__name__
+    except:
+        pass
+state['variables'] = dict(list(user_vars.items())[:30])
+
+# Registered temp views
+try:
+    tables = [t.name for t in spark.catalog.listTables() if t.isTemporary]
+    state['temp_views'] = tables[:20]
+except:
+    state['temp_views'] = []
+
+print(json.dumps(state))
+""", timeout=15)
+
+    output = format_outputs(result.get("outputs", []))
+    try:
+        state = json.loads(output)
+        parts = ["## Current Kernel State"]
+        if state.get("variables"):
+            parts.append("Variables: " + ", ".join(f"{k}:{v}" for k, v in state["variables"].items()))
+        if state.get("temp_views"):
+            parts.append("Temp views: " + ", ".join(state["temp_views"]))
+        return "\n".join(parts)
+    except:
+        return ""
+
+
+# ─── S3-to-OCI Bucket Mapping ────────────────────────────────────────
+
+_BUCKET_MAPPING = None
+
+def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]:
+    """Load S3-to-OCI bucket mapping from CSV.
+    Returns: {s3_bucket: [{oci_bucket, oci_namespace}, ...]}
+    Multiple entries per s3_bucket possible (different namespaces).
+    """
+    global _BUCKET_MAPPING
+    if _BUCKET_MAPPING is not None:
+        return _BUCKET_MAPPING
+
+    if csv_path is None:
+        csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
+    if not os.path.exists(csv_path):
+        _BUCKET_MAPPING = {}
+        return _BUCKET_MAPPING
+
+    import csv
+    mapping = {}
+    with open(csv_path) as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            s3 = row.get("s3_bucket", "").strip()
+            oci_bucket = row.get("oci_bucket", "").strip()
+            ns = row.get("oci_namespace", "").strip()
+            if s3 and oci_bucket and ns:
+                mapping.setdefault(s3, []).append({"oci_bucket": oci_bucket, "oci_namespace": ns})
+    _BUCKET_MAPPING = mapping
+    return _BUCKET_MAPPING
+
+
+def get_bucket_mapping_context() -> str:
+    """Build a compact string of S3-to-OCI bucket mappings for Opus context.
+    Groups by namespace for readability."""
+    mapping = load_bucket_mapping()
+    if not mapping:
+        return ""
+
+    # Group by namespace
+    by_ns: Dict[str, List[str]] = {}
+    for s3, entries in mapping.items():
+        for e in entries:
+            ns = e["oci_namespace"]
+            oci = e["oci_bucket"]
+            by_ns.setdefault(ns, []).append(f"{s3} -> {oci}")
+
+    parts = ["## S3-to-OCI Bucket Mapping (from mapping CSV)"]
+    parts.append("Use these to translate S3/Databricks paths to correct OCI paths.\n")
+
+    # Show key data namespaces first
+    priority_ns = ["bm5q8tugc2bl", "bmowxc3o7dxz", "bm3ajfgrgk6k", "bmhoofc0wv5e"]
+    shown = set()
+    for ns in priority_ns:
+        if ns in by_ns:
+            data_entries = [e for e in by_ns[ns] if any(k in e.lower() for k in
+                ["data-lake", "collection", "nfs", "dp-", "derived"])]
+            if data_entries:
+                parts.append(f"### Namespace: {ns}")
+                for e in sorted(data_entries)[:30]:
+                    parts.append(f"  {e}")
+                parts.append("")
+            shown.add(ns)
+
+    return "\n".join(parts)
+
+
+def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
+    """Given an S3 or OCI path, suggest correct OCI path(s) using the mapping.
+    Returns list of suggested oci:// paths."""
+    mapping = load_bucket_mapping()
+    if not mapping:
+        return []
+
+    # Extract bucket name from various path formats
+    bucket_name = None
+    sub_path = ""
+
+    if "oci://" in s3_or_oci_path:
+        # oci://bucket@namespace/sub/path
+        m = re.match(r'oci://([^@]+)@([^/]+)(/.*)?', s3_or_oci_path)
+        if m:
+            bucket_name = m.group(1)
+            sub_path = m.group(3) or "/"
+    elif "s3://" in s3_or_oci_path or "s3a://" in s3_or_oci_path:
+        # s3://bucket/sub/path
+        m = re.match(r's3a?://([^/]+)(/.*)?', s3_or_oci_path)
+        if m:
+            bucket_name = m.group(1)
+            sub_path = m.group(2) or "/"
+    elif s3_or_oci_path.startswith("dbfs:/"):
+        # dbfs:/mnt/bucket/sub/path -> extract bucket name
+        m = re.match(r'dbfs:/(?:mnt/)?([^/]+)(/.*)?', s3_or_oci_path)
+        if m:
+            bucket_name = m.group(1)
+            sub_path = m.group(2) or "/"
+    elif s3_or_oci_path.startswith("/mnt/"):
+        m = re.match(r'/mnt/([^/]+)(/.*)?', s3_or_oci_path)
+        if m:
+            bucket_name = m.group(1)
+            sub_path = m.group(2) or "/"
+
+    if not bucket_name:
+        return []
+
+    suggestions = []
+    # Strip common prefixes for matching
+    clean_bucket = bucket_name.replace("oci-", "").replace("navi-", "")
+
+    for s3, entries in mapping.items():
+        # Direct match
+        if s3 == bucket_name or s3 == bucket_name.replace("oci-", ""):
+            for e in entries:
+                suggestions.append(f"oci://{e['oci_bucket']}@{e['oci_namespace']}{sub_path}")
+        # Fuzzy match on bucket name
+        elif clean_bucket in s3 or s3.replace("navi-", "") == clean_bucket:
+            for e in entries:
+                suggestions.append(f"oci://{e['oci_bucket']}@{e['oci_namespace']}{sub_path}")
+
+    return list(dict.fromkeys(suggestions))  # deduplicate preserving order
+
+
+# ─── OCI Path Validation ─────────────────────────────────────────────
+
+async def check_oci_path(session, path: str) -> bool:
+    """Check if an OCI path exists."""
+    from aidp_executor import format_outputs
+    result = await session.execute(f"""
+try:
+    jvm = spark._jvm
+    hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+    uri = jvm.java.net.URI("{path}")
+    fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+    p = jvm.org.apache.hadoop.fs.Path("{path}")
+    print(fs.exists(p))
+except Exception as e:
+    print(f"ERROR: {{str(e)[:200]}}")
+""", timeout=15)
+    output = _unwrap_aidp_text(format_outputs(result.get("outputs", [])))
+    return "true" in output.lower()
+
+
+async def verify_and_suggest_paths(session, source: str) -> str:
+    """Extract storage paths from cell source, verify on cluster, suggest alternatives.
+    Returns a context string with path status and suggestions for Opus."""
+    paths = extract_storage_paths(source)
+    if not paths:
+        return ""
+
+    parts = ["## Storage Path Verification (checked on AIDP cluster)"]
+
+    for p in paths[:8]:  # limit to 8 paths per cell
+        # Check if path exists on cluster
+        try:
+            exists = await check_oci_path(session, p)
+        except Exception:
+            exists = None
+
+        # Get suggestions from mapping
+        suggestions = suggest_oci_path(p)
+
+        if exists:
+            parts.append(f"  {p}: EXISTS")
+        elif exists is False:
+            parts.append(f"  {p}: NOT FOUND")
+            if suggestions:
+                parts.append(f"    -> Suggested alternatives from mapping:")
+                for s in suggestions[:3]:
+                    # Check if suggestion exists
+                    try:
+                        s_exists = await check_oci_path(session, s)
+                        status = "EXISTS" if s_exists else "NOT VERIFIED"
+                    except Exception:
+                        status = "NOT VERIFIED"
+                    parts.append(f"       {s} [{status}]")
+        else:
+            parts.append(f"  {p}: CHECK FAILED")
+            if suggestions:
+                parts.append(f"    -> Mapping suggests: {suggestions[0]}")
+
+    return "\n".join(parts) if len(parts) > 1 else ""
+
+
+async def explore_oci_path(session, path: str, max_depth: int = 2) -> str:
+    """Explore an OCI path on the AIDP cluster - check existence, list contents,
+    handle wildcards/globs. Returns a human-readable report.
+
+    This runs ON the cluster using Spark's Hadoop filesystem, which has
+    cross-tenancy access via resource principal.
+    """
+    from aidp_executor import format_outputs
+
+    # Escape the path for embedding in Python string
+    safe_path = path.replace("'", "\\'")
+
+    code = f'''
+import json
+
+def explore_path(path, max_depth={max_depth}):
+    """Explore an OCI/HDFS path on the cluster."""
+    result = {{"path": path, "exists": False}}
+    try:
+        jvm = spark._jvm
+        hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+
+        # Handle glob patterns - use globStatus
+        if "*" in path or "?" in path or "{{" in path:
+            uri_base = path.split("*")[0].rsplit("/", 1)[0] + "/"
+            uri = jvm.java.net.URI(uri_base)
+            fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+            p = jvm.org.apache.hadoop.fs.Path(path)
+            statuses = fs.globStatus(p)
+            if statuses and len(statuses) > 0:
+                result["exists"] = True
+                result["type"] = "glob"
+                result["match_count"] = len(statuses)
+                result["sample_matches"] = []
+                for i, s in enumerate(statuses):
+                    if i >= 10:
+                        break
+                    result["sample_matches"].append(str(s.getPath()))
+            else:
+                result["exists"] = False
+                result["type"] = "glob"
+                result["match_count"] = 0
+        else:
+            uri = jvm.java.net.URI(path)
+            fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+            p = jvm.org.apache.hadoop.fs.Path(path)
+            exists = fs.exists(p)
+            result["exists"] = exists
+
+            if exists:
+                status = fs.getFileStatus(p)
+                if status.isDirectory():
+                    result["type"] = "directory"
+                    children = fs.listStatus(p)
+                    result["children"] = []
+                    for i, child in enumerate(children):
+                        if i >= 20:
+                            result["truncated"] = True
+                            break
+                        child_name = str(child.getPath()).split("/")[-1]
+                        if not child_name:
+                            child_name = str(child.getPath()).split("/")[-2]
+                        child_info = {{"name": child_name, "is_dir": child.isDirectory()}}
+                        if not child.isDirectory():
+                            child_info["size"] = child.getLen()
+                        result["children"].append(child_info)
+                else:
+                    result["type"] = "file"
+                    result["size"] = status.getLen()
+    except Exception as e:
+        result["error"] = str(e)[:300]
+
+    return result
+
+result = explore_path('{safe_path}')
+print(json.dumps(result))
+'''
+
+    exec_result = await session.execute(code, timeout=30)
+    output = format_outputs(exec_result.get("outputs", []))
+    # AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"text"}]
+    output = _unwrap_aidp_text(output)
+
+    try:
+        data = json.loads(output)
+    except Exception:
+        return f"Path exploration failed for {path}: {output[:200]}"
+
+    # Format as readable report
+    lines = [f"Path: {path}"]
+    if data.get("error"):
+        lines.append(f"  Error: {data['error'][:200]}")
+    elif not data.get("exists"):
+        lines.append("  Status: NOT FOUND")
+        # Suggest alternatives
+        suggestions = suggest_oci_path(path)
+        if suggestions:
+            lines.append("  Suggested alternatives (from S3-to-OCI mapping):")
+            for s in suggestions[:3]:
+                lines.append(f"    -> {s}")
+    else:
+        ptype = data.get("type", "unknown")
+        if ptype == "glob":
+            lines.append(f"  Status: EXISTS (glob match, {data.get('match_count', 0)} matches)")
+            for m in data.get("sample_matches", [])[:5]:
+                lines.append(f"    {m}")
+        elif ptype == "directory":
+            children = data.get("children", [])
+            lines.append(f"  Status: EXISTS (directory, {len(children)}{'+ ' if data.get('truncated') else ' '}items)")
+            for c in children[:10]:
+                prefix = "d" if c.get("is_dir") else "f"
+                size = f" ({c['size']} bytes)" if "size" in c else ""
+                lines.append(f"    [{prefix}] {c['name']}{size}")
+        elif ptype == "file":
+            lines.append(f"  Status: EXISTS (file, {data.get('size', '?')} bytes)")
+
+    return "\n".join(lines)
+
+
+def extract_storage_paths(source: str) -> List[str]:
+    """Extract oci://, s3://, dbfs:/ paths from cell source."""
+    paths = []
+    patterns = [
+        r'oci://[\w\-\.]+@[\w]+/[\w\-\./]+',
+        r's3[a]?://[\w\-\.]+/[\w\-\./]+',
+        r'dbfs:/[\w\-\./]+',
+        r'/mnt/[\w\-\./]+',
+    ]
+    for pattern in patterns:
+        paths.extend(re.findall(pattern, source))
+    return list(set(paths))
+
+
+# ─── Spark Log Fetcher ────────────────────────────────────────────────
+
+_LOG_SIGNER = None
+def _log_signer():
+    global _LOG_SIGNER
+    if not _LOG_SIGNER:
+        config = oci.config.from_file(profile_name=OCI_PROFILE)
+        _LOG_SIGNER = oci.signer.Signer(
+            tenancy=config["tenancy"], user=config["user"],
+            fingerprint=config["fingerprint"],
+            private_key_file_location=config["key_file"],
+        )
+    return _LOG_SIGNER
+
+
+def fetch_recent_spark_errors(cluster_id: str, minutes_back: int = 5) -> str:
+    """Fetch recent Spark driver AND worker error logs from AIDP.
+    Returns a compact string of unique errors for Opus context."""
+    all_errors = set()
+
+    for log_source, subject in [("driver", "spark-driver"), ("executor", "spark-executor-1")]:
+        try:
+            url = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
+                   f"/clusters/{cluster_id}/actions/searchLogs")
+
+            now = datetime.now(timezone.utc)
+            body = {
+                "timeBegin": (now - timedelta(minutes=minutes_back)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "timeEnd": now.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "logContentTypeContains": log_source,
+                "subjectContains": subject,
+                "logLevel": "error",
+            }
+
+            resp = http_requests.post(url, json=body, auth=_log_signer(),
+                                      headers={"Content-Type": "application/json"}, timeout=10)
+            if resp.status_code != 200:
+                continue
+
+            logs = resp.json()
+            items = logs.get("items", []) if isinstance(logs, dict) else []
+
+            for item in items:
+                msg = item.get("message", "") if isinstance(item, dict) else str(item)
+                for line in msg.split("\n"):
+                    clean = line.strip()
+                    if any(err in clean for err in ["Error:", "Exception:", "NameError", "TypeError",
+                        "ModuleNotFoundError", "FileNotFoundError", "RuntimeError", "ImportError",
+                        "BucketNotFound", "NotAuthorized", "ClassNotFoundException"]):
+                        clean = re.sub(r'\x1b\[[0-9;]*m', '', clean)
+                        if len(clean) > 10:
+                            all_errors.add(f"[{log_source}] {clean[:300]}")
+        except Exception:
+            continue
+
+    if all_errors:
+        return "## Recent Spark Errors (driver + worker)\n" + "\n".join(f"- {e}" for e in sorted(all_errors)[:15])
+    return ""
+
+
+# ─── Build Full Context for a Cell ───────────────────────────────────
+
+async def build_cell_context(
+    session,
+    cell_source: str,
+    cell_index: int,
+    total_cells: int,
+    notebook_path: str,
+    analysis: str,
+    dependent_context: str,
+    catalog_context: str,
+) -> str:
+    """Build full context string for Opus when migrating a cell."""
+    parts = []
+
+    # Catalog (truncate if huge)
+    if catalog_context:
+        parts.append(catalog_context[:3000])
+
+    # Dependent notebooks
+    if dependent_context:
+        parts.append(dependent_context[:2000])
+
+    # S3-to-OCI bucket mapping
+    bucket_mapping_ctx = get_bucket_mapping_context()
+    if bucket_mapping_ctx:
+        parts.append(bucket_mapping_ctx)
+
+    # Kernel state (what's been defined so far)
+    try:
+        kernel_state = await get_kernel_state(session)
+        if kernel_state:
+            parts.append(kernel_state)
+    except:
+        pass
+
+    # Verify storage paths in this cell + suggest alternatives
+    try:
+        path_verification = await verify_and_suggest_paths(session, cell_source)
+        if path_verification:
+            parts.append(path_verification)
+    except:
+        # Fallback to simple check
+        paths = extract_storage_paths(cell_source)
+        if paths:
+            path_checks = []
+            for p in paths[:5]:
+                try:
+                    exists = await check_oci_path(session, p)
+                    path_checks.append(f"  {p}: {'EXISTS' if exists else 'NOT FOUND'}")
+                except:
+                    path_checks.append(f"  {p}: (check failed)")
+            if path_checks:
+                parts.append("## Storage Paths\n" + "\n".join(path_checks))
+
+    # Analysis summary (truncated)
+    if analysis:
+        parts.append(f"## Analysis Summary\n{analysis[:1500]}")
+
+    return "\n\n".join(parts)

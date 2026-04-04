@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""
+AIDP Notebook Executor
+======================
+Executes notebook cells on an AIDP Spark cluster via WebSocket.
+Connects to the Jupyter kernel behind AIDP using OCI-signed requests.
+
+Based on the SparkExecutionService.ts from oci-aidp-ai-tools.
+
+Usage:
+    # Execute a single Python expression
+    python3 aidp_executor.py --code "print('hello from AIDP')"
+
+    # Execute all cells in a notebook
+    python3 aidp_executor.py --notebook path/to/notebook.ipynb
+
+    # Interactive REPL
+    python3 aidp_executor.py --repl
+"""
+
+import asyncio
+import json
+import os
+import struct
+import sys
+import time
+import uuid
+import argparse
+from datetime import datetime
+from typing import Optional, Dict, Any, List
+
+import oci
+import requests
+import websocket  # websocket-client (sync)
+
+# ─── Configuration ───────────────────────────────────────────────────
+
+DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+DEFAULT_CLUSTER_ID = "86120cc7-e5b0-4608-a377-92ae23e66549"
+DEFAULT_OCI_PROFILE = "NAVI"
+
+REGION_MAP = {
+    "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
+    "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
+    "sin": "ap-singapore-1", "nrt": "ap-tokyo-1", "syd": "ap-sydney-1",
+    "gru": "sa-saopaulo-1", "yyz": "ca-toronto-1", "icn": "ap-seoul-1",
+}
+
+
+# ─── OCI Signing ─────────────────────────────────────────────────────
+
+def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
+    """Create OCI signer for API authentication."""
+    config = oci.config.from_file(profile_name=profile)
+    signer = oci.signer.Signer(
+        tenancy=config["tenancy"],
+        user=config["user"],
+        fingerprint=config["fingerprint"],
+        private_key_file_location=config["key_file"],
+        private_key_content=config.get("key_content")
+    )
+    return config, signer
+
+
+def get_region_from_ocid(lake_ocid: str) -> str:
+    """Extract region from AIDP Lake OCID."""
+    parts = lake_ocid.split(".")
+    region_code = parts[3] if len(parts) > 3 else "bom"
+    return REGION_MAP.get(region_code, f"ap-mumbai-1")
+
+
+# ─── Jupyter Binary Protocol ─────────────────────────────────────────
+
+def encode_jupyter_message(channel: str, header: dict, parent_header: dict,
+                           metadata: dict, content: dict) -> bytes:
+    """Encode a Jupyter message into AIDP binary wire format.
+
+    Format: 8-byte offset count (LE), then N 8-byte offsets (LE), then N parts.
+    AIDP expects 6 parts: channel, header, parent_header, metadata, content, extra.
+    """
+    parts = [
+        channel.encode("utf-8"),
+        json.dumps(header).encode("utf-8"),
+        json.dumps(parent_header).encode("utf-8"),
+        json.dumps(metadata).encode("utf-8"),
+        json.dumps(content).encode("utf-8"),
+        b"",  # extra empty part expected by AIDP
+    ]
+
+    offset_count = len(parts)
+    offset_table_size = offset_count * 8
+    header_size = 8 + offset_table_size  # 8 for offset_count
+
+    # Calculate offsets
+    offsets = []
+    current = header_size
+    for part in parts:
+        offsets.append(current)
+        current += len(part)
+
+    # Build buffer
+    buf = bytearray()
+    buf += struct.pack("<Q", offset_count)
+    for off in offsets:
+        buf += struct.pack("<Q", off)
+    for part in parts:
+        buf += part
+
+    return bytes(buf)
+
+
+def decode_jupyter_message(data: bytes) -> Optional[dict]:
+    """Decode a binary Jupyter message from the AIDP WebSocket."""
+    if not data or len(data) < 8:
+        return None
+
+    # Check if it's JSON
+    if data[0:1] == b"{":
+        try:
+            return json.loads(data.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    try:
+        offset_count = struct.unpack("<Q", data[:8])[0]
+
+        if offset_count == 0 or offset_count > 100:
+            return None
+
+        if len(data) < 8 + offset_count * 8:
+            return None
+
+        offsets = []
+        for i in range(offset_count):
+            off = struct.unpack("<Q", data[8 + i * 8: 16 + i * 8])[0]
+            offsets.append(off)
+        offsets.append(len(data))
+
+        parts = []
+        for i in range(min(5, len(offsets) - 1)):
+            part = data[offsets[i]:offsets[i + 1]].decode("utf-8")
+            parts.append(part)
+
+        if len(parts) < 5:
+            return None
+
+        return {
+            "channel": parts[0],
+            "header": json.loads(parts[1]),
+            "parent_header": json.loads(parts[2]),
+            "metadata": json.loads(parts[3]),
+            "content": json.loads(parts[4]),
+        }
+    except Exception:
+        return None
+
+
+# ─── Jupyter Message Builders ─────────────────────────────────────────
+
+def make_execute_request(msg_id: str, session_id: str, code: str) -> bytes:
+    header = {
+        "msg_id": msg_id,
+        "username": "aidp_executor",
+        "session": session_id,
+        "date": datetime.utcnow().isoformat() + "Z",
+        "msg_type": "execute_request",
+        "version": "5.3",
+    }
+    content = {
+        "code": code,
+        "silent": False,
+        "store_history": True,
+        "user_expressions": {},
+        "allow_stdin": False,
+        "stop_on_error": True,
+    }
+    return encode_jupyter_message("shell", header, {}, {}, content)
+
+
+def make_kernel_info_request(msg_id: str, session_id: str) -> bytes:
+    header = {
+        "msg_id": msg_id,
+        "username": "aidp_executor",
+        "session": session_id,
+        "date": datetime.utcnow().isoformat() + "Z",
+        "msg_type": "kernel_info_request",
+        "version": "5.3",
+    }
+    return encode_jupyter_message("shell", header, {}, {}, {})
+
+
+# ─── AIDP Session ─────────────────────────────────────────────────────
+
+class AIDPSession:
+    """Manages a WebSocket connection to an AIDP PySpark kernel."""
+
+    def __init__(self, lake_ocid: str = DEFAULT_LAKE_OCID,
+                 workspace_id: str = DEFAULT_WORKSPACE_ID,
+                 cluster_id: str = DEFAULT_CLUSTER_ID,
+                 oci_profile: str = DEFAULT_OCI_PROFILE):
+        self.lake_ocid = lake_ocid
+        self.workspace_id = workspace_id
+        self.cluster_id = cluster_id
+        self.oci_profile = oci_profile
+
+        self.region = get_region_from_ocid(lake_ocid)
+        self.aidp_endpoint = f"https://aidp.{self.region}.oci.oraclecloud.com"
+        self.ws_host = f"c1.ws.aidp.{self.region}.oci.oraclecloud.com"
+
+        self.session_id: Optional[str] = None
+        self.kernel_id: Optional[str] = None
+        self.ws: Optional[websocket.WebSocket] = None
+        self.signer = None
+        self._oci_config = None
+        self._pending: Dict[str, dict] = {}
+        self._outputs: Dict[str, List[dict]] = {}
+        self._listener_thread = None
+        self._running = False
+
+    async def connect(self):
+        """Create a notebook session and connect the WebSocket."""
+        print(f"[AIDP] Connecting to {self.aidp_endpoint} ...")
+        print(f"[AIDP] Lake: {self.lake_ocid}")
+        print(f"[AIDP] Workspace: {self.workspace_id}")
+        print(f"[AIDP] Cluster: {self.cluster_id}")
+
+        # Init OCI signer
+        self._oci_config, self.signer = get_oci_signer(self.oci_profile)
+
+        # Step 1: Create notebook session via REST
+        session_url = (
+            f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+            f"/workspaces/{self.workspace_id}/notebook/api/sessions"
+        )
+
+        body = json.dumps({
+            "type": "notebook",
+            "name": "aidp_executor_session.ipynb",
+            "kernel": {"name": "notebook"},
+            "path": "Workspace/aidp_executor_session.ipynb",
+            "cluster_id": self.cluster_id,
+        })
+
+        resp = requests.post(session_url, data=body, auth=self.signer,
+                             headers={"Content-Type": "application/json",
+                                      "Accept": "application/json"})
+        resp.raise_for_status()
+        session_data = resp.json()
+
+        self.session_id = session_data["id"]
+        self.kernel_id = session_data["kernel"]["id"]
+        print(f"[AIDP] Session: {self.session_id}")
+        print(f"[AIDP] Kernel:  {self.kernel_id}")
+
+        # Step 2: Connect WebSocket
+        request_id = str(uuid.uuid4())
+        session_id_param = f"{request_id}---{self.session_id}"
+
+        ws_url = (
+            f"wss://{self.ws_host}/20240831/dataLakes/{self.lake_ocid}"
+            f"/notebook/workspaces/{self.workspace_id}"
+            f"/api/kernels/{self.kernel_id}/channels"
+            f"?session_id={session_id_param}"
+        )
+
+        # Sign the WebSocket upgrade request
+        sign_url = ws_url.replace("wss://", "https://")
+        ws_headers = self._sign_ws_headers(sign_url, self.ws_host)
+
+        print(f"[AIDP] Connecting WebSocket to {self.ws_host} ...")
+
+        # Use websocket-client (sync) - proven to work with AIDP
+        self.ws = websocket.WebSocket()
+        header_list = [f"{k}: {v}" for k, v in ws_headers.items()]
+        self.ws.connect(
+            ws_url,
+            header=header_list,
+            subprotocols=["v1.kernel.websocket.jupyter.org"],
+        )
+
+        print("[AIDP] WebSocket connected!")
+
+        # Start message listener thread
+        import threading
+        self._running = True
+        self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
+        self._listener_thread.start()
+
+        # Wait for kernel to be ready
+        await asyncio.sleep(2)
+
+        # Send kernel_info_request
+        ki_msg = make_kernel_info_request(str(uuid.uuid4()), self.session_id)
+        self.ws.send_binary(ki_msg)
+        await asyncio.sleep(1)
+
+        print("[AIDP] Kernel ready.")
+
+    def _sign_ws_headers(self, url: str, ws_host: str) -> dict:
+        """Sign a GET request for WebSocket upgrade using OCI signer.
+
+        Returns only date + authorization headers. The host header is NOT
+        included because the websocket library adds its own - having both
+        causes 'Duplicate Host Header' 400 errors.
+        """
+        import requests as req
+        r = req.Request("GET", url)
+        prepared = r.prepare()
+        prepared.headers = {"host": ws_host}
+        self.signer(prepared)
+
+        signed = dict(prepared.headers)
+        # Remove host (websocket lib adds its own) and content-type (no body)
+        for h in list(signed.keys()):
+            if h.lower() in ("host", "content-type", "content-length"):
+                del signed[h]
+        return signed
+
+    def _listen_sync(self):
+        """Background thread to listen for WebSocket messages."""
+        while self._running and self.ws and self.ws.connected:
+            try:
+                opcode, data = self.ws.recv_data(control_frame=True)
+                if opcode == websocket.ABNF.OPCODE_CLOSE:
+                    break
+                if opcode == websocket.ABNF.OPCODE_PING:
+                    self.ws.pong(data)
+                    continue
+                if opcode == websocket.ABNF.OPCODE_PONG:
+                    continue
+
+                if isinstance(data, str):
+                    data = data.encode("utf-8")
+
+                msg = decode_jupyter_message(data)
+                if msg:
+                    self._handle_message(msg)
+
+            except websocket.WebSocketConnectionClosedException:
+                break
+            except Exception as e:
+                if self._running:
+                    print(f"[AIDP] Listener error: {e}")
+                break
+
+    def _handle_message(self, msg: dict):
+        """Handle an incoming Jupyter message."""
+        msg_type = msg.get("header", {}).get("msg_type", "")
+        parent_id = msg.get("parent_header", {}).get("msg_id", "")
+
+        if msg_type == "stream":
+            if parent_id in self._outputs:
+                self._outputs[parent_id].append({
+                    "type": "stream",
+                    "name": msg["content"].get("name", "stdout"),
+                    "text": msg["content"].get("text", ""),
+                })
+
+        elif msg_type == "execute_result":
+            if parent_id in self._outputs:
+                self._outputs[parent_id].append({
+                    "type": "execute_result",
+                    "data": msg["content"].get("data", {}),
+                })
+
+        elif msg_type == "display_data":
+            if parent_id in self._outputs:
+                self._outputs[parent_id].append({
+                    "type": "display_data",
+                    "data": msg["content"].get("data", {}),
+                })
+
+        elif msg_type == "error":
+            if parent_id in self._outputs:
+                self._outputs[parent_id].append({
+                    "type": "error",
+                    "ename": msg["content"].get("ename", ""),
+                    "evalue": msg["content"].get("evalue", ""),
+                    "traceback": msg["content"].get("traceback", []),
+                })
+
+        elif msg_type == "execute_reply":
+            if parent_id in self._pending:
+                pending = self._pending.pop(parent_id)
+                status = msg["content"].get("status", "error")
+                outputs = self._outputs.pop(parent_id, [])
+                pending["result"]["result"] = {
+                    "status": status,
+                    "outputs": outputs,
+                }
+                pending["event"].set()
+
+    async def execute(self, code: str, timeout: float = 300) -> dict:
+        """Execute code on the AIDP kernel and return results."""
+        if not self.ws:
+            raise RuntimeError("Not connected. Call connect() first.")
+
+        import threading
+
+        msg_id = str(uuid.uuid4())
+        self._outputs[msg_id] = []
+
+        event = threading.Event()
+        result_holder = {}
+        self._pending[msg_id] = {"event": event, "result": result_holder}
+
+        # Send execute request
+        msg = make_execute_request(msg_id, self.session_id, code)
+        self.ws.send_binary(msg)
+
+        # Wait for reply (in async context, poll the threading event)
+        start = time.time()
+        while not event.is_set() and (time.time() - start) < timeout:
+            await asyncio.sleep(0.1)
+
+        if not event.is_set():
+            self._pending.pop(msg_id, None)
+            self._outputs.pop(msg_id, None)
+            return {"status": "error", "outputs": [{"type": "error",
+                     "ename": "TimeoutError",
+                     "evalue": f"Execution timed out after {timeout}s"}]}
+
+        return result_holder.get("result", {"status": "error", "outputs": []})
+
+    async def close(self):
+        """Close the session and WebSocket."""
+        self._running = False
+
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+
+        # Delete session via REST
+        if self.session_id and self.signer:
+            try:
+                delete_url = (
+                    f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+                    f"/workspaces/{self.workspace_id}/notebook/api/sessions/{self.session_id}"
+                )
+                requests.delete(delete_url, auth=self.signer)
+                print(f"[AIDP] Session {self.session_id} deleted")
+            except Exception as e:
+                print(f"[AIDP] Error deleting session: {e}")
+
+
+# ─── High-level functions ─────────────────────────────────────────────
+
+def format_outputs(outputs: list) -> str:
+    """Format cell outputs for display."""
+    parts = []
+    for out in outputs:
+        if out["type"] == "stream":
+            parts.append(out["text"])
+        elif out["type"] == "execute_result":
+            data = out.get("data", {})
+            if "text/plain" in data:
+                parts.append(data["text/plain"])
+        elif out["type"] == "display_data":
+            data = out.get("data", {})
+            if "text/plain" in data:
+                parts.append(data["text/plain"])
+            if "image/png" in data:
+                parts.append("[image/png output]")
+        elif out["type"] == "error":
+            tb = out.get("traceback", [])
+            # Strip ANSI codes
+            import re
+            clean = [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in tb]
+            parts.append("\n".join(clean))
+    return "".join(parts)
+
+
+async def execute_notebook(notebook_path: str, session: AIDPSession,
+                           stop_on_error: bool = True) -> list:
+    """Execute all code cells in a notebook on AIDP."""
+    with open(notebook_path, "r") as f:
+        nb = json.load(f)
+
+    cells = nb.get("cells", [])
+    results = []
+
+    print(f"\nExecuting {notebook_path} ({len(cells)} cells)")
+    print("=" * 60)
+
+    cell_num = 0
+    for i, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+
+        source = "".join(cell.get("source", []))
+        if not source.strip():
+            continue
+
+        # Skip magic commands that can't be sent raw
+        if source.strip().startswith("!"):
+            # Convert shell commands
+            cmd = source.strip()[1:]
+            source = f"import subprocess; subprocess.run({repr(cmd)}, shell=True)"
+
+        cell_num += 1
+        print(f"\n--- Cell {cell_num} (notebook cell {i}) ---")
+        # Show first 3 lines of code
+        lines = source.strip().split("\n")
+        preview = "\n".join(lines[:3])
+        if len(lines) > 3:
+            preview += f"\n  ... ({len(lines)} lines total)"
+        print(f"Code: {preview}")
+
+        result = await session.execute(source, timeout=300)
+        status = result.get("status", "error")
+        outputs = result.get("outputs", [])
+        output_text = format_outputs(outputs)
+
+        results.append({
+            "cell_index": i,
+            "cell_num": cell_num,
+            "status": status,
+            "output": output_text,
+            "code_preview": lines[0][:80] if lines else "",
+        })
+
+        if output_text:
+            # Truncate very long outputs
+            display = output_text[:2000]
+            if len(output_text) > 2000:
+                display += f"\n... ({len(output_text)} chars total)"
+            print(f"Output: {display}")
+
+        if status == "ok":
+            print(f"Status: OK")
+        else:
+            print(f"Status: ERROR")
+            if stop_on_error:
+                print("Stopping execution due to error.")
+                break
+
+    print(f"\n{'=' * 60}")
+    ok_count = sum(1 for r in results if r["status"] == "ok")
+    err_count = sum(1 for r in results if r["status"] != "ok")
+    print(f"Results: {ok_count} OK, {err_count} errors out of {len(results)} cells")
+
+    return results
+
+
+async def interactive_repl(session: AIDPSession):
+    """Interactive REPL for the AIDP kernel."""
+    print("\nAIDP PySpark REPL")
+    print("Type Python/PySpark code. Enter blank line to execute.")
+    print("Type 'exit' or 'quit' to end.\n")
+
+    while True:
+        try:
+            lines = []
+            prompt = ">>> "
+            while True:
+                line = input(prompt)
+                if line.strip() in ("exit", "quit") and not lines:
+                    return
+                if line == "" and lines:
+                    break
+                lines.append(line)
+                prompt = "... "
+
+            code = "\n".join(lines)
+            if not code.strip():
+                continue
+
+            result = await session.execute(code)
+            output = format_outputs(result.get("outputs", []))
+            if output:
+                print(output)
+            if result.get("status") != "ok":
+                print(f"[{result.get('status', 'error')}]")
+
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            return
+
+
+# ─── CLI ──────────────────────────────────────────────────────────────
+
+async def main():
+    parser = argparse.ArgumentParser(description="AIDP Notebook Executor")
+    parser.add_argument("--code", help="Execute a single code string")
+    parser.add_argument("--notebook", help="Execute all cells in a notebook")
+    parser.add_argument("--repl", action="store_true", help="Start interactive REPL")
+    parser.add_argument("--lake", default=DEFAULT_LAKE_OCID, help="AIDP Lake OCID")
+    parser.add_argument("--workspace", default=DEFAULT_WORKSPACE_ID, help="Workspace ID")
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER_ID, help="Cluster ID")
+    parser.add_argument("--profile", default=DEFAULT_OCI_PROFILE, help="OCI config profile")
+    parser.add_argument("--stop-on-error", action="store_true", default=True,
+                        help="Stop notebook execution on first error")
+    parser.add_argument("--output", help="Save execution results to JSON file")
+    args = parser.parse_args()
+
+    session = AIDPSession(
+        lake_ocid=args.lake,
+        workspace_id=args.workspace,
+        cluster_id=args.cluster,
+        oci_profile=args.profile,
+    )
+
+    try:
+        await session.connect()
+
+        if args.code:
+            result = await session.execute(args.code)
+            output = format_outputs(result.get("outputs", []))
+            if output:
+                print(output)
+            if result.get("status") != "ok":
+                print(f"[{result.get('status')}]")
+                sys.exit(1)
+
+        elif args.notebook:
+            results = await execute_notebook(args.notebook, session,
+                                             stop_on_error=args.stop_on_error)
+            if args.output:
+                with open(args.output, "w") as f:
+                    json.dump(results, f, indent=2)
+                print(f"\nResults saved to {args.output}")
+
+            # Exit code based on results
+            errors = sum(1 for r in results if r["status"] != "ok")
+            if errors > 0:
+                sys.exit(1)
+
+        elif args.repl:
+            await interactive_repl(session)
+
+        else:
+            parser.print_help()
+
+    finally:
+        await session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

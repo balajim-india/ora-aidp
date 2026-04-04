@@ -1,0 +1,1227 @@
+#!/usr/bin/env python3
+"""
+Job Migration Orchestrator
+============================
+Migrates 23 Databricks jobs to AIDP with:
+- DAG-ordered execution within each job
+- Claude Opus 4.6 for analysis, migration, and fixing
+- Real execution on AIDP cluster (ALL cells including writes)
+- Circuit breaker monitoring to stop on cascading failures
+- Parallel processing across jobs (20 concurrent notebooks)
+- No local storage - download, process, upload, delete
+
+Usage:
+    python3 job_migrate.py --parallel 20
+    python3 job_migrate.py --jobs Collection_FS_Job --parallel 1  # smoke test
+"""
+
+import anthropic
+import asyncio
+import json
+import os
+import sys
+import re
+import copy
+import time
+import base64
+import tempfile
+import shutil
+import argparse
+from datetime import datetime, date
+from typing import List, Dict, Optional, Tuple, Set
+from collections import defaultdict
+
+import oci
+import requests as http_requests
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from aidp_executor import AIDPSession, format_outputs
+from context_tools import (
+    load_catalog_snapshot, get_dependent_notebook_context,
+    build_cell_context, extract_notebook_dependencies,
+    fetch_recent_spark_errors,
+    build_catalog_cache,
+)
+
+# ─── Config ───────────────────────────────────────────────────────────
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
+DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/actions/downloadFileMeta"
+OCI_PROFILE = "NAVI"
+DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+OUTPUT_BASE = "/Workspace/sid-rao-oracle/job-migration"
+
+MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
+CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
+CONSECUTIVE_NB_FAIL_THRESHOLD = 2  # stop entire job
+
+# ─── OCI / Download ──────────────────────────────────────────────────
+
+_SIGNER = None
+def signer():
+    global _SIGNER
+    if not _SIGNER:
+        config = oci.config.from_file(profile_name=OCI_PROFILE)
+        _SIGNER = oci.signer.Signer(
+            tenancy=config["tenancy"], user=config["user"],
+            fingerprint=config["fingerprint"],
+            private_key_file_location=config["key_file"],
+        )
+    return _SIGNER
+
+
+def download_notebook(path: str) -> Optional[bytes]:
+    """Download a notebook from AIDP workspace."""
+    for attempt_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
+        try:
+            headers = {"Content-Type": "application/json", "path": attempt_path, "type": "NOTEBOOK"}
+            resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="")
+            if resp.status_code != 200:
+                continue
+            par_url = resp.json().get("parUrl")
+            if not par_url:
+                continue
+            resp = http_requests.get(par_url)
+            if resp.status_code == 200 and len(resp.content) > 10:
+                return resp.content
+        except Exception:
+            continue
+    return None
+
+
+# ─── Claude API ───────────────────────────────────────────────────────
+
+_CLIENT = None
+def claude():
+    global _CLIENT
+    if not _CLIENT:
+        _CLIENT = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    return _CLIENT
+
+
+# Import the prompts from agent_migrate.py
+from agent_migrate import (
+    ANALYSIS_PROMPT, MIGRATION_PROMPT, FIX_PROMPT,
+    call_opus, call_fix, call_opus_with_tools,
+    read_notebook as parse_notebook, _extract_code_from_response,
+)
+from context_tools import get_bucket_mapping_context
+
+
+# ─── Session Pool ────────────────────────────────────────────────────
+
+class SessionPool:
+    """Pool of reusable AIDP WebSocket sessions."""
+
+    def __init__(self, max_sessions: int, cluster_id: str):
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._cluster_id = cluster_id
+        self._max = max_sessions
+        self._created = 0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> AIDPSession:
+        # Try to get an existing session
+        try:
+            session = self._queue.get_nowait()
+            if session.ws and session.ws.connected:
+                return session
+            # Stale session, create new
+        except asyncio.QueueEmpty:
+            pass
+
+        # Create new session if under limit
+        async with self._lock:
+            if self._created < self._max:
+                session = AIDPSession(cluster_id=self._cluster_id)
+                await session.connect()
+                # Bootstrap aidp_compat
+                await session.execute(
+                    "# aidp_compat installed as cluster library",
+                    timeout=30
+                )
+                self._created += 1
+                return session
+
+        # At limit, wait for one to be returned
+        session = await self._queue.get()
+        if not (session.ws and session.ws.connected):
+            session = AIDPSession(cluster_id=self._cluster_id)
+            await session.connect()
+            await session.execute(
+                "# aidp_compat installed as cluster library",
+                timeout=30
+            )
+        return session
+
+    async def release(self, session: AIDPSession):
+        await self._queue.put(session)
+
+    async def close_all(self):
+        while not self._queue.empty():
+            try:
+                session = self._queue.get_nowait()
+                await session.close()
+            except:
+                pass
+
+
+# ─── Monitor / Circuit Breaker ────────────────────────────────────────
+
+async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tuple[str, str]:
+    """Ask Opus whether failures are systemic or notebook-specific.
+    Returns (verdict: 'systemic'|'notebook_specific', diagnosis).
+    """
+    error_summary = "\n---\n".join(errors[:5])
+    resp, _ = call_opus(
+        "You are a Spark migration debugging expert. Analyze these cell execution failures and determine: is this a SYSTEMIC issue (missing dependency, broken cluster config, missing table/path that affects everything) or a NOTEBOOK-SPECIFIC issue (logic error in this particular notebook)? Reply with exactly one line: SYSTEMIC: <reason> or NOTEBOOK_SPECIFIC: <reason>",
+        f"Notebook: {notebook_path}\n\nConsecutive failures:\n{error_summary}",
+        max_tokens=500
+    )
+    resp = resp.strip()
+    if resp.upper().startswith("SYSTEMIC"):
+        return "systemic", resp
+    return "notebook_specific", resp
+
+
+# ─── Cell Migration Prompt ────────────────────────────────────────────
+
+CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
+
+Context:
+- aidp_compat is installed as a cluster library (just import it, no sys.path needed)
+- spark and sc are pre-initialized
+- /Workspace/ paths work as-is for local file access. ALL notebooks and files are under /Workspace/
+- OCI paths (oci://) work via BmcFilesystem with resource principal auth (cross-tenancy access OK)
+- All Navi JARs are on classpath (Hudi, Spade, FeatureLibrary, UPI, SMS Parser, Decrypt UDF)
+
+CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run):
+- %run cells are handled BEFORE reaching you - you will NOT see %run cells.
+- If the cell calls dbutils.notebook.run(), the target notebook MUST already be migrated.
+  The MIGRATED DEPENDENCY PATHS section below lists the migrated paths.
+  Use the EXACT migrated path provided. Do NOT invent paths or guess.
+- If a notebook path is NOT in the migrated dependency list, do NOT call it.
+  Instead, use read_notebook_source tool to check what that notebook does,
+  and inline the relevant logic or raise an error explaining the dependency is missing.
+- NEVER generate code that calls dbutils.notebook.run() on a non-migrated original Databricks path.
+
+CRITICAL - SLACK / NOTIFICATIONS:
+- Do NOT migrate Slack webhook calls, email notifications, or any external alerting code.
+- Replace Slack/notification cells with a comment: # SKIP: Slack notification disabled for AIDP migration
+- This includes: requests.post to Slack webhooks, send_slack_message, slack_alert, etc.
+
+CRITICAL - OCI STORAGE PATH RULES:
+- S3 paths (s3://bucket/...) must be translated to OCI (oci://oci-bucket@namespace/...)
+- The S3-to-OCI bucket mapping is provided in the context below
+- IMPORTANT: Different buckets live in DIFFERENT namespaces. Do NOT assume all buckets use @bmhoofc0wv5e
+- The AIDP workspace namespace is bmhoofc0wv5e, but DATA buckets are often in other namespaces
+  (e.g. bm5q8tugc2bl for data lake, bmowxc3o7dxz for NFS, bm3ajfgrgk6k for collections)
+- Storage path verification results are provided below - use them to pick correct paths
+- If a path is marked NOT FOUND with a suggested alternative that EXISTS, use the alternative
+- Use the explore_path tool to verify specific paths or globs if you need more info
+- Use suggest_oci_path to look up S3/DBFS to OCI mappings
+- Use run_on_cluster to test if data is readable before finalizing path choices
+
+Rules:
+- Convert %sql to sql('''...''')
+- Convert %pip to subprocess.check_call
+- Convert %sh to subprocess.run
+- Replace aidp_dbutils imports with: from aidp_compat import dbutils, display, displayHTML, sql, translate_path
+- Comment out spark.databricks.* configs
+- If cell reads and writes same path, add .cache() before write [CONSISTENCY_RISK]
+- Keep logic identical, only change Databricks-specific APIs
+
+Return ONLY the migrated Python code. No markdown, no explanation."""
+
+
+# ─── Per-Notebook Logger ──────────────────────────────────────────────
+
+class NotebookLog:
+    """Per-notebook log that captures all output for the report."""
+    def __init__(self, notebook_path: str, job_name: str, task_key: str):
+        self.lines = []
+        self.notebook_path = notebook_path
+        self.job_name = job_name
+        self.task_key = task_key
+
+    def log(self, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        self.lines.append(line)
+        # Also print to stdout with job/task prefix for visibility
+        print(f"  [{self.job_name}/{self.task_key}] {msg}")
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+# ─── Notebook Processing ─────────────────────────────────────────────
+
+async def process_notebook(
+    notebook_path: str,
+    session: AIDPSession,
+    job_name: str,
+    task_key: str,
+    parameters: Dict[str, str],
+    run_all: bool = True,
+    session_pool=None,  # for reconnect on systemic errors
+    dep_path_map: Dict[str, str] = None,  # original_path -> migrated_path for %run deps
+) -> dict:
+    """Cell-by-cell: download -> analyze whole notebook -> migrate each cell -> execute -> fix."""
+
+    output_dir = f"{OUTPUT_BASE}/{job_name}/{task_key}"
+    log = NotebookLog(notebook_path, job_name, task_key)
+    log.log(f"START: {notebook_path}")
+
+    tmpdir = tempfile.mkdtemp(prefix="aidp_job_")
+    total_tokens = 0
+
+    try:
+        # ── Download ──
+        content = download_notebook(notebook_path)
+        if not content:
+            log.log("DOWNLOAD FAILED")
+            return {"path": notebook_path, "task": task_key, "status": "DOWNLOAD_FAILED"}
+
+        local_nb = os.path.join(tmpdir, "original.ipynb")
+        with open(local_nb, 'wb') as f:
+            f.write(content)
+
+        nb, original_outputs, readable = parse_notebook(local_nb)
+        cells = nb.get("cells", [])
+        total_cells = len(cells)
+        code_cells = sum(1 for c in cells if c.get("cell_type") == "code" and "".join(c.get("source", [])).strip())
+        markdown_cells = sum(1 for c in cells if c.get("cell_type") == "markdown")
+        raw_cells = sum(1 for c in cells if c.get("cell_type") == "raw")
+        empty_code = total_cells - code_cells - markdown_cells - raw_cells
+        log.log(f"Downloaded: {total_cells} cells ({code_cells} code, {markdown_cells} markdown, {raw_cells} raw, {empty_code} empty)")
+
+        # ── Step 0: Gather context for Opus ──
+        catalog_context = load_catalog_snapshot()
+        deps = extract_notebook_dependencies(readable)
+        downloaded_deps = {}
+        for dep in deps:
+            dep_normalized = dep.lstrip("/")
+            if dep_normalized.startswith("Workspace/"):
+                dep_normalized = dep_normalized[len("Workspace/"):]
+            if not dep_normalized.endswith(".ipynb"):
+                dep_normalized += ".ipynb"
+            dep_content = download_notebook(dep_normalized)
+            if dep_content:
+                downloaded_deps[dep_normalized] = dep_content
+        dependent_context = get_dependent_notebook_context(content.decode('utf-8', errors='replace'), downloaded_deps)
+        log.log(f"Context: {len(deps)} deps loaded, {len(downloaded_deps)} found, catalog={len(catalog_context)} chars")
+
+        # ── Step 1: Analyze whole notebook (Opus with tools) ──
+        log.log("Analyzing with Opus...")
+        bucket_mapping_ctx = get_bucket_mapping_context()
+        analysis_input = f"Analyze for migration:\nPath: {notebook_path}\nJob: {job_name}\nTask: {task_key}\nParams: {json.dumps(parameters)}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:3000]}\n\n{dependent_context[:2000]}\n\n```\n{readable}\n```"
+        analysis, usage = await call_opus_with_tools(ANALYSIS_PROMPT, analysis_input,
+            session=session, max_tokens=32000, log_fn=log.log)
+        total_tokens += usage["input"] + usage["output"]
+        log.log(f"Analysis complete ({usage['input']+usage['output']} tokens)")
+
+        # ── Step 2: Inject parameters ──
+        if parameters:
+            params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
+            await session.execute(params_code, timeout=30)
+
+        # ── Step 3: Bootstrap aidp_compat ──
+        bootstrap = "from aidp_compat import dbutils, display, displayHTML, sql, translate_path"
+        await session.execute(bootstrap, timeout=30)
+
+        # ── Step 4: Cell-by-cell migrate + execute + fix ──
+        log.log(f"Processing {total_cells} cells ({code_cells} code to migrate+execute)...")
+        cell_results = []
+        executed_code = []
+        migrated_cells = []
+        cells_ok = 0
+        cells_failed = 0
+        skip_markdown = 0
+        skip_raw = 0
+        skip_empty = 0
+        cells_fixed = 0
+        consecutive_failures = 0
+        monitor_decisions = []
+        job_should_stop = False
+        migration_notes = []
+
+        for i, cell in enumerate(cells):
+            cell_type = cell.get("cell_type", "unknown")
+            source = "".join(cell.get("source", []))
+
+            # Skip non-code cells with specific reason
+            if cell_type == "markdown":
+                migrated_cells.append(cell)
+                cell_results.append({"cell": i, "status": "skipped", "reason": "markdown"})
+                skip_markdown += 1
+                continue
+            elif cell_type == "raw":
+                migrated_cells.append(cell)
+                cell_results.append({"cell": i, "status": "skipped", "reason": "raw"})
+                skip_raw += 1
+                continue
+            elif cell_type != "code" or not source.strip():
+                migrated_cells.append(cell)
+                cell_results.append({"cell": i, "status": "skipped", "reason": "empty"})
+                skip_empty += 1
+                continue
+
+            # ── Gather cell-level context ──
+            try:
+                cell_context = await build_cell_context(
+                    session, source, i, total_cells, notebook_path,
+                    analysis, dependent_context, catalog_context
+                )
+            except Exception:
+                cell_context = f"Analysis:\n{analysis[:1500]}"
+
+            # ── Check if this is a %run cell we can handle deterministically ──
+            is_run_cell = source.strip().startswith("%run")
+
+            if is_run_cell and dep_path_map:
+                # Handle %run cells entirely ourselves - no Opus needed
+                # Extract the path from the %run line
+                run_line = source.strip()[4:].strip()  # remove %run
+                run_path = run_line.split()[0]  # first token is the path
+                # Remove any $param references
+                run_path = re.sub(r'\$\w+', '', run_path).strip()
+                if not run_path.endswith(".ipynb"):
+                    run_path += ".ipynb"
+
+                # Look up the migrated path
+                migrated_run_path = None
+                for orig, mig in dep_path_map.items():
+                    if mig and (orig == run_path or run_path.endswith(orig) or orig.endswith(run_path.lstrip("/"))):
+                        migrated_run_path = mig
+                        break
+
+                if migrated_run_path:
+                    migrated_code = f'dbutils.notebook.run("{migrated_run_path}", timeout_seconds=3600)'
+                else:
+                    # No migrated version found - use original path
+                    migrated_code = f'dbutils.notebook.run("{run_path}", timeout_seconds=3600)'
+
+                migration_notes.append(f"Cell {i}: %run converted deterministically")
+                log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
+            else:
+                # ── Migrate this cell with Opus (with tool use for path exploration) ──
+                migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
+                    f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_context}\n\n```python\n{source}\n```",
+                    session=session, max_tokens=64000, log_fn=log.log)
+                total_tokens += usage["input"] + usage["output"]
+
+                # Clean response - extract code, strip explanation text
+                migrated_code = _extract_code_from_response(migrate_resp)
+
+                if migrated_code != source:
+                    migration_notes.append(f"Cell {i}: migrated by Opus")
+
+            migrated_cell = copy.deepcopy(cell)
+            migrated_cell["source"] = [migrated_code]
+            migrated_cell["outputs"] = []
+            migrated_cells.append(migrated_cell)
+
+            # ── Execute + Verify + Fix loop (up to 10 attempts) ──
+            MAX_CELL_RETRIES = 10
+            current_code = migrated_code
+            cell_passed = False
+            orig_output = original_outputs[i] if i < len(original_outputs) else None
+
+            for attempt in range(MAX_CELL_RETRIES):
+                # ── Execute ──
+                try:
+                    result = await session.execute(current_code, timeout=14400)
+                except Exception as exec_err:
+                    log.log(f"Cell {i}: session error: {str(exec_err)[:100]}")
+                    if session_pool:
+                        try:
+                            await session_pool.release(session)
+                            session = await session_pool.acquire()
+                            await session.execute(bootstrap, timeout=30)
+                            if parameters:
+                                await session.execute(params_code, timeout=30)
+                            for prev_code in executed_code[-5:]:
+                                try: await session.execute(prev_code, timeout=60)
+                                except: pass
+                            log.log(f"Cell {i}: reconnected, retrying...")
+                            result = await session.execute(current_code, timeout=14400)
+                        except:
+                            result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(exec_err)[:200]}]}
+                    else:
+                        result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(exec_err)[:200]}]}
+
+                status = result.get("status", "error")
+                raw_outputs = result.get("outputs", [])
+                output = format_outputs(raw_outputs)
+
+                # Debug: log raw result if output is empty on error
+                if status != "ok" and not output:
+                    log.log(f"  DEBUG raw result keys: {list(result.keys())}")
+                    log.log(f"  DEBUG raw outputs ({len(raw_outputs)}): {str(raw_outputs)[:500]}")
+                    log.log(f"  DEBUG status: {status}")
+
+                # ── Verify (4 checks) ──
+                verification_issues = []
+
+                if status != "ok":
+                    verification_issues.append(f"Execution error: {output[:500]}")
+                else:
+                    # Check 1: Error patterns in stdout (exclude warnings)
+                    error_patterns = ["Traceback", "Exception:", "FileNotFoundError", "NameError", "TypeError", "ModuleNotFoundError", "ImportError", "AttributeError", "KeyError", "ValueError"]
+                    # Lines that are warnings, not errors
+                    warning_patterns = ["WARN", "WARNING", "should be int, but was", "deprecated", "FutureWarning", "UserWarning", "DeprecationWarning"]
+                    for pat in error_patterns:
+                        if pat in (output or ""):
+                            # Check it's not just in a warning line
+                            is_warning = False
+                            for line in (output or "").split("\n"):
+                                if pat in line:
+                                    if any(wp in line for wp in warning_patterns):
+                                        is_warning = True
+                                        break
+                            if not is_warning:
+                                verification_issues.append(f"Error pattern in output: '{pat}' found")
+                                break
+
+                    # Check 2: Validate DataFrame outputs (if cell creates/transforms DataFrames)
+                    if any(kw in current_code for kw in [".read.", "spark.sql(", "spark.table(", ".filter(", ".groupBy(", ".join("]):
+                        try:
+                            check_result = await session.execute(
+                                "import json; _vars = {k: str(type(v).__name__) for k,v in list(locals().items())[-10:] if hasattr(v, 'count') and 'DataFrame' in type(v).__name__}; print(json.dumps(_vars))",
+                                timeout=15)
+                            # If we got here without error, DataFrames are accessible
+                        except:
+                            pass
+
+                    # Check 3: Fetch Spark logs for silent errors
+                    spark_errors = fetch_recent_spark_errors(session.cluster_id, minutes_back=1)
+                    if spark_errors and "BucketNotFound" in spark_errors:
+                        verification_issues.append(f"Spark log error: {spark_errors[:300]}")
+
+                    # Check 4: Ask Opus to evaluate the output (with tools for path/data verification)
+                    if output and len(output.strip()) > 10:
+                        orig_context = f"\n\nOriginal Databricks output for this cell:\n```\n{orig_output}\n```" if orig_output else "\n\n(No original output available for comparison)"
+                        bucket_ctx = get_bucket_mapping_context()
+                        eval_prompt = """You are verifying a migrated Spark cell's output on AIDP (Spark 3.5).
+
+Reply with EXACTLY:
+'PASS: <reason>' if the output looks correct, OR
+'ISSUE: <description> | FIX: <specific suggestion for fixing the code>' if there is a real problem.
+
+You have tools to verify paths and data availability. If the error involves a missing path or table,
+use explore_path or suggest_oci_path to check if the data exists elsewhere (different namespace).
+Use run_on_cluster to test fixes before recommending them.
+
+IMPORTANT - these are NOT issues (reply PASS):
+- Spark warnings like "spark.sql.shuffle.partitions should be int, but was auto"
+- Deprecation warnings, FutureWarnings, UserWarnings
+- Minor formatting differences from original output
+- Empty output when the cell is an assignment, import, or function definition (no output expected)
+- Different timestamps, dates, or row counts (data may have changed between Databricks and AIDP)
+- Missing original output to compare against
+- Data count differences when the data exists but has different volume on AIDP
+
+These ARE issues (reply ISSUE with FIX suggestion):
+- Python exceptions (NameError, TypeError, FileNotFoundError, etc.)
+- Tracebacks indicating code failure
+- "Table not found" or "Path does not exist" errors (use tools to find correct path)
+- Completely empty output when the original had substantial data output AND you verified the data should exist"""
+                        eval_resp, eval_usage = await call_opus_with_tools(
+                            eval_prompt,
+                            f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{output}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
+                            session=session, max_tokens=4000, log_fn=log.log
+                        )
+                        total_tokens += eval_usage["input"] + eval_usage["output"]
+                        eval_line = eval_resp.strip().split("\n")[0]
+                        if eval_line.upper().startswith("ISSUE"):
+                            verification_issues.append(f"Opus evaluation: {eval_line}")
+                            # Extract FIX suggestion if present
+                            if "FIX:" in eval_line:
+                                eval_fix_suggestion = eval_line.split("FIX:", 1)[1].strip()
+                            else:
+                                eval_fix_suggestion = ""
+
+                # ── If verified OK, accept the cell ──
+                if not verification_issues:
+                    cell_passed = True
+                    consecutive_failures = 0
+                    executed_code.append(current_code)
+
+                    # Inject execution output into notebook cell
+                    nb_outputs = []
+                    for ro in raw_outputs:
+                        if ro.get("type") == "stream":
+                            nb_outputs.append({"output_type": "stream", "name": ro.get("name", "stdout"), "text": [ro.get("text", "")]})
+                        elif ro.get("type") == "execute_result":
+                            nb_outputs.append({"output_type": "execute_result", "data": ro.get("data", {}), "metadata": ro.get("metadata", {}), "execution_count": None})
+                        elif ro.get("type") == "error":
+                            nb_outputs.append({"output_type": "error", "ename": ro.get("ename", ""), "evalue": ro.get("evalue", ""), "traceback": ro.get("traceback", [])})
+                    migrated_cells[-1]["outputs"] = nb_outputs
+
+                    if attempt > 0:
+                        cells_fixed += 1
+                        migrated_cells[-1]["source"] = [current_code]
+                        migration_notes.append(f"Cell {i}: auto-fixed (attempt {attempt})")
+
+                    match_detail = None
+                    if orig_output:
+                        if " ".join(orig_output.strip().split()) == " ".join((output or "").strip().split()):
+                            match_detail = "exact match"
+                        else:
+                            match_detail = "differs"
+
+                    cell_results.append({
+                        "cell": i, "status": "ok",
+                        "attempts": attempt + 1, "fixed": attempt > 0,
+                        "code": current_code[:2000], "output": (output or "")[:3000],
+                        "original_output": (orig_output[:1000] if orig_output else None),
+                        "output_match": match_detail,
+                    })
+                    cells_ok += 1
+                    fix_note = f" (fixed attempt {attempt})" if attempt > 0 else ""
+                    log.log(f"Cell {i}/{total_cells}: OK{fix_note}")
+                    break
+
+                # ── Verification failed - fix with Opus ──
+                consecutive_failures += 1
+                issue_summary = "; ".join(verification_issues)
+                log.log(f"Cell {i}/{total_cells}: VERIFY FAIL (attempt {attempt+1}/10): {issue_summary[:300]}")
+                if output:
+                    # Log full output for debugging
+                    for line in (output or "").split("\n")[:20]:
+                        if line.strip():
+                            log.log(f"  OUTPUT: {line[:200]}")
+
+                # Circuit breaker for systemic issues
+                if consecutive_failures >= CONSECUTIVE_FAIL_THRESHOLD and attempt == 0:
+                    recent_errors = [cr.get("output", "") for cr in cell_results[-3:] if cr.get("status") == "error"]
+                    recent_errors.append(issue_summary)
+                    verdict, diagnosis = await monitor_analyze_failures(recent_errors, notebook_path)
+                    monitor_decisions.append({"cell": i, "verdict": verdict, "diagnosis": diagnosis})
+                    log.log(f"MONITOR: {verdict} - {diagnosis[:150]}")
+                    if verdict == "systemic":
+                        if session_pool and "unknown error" in (output or "").lower():
+                            try:
+                                await session_pool.release(session)
+                                session = await session_pool.acquire()
+                                await session.execute(bootstrap, timeout=30)
+                                if parameters: await session.execute(params_code, timeout=30)
+                                consecutive_failures = 0
+                                log.log("Reconnected - retrying")
+                                continue
+                            except: pass
+                        job_should_stop = True
+                        cell_results.append({"cell": i, "status": "error", "code": current_code[:1000], "output": (output or "")[:2000], "monitor": diagnosis})
+                        cells_failed += 1
+                        break
+
+                if attempt < MAX_CELL_RETRIES - 1:
+                    try:
+                        spark_logs = fetch_recent_spark_errors(session.cluster_id, minutes_back=2)
+                        orig_context = f"\n\nOriginal Databricks output:\n```\n{orig_output[:2000]}\n```" if orig_output else ""
+                        # Include bucket mapping context for path fixes
+                        bucket_ctx = get_bucket_mapping_context()
+                        fix_context = f"{bucket_ctx}\n\n{catalog_context[:5000]}\n\n{dependent_context[:5000]}\n\n{analysis[:3000]}{orig_context}"
+                        if spark_logs:
+                            fix_context += f"\n\n{spark_logs}"
+                        fix_context += f"\n\nVerification issues: {issue_summary}"
+                        # Include evaluator's fix suggestion
+                        eval_fix = locals().get('eval_fix_suggestion', '')
+                        if eval_fix:
+                            fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
+                        current_code = await call_fix(current_code, output or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log)
+                        total_tokens += 500
+                    except:
+                        break
+                else:
+                    log.log(f"Cell {i}/{total_cells}: FAILED after {MAX_CELL_RETRIES} attempts - FAILING JOB")
+                    cell_results.append({"cell": i, "status": "error", "attempts": MAX_CELL_RETRIES, "code": current_code[:1000], "output": (output or "")[:2000]})
+                    cells_failed += 1
+                    job_should_stop = True  # fail the job after 10 retries on a single cell
+
+            if job_should_stop:
+                remaining = total_cells - i - 1
+                log.log(f"JOB FAILED: stopping, {remaining} cells blocked")
+                for j in range(i + 1, total_cells):
+                    cell_results.append({"cell": j, "status": "blocked"})
+                break
+
+        cells_skipped = skip_markdown + skip_raw + skip_empty
+        overall = "PASS" if cells_failed == 0 else "PARTIAL" if cells_ok > 0 else "FAIL"
+        log.log(f"RESULT: {overall} | OK:{cells_ok} Fail:{cells_failed} Skip:{cells_skipped} (md:{skip_markdown} raw:{skip_raw} empty:{skip_empty}) Fix:{cells_fixed}")
+
+        # ── Build reports ──
+        test_report = f"""# Test Report: {notebook_path}
+## Job: {job_name} | Task: {task_key}
+## Result: **{overall}**
+
+| Metric | Count |
+|--------|-------|
+| Total cells | {total_cells} |
+| Code cells executed | {cells_ok} OK, {cells_failed} failed |
+| Auto-fixed | {cells_fixed} |
+| Skipped: markdown | {skip_markdown} |
+| Skipped: raw | {skip_raw} |
+| Skipped: empty | {skip_empty} |
+| Parameters | {json.dumps(parameters)} |
+| Dependent notebooks | {len(deps)} ({len(downloaded_deps)} loaded) |
+| Claude tokens | {total_tokens:,} |
+| Date | {datetime.now().isoformat()} |
+
+"""
+        if monitor_decisions:
+            test_report += "## Monitor Decisions\n"
+            for md in monitor_decisions:
+                test_report += f"- Cell {md['cell']}: **{md['verdict']}** - {md['diagnosis']}\n"
+            test_report += "\n"
+
+        test_report += "## Cell Results\n"
+        for cr in cell_results:
+            ci = cr["cell"]
+            st = cr.get("status", "?")
+            reason = cr.get("reason", "")
+
+            if st == "skipped":
+                test_report += f"\n### Cell {ci} - SKIPPED ({reason})\n"
+                continue
+            if st == "blocked":
+                test_report += f"\n### Cell {ci} - BLOCKED\n"
+                continue
+
+            test_report += f"\n### Cell {ci} - {st.upper()}\n"
+            if cr.get("fixed"):
+                test_report += f"*Auto-fixed on attempt {cr.get('attempts')}*\n"
+            if cr.get("code"):
+                test_report += f"\n```python\n{cr['code']}\n```\n"
+            if cr.get("output"):
+                test_report += f"\n**Output:**\n```\n{cr['output']}\n```\n"
+            if cr.get("original_output"):
+                test_report += f"\n**Original output:** `{cr['original_output'][:300]}`\n"
+            if cr.get("output_match"):
+                test_report += f"**Match:** {cr['output_match']}\n"
+            if cr.get("monitor"):
+                test_report += f"\n**Monitor:** {cr['monitor']}\n"
+
+        # Save and upload artifacts
+        try:
+            analysis_path = os.path.join(tmpdir, "analysis_report.md")
+            with open(analysis_path, 'w') as f:
+                f.write(f"# Analysis: {notebook_path}\n\n{analysis}")
+
+            migration_report_path = os.path.join(tmpdir, "migration_report.md")
+            with open(migration_report_path, 'w') as f:
+                notes = "\n".join(f"- {n}" for n in migration_notes)
+                f.write(f"# Migration Report: {notebook_path}\n\n## Changes\n{notes}\n")
+
+            test_report_path = os.path.join(tmpdir, "test_report.md")
+            with open(test_report_path, 'w') as f:
+                f.write(test_report)
+
+            final_nb_path = os.path.join(tmpdir, "final.ipynb")
+            final_nb = copy.deepcopy(nb)
+            final_nb["cells"] = migrated_cells
+            with open(final_nb_path, 'w') as f:
+                json.dump(final_nb, f, indent=1)
+
+            log_path = os.path.join(tmpdir, "execution_log.txt")
+            with open(log_path, 'w') as f:
+                f.write(log.text())
+
+            log.log("Uploading artifacts...")
+
+            # Save migrated notebook to MIGRATED_BASE so child deps can find it
+            # The file must be directly at the path (not final.ipynb inside a dir)
+            nb_norm = normalize_nb_path(notebook_path)
+            if not nb_norm.endswith(".ipynb"):
+                nb_norm += ".ipynb"
+            migrated_nb_path = f"{MIGRATED_BASE}/{nb_norm}"
+            await session.execute(f"import os; os.makedirs('{output_dir}', exist_ok=True)", timeout=30)
+            await session.execute(f"import os; os.makedirs(os.path.dirname('{migrated_nb_path}'), exist_ok=True)", timeout=30)
+
+            # Upload to both the job output dir AND the migrated-notebooks dir
+            upload_targets = [
+                (final_nb_path, migrated_nb_path),  # migrated notebook for dep resolution
+            ]
+            for local_file, remote_name in [
+                (analysis_path, "analysis_report.md"),
+                (migration_report_path, "migration_report.md"),
+                (test_report_path, "test_report.md"),
+                (final_nb_path, "final.ipynb"),
+                (log_path, "execution_log.txt"),
+            ]:
+                with open(local_file, 'r') as f:
+                    content_str = f.read()
+                b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
+                remote_path = f"{output_dir}/{remote_name}"
+
+                # Upload in chunks if large
+                CHUNK = 45000
+                if len(b64) <= CHUNK:
+                    await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
+with builtins.open('{remote_path}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+""", timeout=60)
+                else:
+                    # Write in chunks
+                    chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
+                    await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
+with builtins.open('{remote_path}', 'wb') as f:
+    f.write(base64.b64decode('{chunks[0]}'))
+""", timeout=60)
+                    for chunk in chunks[1:]:
+                        await session.execute(f"""
+import base64, builtins
+with builtins.open('{remote_path}', 'ab') as f:
+    f.write(base64.b64decode('{chunk}'))
+""", timeout=60)
+
+                log.log(f"  Uploaded: {remote_name} ({len(content_str):,} chars)")
+
+            # Upload migrated notebook to MIGRATED_BASE for dep resolution
+            for local_file, remote_target in upload_targets:
+                with open(local_file, 'r') as f:
+                    content_str = f.read()
+                b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
+                CHUNK = 45000
+                if len(b64) <= CHUNK:
+                    await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_target}'), exist_ok=True)
+with builtins.open('{remote_target}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+""", timeout=60)
+                else:
+                    chunks = [b64[j:j+CHUNK] for j in range(0, len(b64), CHUNK)]
+                    await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{remote_target}'), exist_ok=True)
+with builtins.open('{remote_target}', 'wb') as f:
+    f.write(base64.b64decode('{chunks[0]}'))
+""", timeout=60)
+                    for chunk in chunks[1:]:
+                        await session.execute(f"""
+import base64, builtins
+with builtins.open('{remote_target}', 'ab') as f:
+    f.write(base64.b64decode('{chunk}'))
+""", timeout=60)
+                log.log(f"  Uploaded migrated notebook to: {remote_target}")
+
+            log.log("Upload complete")
+
+        except Exception as upload_err:
+            log.log(f"Upload failed: {str(upload_err)[:200]}")
+
+        log.log(f"DONE: {overall}")
+        return {
+            "path": notebook_path, "task": task_key, "job": job_name,
+            "status": overall, "ok": cells_ok, "failed": cells_failed,
+            "skipped": cells_skipped, "fixed": cells_fixed,
+            "skip_markdown": skip_markdown, "skip_raw": skip_raw, "skip_empty": skip_empty,
+            "total_cells": total_cells, "code_cells": code_cells,
+            "tokens": total_tokens, "job_should_stop": job_should_stop,
+            "monitor_decisions": monitor_decisions,
+        }
+
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ─── Dependency Scanner & Recursive Migration ────────────────────────
+
+MIGRATED_BASE = f"{OUTPUT_BASE}/migrated-notebooks"
+# Track what's been migrated: path -> migrated_path
+_migration_cache: Dict[str, str] = {}
+
+
+def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]]]:
+    """Scan notebook for %run and dbutils.notebook.run dependencies.
+    Returns list of (notebook_path, parameters_dict)."""
+    try:
+        nb = json.loads(notebook_content.decode('utf-8', errors='replace'))
+    except:
+        return []
+
+    deps = []
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        source = "".join(cell.get("source", []))
+
+        # %run /path $param1 $param2
+        for match in re.finditer(r'%run\s+(/[^\n]+)', source):
+            run_line = match.group(1).strip()
+            parts = run_line.split()
+            path = parts[0]
+            # Extract $param references
+            params = {}
+            for p in parts[1:]:
+                if p.startswith("$"):
+                    params[p[1:]] = ""  # param name without $
+            # Clean path
+            path = re.sub(r'\$\w+', '', path).strip()
+            if not path.endswith(".ipynb"):
+                path += ".ipynb"
+            deps.append((path, params))
+
+        # dbutils.notebook.run("path", ...)
+        for match in re.finditer(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+            path = match.group(1)
+            if not path.endswith(".ipynb"):
+                path += ".ipynb"
+            deps.append((path, {}))
+
+        # oidlUtils.notebook.run
+        for match in re.finditer(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+            path = match.group(1)
+            if not path.endswith(".ipynb"):
+                path += ".ipynb"
+            deps.append((path, {}))
+
+    return deps
+
+
+def normalize_nb_path(path: str) -> str:
+    """Normalize a notebook path to workspace-relative form."""
+    if path.startswith("/Workspace/"):
+        return path[len("/Workspace/"):]
+    if path.startswith("/"):
+        return path[1:]
+    return path
+
+
+async def ensure_migrated(
+    notebook_path: str,
+    session: AIDPSession,
+    depth: int = 0,
+    job_name: str = "_deps",
+) -> Optional[str]:
+    """Recursively ensure a notebook and all its %run deps are migrated.
+    Returns the migrated path, or None if migration failed.
+
+    Flow:
+    1. Check if already migrated (cache) → return cached path
+    2. Download the notebook
+    3. Scan for %run dependencies
+    4. Recursively ensure_migrated for each dep (depth-first)
+    5. Migrate this notebook (replacing %run paths with migrated paths)
+    6. Test on cluster
+    7. Save migrated version to MIGRATED_BASE
+    8. Cache the result
+    """
+    normalized = normalize_nb_path(notebook_path)
+    if not normalized.endswith(".ipynb"):
+        normalized += ".ipynb"
+    indent = "  " * depth
+
+    # The migrated path is where the notebook will be saved
+    migrated_path = f"{MIGRATED_BASE}/{normalized}"
+
+    # Check cache
+    if normalized in _migration_cache:
+        print(f"{indent}[dep] Already migrated: {normalized}")
+        return _migration_cache[normalized]
+
+    # Check if already on workspace from a previous run
+    check_path = migrated_path
+    try:
+        check_result = await session.execute(
+            f"import os; print(os.path.exists('{check_path}'))", timeout=10)
+        check_output = format_outputs(check_result.get("outputs", []))
+        if "True" in check_output:
+            print(f"{indent}[dep] Found existing migration: {check_path}")
+            _migration_cache[normalized] = check_path
+            return check_path
+    except:
+        pass
+
+    print(f"{indent}[dep] Migrating dependency: {normalized}")
+
+    # Download
+    content = download_notebook(normalized)
+    if not content:
+        print(f"{indent}[dep] CANNOT DOWNLOAD: {normalized}")
+        _migration_cache[normalized] = None
+        return None
+
+    # Scan for sub-dependencies
+    sub_deps = scan_for_run_deps(content)
+    if sub_deps:
+        print(f"{indent}[dep] {normalized} has {len(sub_deps)} sub-deps: {[d[0] for d in sub_deps]}")
+
+    # Deduplicate sub-deps
+    seen = set()
+    unique_sub_deps = []
+    for dep_path, dep_params in sub_deps:
+        if dep_path not in seen:
+            seen.add(dep_path)
+            unique_sub_deps.append((dep_path, dep_params))
+
+    # Recursively migrate sub-deps first (leaf nodes first)
+    dep_path_map = {}
+    for dep_path, dep_params in unique_sub_deps:
+        dep_normalized = normalize_nb_path(dep_path)
+        migrated_dep = await ensure_migrated(
+            dep_normalized, session, depth + 1, job_name)
+        if migrated_dep:
+            dep_path_map[dep_path] = migrated_dep
+            dep_path_map[dep_normalized] = migrated_dep
+            if dep_path.endswith(".ipynb"):
+                dep_path_map[dep_path[:-6]] = migrated_dep
+            if not dep_path.startswith("/Workspace/"):
+                dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+
+    # Now migrate this notebook
+    result = await process_notebook(
+        normalized, session, job_name, f"dep_{os.path.basename(normalized)}",
+        parameters={}, run_all=True, session_pool=None,
+        dep_path_map=dep_path_map,
+    )
+
+    if result.get("status") in ("PASS", "PARTIAL"):
+        _migration_cache[normalized] = migrated_path
+        print(f"{indent}[dep] Migrated OK: {normalized} -> {migrated_path}")
+        return migrated_path
+    else:
+        print(f"{indent}[dep] MIGRATION FAILED: {normalized}")
+        _migration_cache[normalized] = None
+        return None
+
+
+# ─── Job Processing ──────────────────────────────────────────────────
+
+async def process_job(job: dict, session: AIDPSession) -> dict:
+    """Process one job, respecting DAG layer ordering."""
+    job_name = job["job_name"]
+    layers = job.get("execution_layers", [])
+    tasks_by_key = {t["task_key"]: t for t in job["tasks"]}
+    parameters = job.get("parameters", {})
+
+    print(f"\n{'='*60}")
+    print(f"JOB: {job_name} ({len(job['tasks'])} tasks, {len(layers)} layers)")
+    print(f"Parameters: {json.dumps(parameters)}")
+    print(f"{'='*60}")
+
+    task_results = {}
+    consecutive_nb_failures = 0
+
+    for layer_idx, layer in enumerate(layers):
+        print(f"\n  Layer {layer_idx}: {layer}")
+
+        for task_key in layer:
+            task = tasks_by_key.get(task_key)
+            if not task:
+                task_results[task_key] = {"task": task_key, "status": "MISSING_TASK"}
+                continue
+
+            nb_path = task.get("resolved_path", task.get("notebook_path", ""))
+            if task.get("resolution_status") == "NOT_FOUND":
+                print(f"  SKIP {task_key}: notebook not found ({nb_path})")
+                task_results[task_key] = {"path": nb_path, "task": task_key, "status": "NOT_FOUND"}
+                continue
+
+            # Check if dependencies passed
+            blocked = False
+            for dep in task.get("depends_on", []):
+                dep_result = task_results.get(dep, {})
+                if dep_result.get("status") in ("FAIL", "NOT_FOUND", "BLOCKED", "DOWNLOAD_FAILED"):
+                    print(f"  BLOCKED {task_key}: dependency {dep} failed")
+                    task_results[task_key] = {"path": nb_path, "task": task_key, "status": "BLOCKED", "blocked_by": dep}
+                    blocked = True
+                    break
+            if blocked:
+                continue
+
+            # Merge task params with job params
+            merged_params = dict(parameters)
+            merged_params.update(task.get("base_parameters", {}))
+
+            # Step 1: Scan and migrate deps (depth-first, serial)
+            print(f"  [{task_key}] Scanning for %run dependencies...")
+            nb_content = download_notebook(nb_path)
+            dep_path_map = {}
+            if nb_content:
+                run_deps = scan_for_run_deps(nb_content)
+                # Deduplicate
+                seen = set()
+                unique_deps = []
+                for dep_path, dep_params in run_deps:
+                    if dep_path not in seen:
+                        seen.add(dep_path)
+                        unique_deps.append((dep_path, dep_params))
+
+                if unique_deps:
+                    print(f"  [{task_key}] Found {len(unique_deps)} unique %run deps: {[d[0] for d in unique_deps]}")
+                    for dep_path, dep_params in unique_deps:
+                        migrated = await ensure_migrated(
+                            dep_path, session, depth=1, job_name=job_name)
+                        if migrated:
+                            dep_path_map[dep_path] = migrated
+                            dep_norm = normalize_nb_path(dep_path)
+                            dep_path_map[dep_norm] = migrated
+                            if dep_path.endswith(".ipynb"):
+                                dep_path_map[dep_path[:-6]] = migrated
+                            if not dep_path.startswith("/Workspace/"):
+                                dep_path_map[f"/Workspace/{dep_norm}"] = migrated
+                    print(f"  [{task_key}] Dep migration complete: {len(dep_path_map)} paths mapped")
+                else:
+                    print(f"  [{task_key}] No %run dependencies")
+
+            # Step 2: Migrate this notebook with dep paths mapped
+            try:
+                result = await process_notebook(
+                    nb_path, session, job_name, task_key, merged_params,
+                    run_all=True, session_pool=None, dep_path_map=dep_path_map
+                )
+            except Exception as e:
+                print(f"  [{task_key}] ERROR: {e}")
+                result = {"path": nb_path, "task": task_key, "status": "ERROR", "error": str(e)[:200]}
+
+            task_results[task_key] = result
+
+            if result.get("status") == "FAIL":
+                consecutive_nb_failures += 1
+            else:
+                consecutive_nb_failures = 0
+
+            if consecutive_nb_failures >= CONSECUTIVE_NB_FAIL_THRESHOLD:
+                print(f"  CIRCUIT BREAKER: {consecutive_nb_failures} consecutive failures in {job_name}")
+                for future_layer in layers[layer_idx + 1:]:
+                    for tk in future_layer:
+                        task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": "circuit_breaker"}
+                break
+
+            if result.get("job_should_stop"):
+                for future_layer in layers[layer_idx + 1:]:
+                    for tk in future_layer:
+                        task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": "job_stopped"}
+                break
+
+    # Generate job report
+    job_report = f"# Job Report: {job_name}\n\n"
+    job_report += f"- Date: {datetime.now().isoformat()}\n"
+    job_report += f"- Tasks: {len(job['tasks'])}\n"
+    job_report += f"- Parameters: {json.dumps(parameters)}\n\n"
+    job_report += "## Task Results\n\n"
+    job_report += "| Task | Status | OK | Failed | Fixed |\n|------|--------|-----|--------|-------|\n"
+
+    for task in job["tasks"]:
+        tk = task["task_key"]
+        r = task_results.get(tk, {})
+        st = r.get("status", "?")
+        ok = r.get("ok", "-")
+        fail = r.get("failed", "-")
+        fix = r.get("fixed", "-")
+        job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} |\n"
+
+    # Upload job report
+    try:
+        session = await pool.acquire()
+        job_report_path = f"{OUTPUT_BASE}/{job_name}/JOB_REPORT.md"
+        b64 = base64.b64encode(job_report.encode('utf-8')).decode('ascii')
+        await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{job_report_path}'), exist_ok=True)
+with builtins.open('{job_report_path}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+""", timeout=60)
+        await pool.release(session)
+    except:
+        pass
+
+    return {
+        "job_name": job_name,
+        "task_results": task_results,
+        "total_ok": sum(r.get("ok", 0) for r in task_results.values() if isinstance(r, dict)),
+        "total_failed": sum(r.get("failed", 0) for r in task_results.values() if isinstance(r, dict)),
+        "total_fixed": sum(r.get("fixed", 0) for r in task_results.values() if isinstance(r, dict)),
+    }
+
+
+# ─── Main ────────────────────────────────────────────────────────────
+
+async def main():
+    parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
+    parser.add_argument("--parallel", type=int, default=20)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--jobs", help="Comma-separated job names to process (default: all)")
+    parser.add_argument("--manifest", default=os.path.join(PROJECT_DIR, "reports", "job_manifest.json"))
+    parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"),
+                        help="Path to S3-to-OCI bucket mapping CSV (columns: s3_bucket,oci_bucket,oci_namespace)")
+    args = parser.parse_args()
+
+    # Load bucket mapping
+    from context_tools import load_bucket_mapping
+    mapping = load_bucket_mapping(args.bucket_mapping)
+    print(f"Bucket mapping: {len(mapping)} S3 buckets loaded from {args.bucket_mapping}")
+
+    # Load manifest
+    with open(args.manifest) as f:
+        manifest = json.load(f)
+
+    jobs = manifest["jobs"]
+    if args.jobs:
+        selected = set(args.jobs.split(","))
+        jobs = [j for j in jobs if j["job_name"] in selected]
+
+    print(f"{'='*60}")
+    print(f"Job Migration Orchestrator (serial)")
+    print(f"{'='*60}")
+    print(f"Jobs: {len(jobs)}")
+    print(f"Cluster: {args.cluster}")
+    print(f"Output: {OUTPUT_BASE}")
+    print(f"Started: {datetime.now().isoformat()}")
+
+    # Create single session
+    session = AIDPSession(cluster_id=args.cluster)
+    await session.connect()
+    await session.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
+    await session.execute(f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)", timeout=30)
+    print("Session ready.")
+
+    # Process jobs one at a time
+    job_results = []
+    for job in jobs:
+        try:
+            result = await process_job(job, session)
+            job_results.append(result)
+        except Exception as e:
+            print(f"  JOB ERROR: {job['job_name']}: {e}")
+            job_results.append({"job_name": job["job_name"], "error": str(e)})
+
+        # Reconnect session every job to keep it fresh
+        try:
+            await session.close()
+            session = AIDPSession(cluster_id=args.cluster)
+            await session.connect()
+            await session.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
+        except:
+            pass
+
+    # Summary
+    print(f"\n{'='*60}")
+    print(f"MIGRATION COMPLETE")
+    print(f"{'='*60}")
+    for result in job_results:
+        name = result.get("job_name", "?")
+        if "error" in result:
+            print(f"  {name}: ERROR - {result['error']}")
+        else:
+            ok = result.get("total_ok", 0)
+            fail = result.get("total_failed", 0)
+            fix = result.get("total_fixed", 0)
+            print(f"  {name}: OK={ok} Failed={fail} Fixed={fix}")
+
+    await session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
