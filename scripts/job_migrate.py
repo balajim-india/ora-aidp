@@ -259,6 +259,210 @@ class NotebookLog:
         return "\n".join(self.lines)
 
 
+# ─── Inline Child Notebook Execution ─────────────────────────────────
+
+MIGRATED_BASE = f"{OUTPUT_BASE}/migrated-notebooks"
+
+async def _inline_child_notebook(
+    child_path: str,
+    session: AIDPSession,
+    log: 'NotebookLog',
+    job_name: str,
+    analysis: str,
+    catalog_context: str,
+    dependent_context: str,
+    dep_path_map: Dict[str, str],
+) -> dict:
+    """Inline a child notebook: read it, migrate+execute each cell in the
+    current session (parent's namespace), fix failures. This replaces
+    dbutils.notebook.run() with direct cell execution so fragments that
+    depend on parent scope work correctly.
+
+    Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N, "error": "..."}
+    """
+    # Read the child notebook - try migrated version first, then original
+    child_nb = None
+    child_source_path = child_path
+
+    # Try reading from AIDP filesystem (via session)
+    read_result = await session.execute(f"""
+import json, os
+path = "{child_path}"
+if not path.endswith(".ipynb"):
+    path += ".ipynb"
+if os.path.exists(path):
+    with open(path) as f:
+        nb = json.load(f)
+    cells = []
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") == "code":
+            src = "".join(cell.get("source", []))
+            if src.strip():
+                cells.append(src)
+    print(json.dumps({{"path": path, "count": len(cells), "cells": cells}}))
+else:
+    print(json.dumps({{"error": f"File not found: {{path}}"}}))
+""", timeout=30)
+
+    from context_tools import _unwrap_aidp_text
+    child_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
+    try:
+        child_data = json.loads(child_output)
+    except:
+        return {"status": "error", "error": f"Failed to read child notebook: {child_output[:200]}"}
+
+    if child_data.get("error"):
+        # Try downloading from AIDP API
+        content = download_notebook(child_path.replace("/Workspace/", "").replace(MIGRATED_BASE + "/", ""))
+        if content:
+            try:
+                nb = json.loads(content)
+                child_cells = []
+                for cell in nb.get("cells", []):
+                    if cell.get("cell_type") == "code":
+                        src = "".join(cell.get("source", []))
+                        if src.strip():
+                            child_cells.append(src)
+                child_data = {"path": child_path, "count": len(child_cells), "cells": child_cells}
+            except:
+                return {"status": "error", "error": f"Child notebook not found: {child_path}"}
+        else:
+            return {"status": "error", "error": f"Child notebook not found: {child_path}"}
+
+    child_cells = child_data.get("cells", [])
+    log.log(f"    [child] {child_path}: {len(child_cells)} code cells")
+
+    cells_ok = 0
+    cells_fixed = 0
+    migrated_child_cells = []
+
+    for ci, child_source in enumerate(child_cells):
+        # Skip magic commands and empty cells
+        if child_source.strip().startswith("%") or child_source.strip().startswith("!"):
+            # If it's a %run inside the child, recurse
+            if child_source.strip().startswith("%run"):
+                run_path = child_source.strip()[4:].strip().split()[0]
+                run_path = re.sub(r'\$\w+', '', run_path).strip()
+                if not run_path.endswith(".ipynb"):
+                    run_path += ".ipynb"
+                # Resolve relative to child's directory
+                if run_path.startswith("./"):
+                    child_dir = os.path.dirname(child_path)
+                    run_path = os.path.join(child_dir, run_path[2:])
+                # Look up migrated path
+                resolved = None
+                for orig, mig in dep_path_map.items():
+                    if mig and (orig == run_path or run_path.endswith(orig) or orig.endswith(run_path.lstrip("/"))):
+                        resolved = mig
+                        break
+                target = resolved or run_path
+                log.log(f"    [child] Cell {ci}: %run -> inlining nested: {target}")
+                nested = await _inline_child_notebook(
+                    target, session, log, job_name,
+                    analysis, catalog_context, dependent_context, dep_path_map)
+                if nested.get("status") == "ok":
+                    cells_ok += 1
+                    cells_fixed += nested.get("cells_fixed", 0)
+                else:
+                    return {"status": "error", "error": f"Nested child failed: {target}: {nested.get('error', '')}",
+                            "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+                migrated_child_cells.append(f'dbutils.notebook.run("{target}", timeout_seconds=3600)  # was: %run {run_path}')
+                continue
+            migrated_child_cells.append(child_source)
+            cells_ok += 1
+            continue
+
+        # Migrate the child cell with Opus
+        bucket_ctx = get_bucket_mapping_context()
+        migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
+            f"Migrate child cell {ci} from {child_path} (running in parent namespace):\n\n{bucket_ctx[:2000]}\n\n{catalog_context[:2000]}\n\n```python\n{child_source}\n```",
+            session=session, max_tokens=64000, log_fn=log.log)
+        migrated_code = _extract_code_from_response(migrate_resp)
+        current_code = migrated_code
+
+        # Execute + fix loop (up to 10 attempts)
+        MAX_CHILD_RETRIES = 10
+        cell_ok = False
+        for attempt in range(MAX_CHILD_RETRIES):
+            try:
+                result = await session.execute(current_code, timeout=14400)
+            except Exception as e:
+                result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(e)[:200]}]}
+
+            status = result.get("status", "error")
+            output = format_outputs(result.get("outputs", []))
+
+            # Quick check: did it work?
+            has_error = False
+            if status != "ok":
+                has_error = True
+            else:
+                error_patterns = ["Traceback", "Exception:", "NameError", "TypeError", "FileNotFoundError"]
+                for pat in error_patterns:
+                    if pat in output and not any(w in output.split(pat)[0][-100:] for w in ["WARN", "WARNING", "except"]):
+                        has_error = True
+                        break
+
+            if not has_error:
+                cell_ok = True
+                if attempt > 0:
+                    cells_fixed += 1
+                    log.log(f"    [child] Cell {ci}: OK (fixed attempt {attempt})")
+                else:
+                    log.log(f"    [child] Cell {ci}: OK")
+                break
+
+            # Fix with Opus
+            if attempt < MAX_CHILD_RETRIES - 1:
+                log.log(f"    [child] Cell {ci}: FAIL (attempt {attempt+1}): {output[:150]}")
+                try:
+                    fix_context = f"{bucket_ctx[:3000]}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available."
+                    current_code = await call_fix(current_code, output[:5000], [], attempt + 1,
+                                                  extra_context=fix_context, session=session, log_fn=log.log)
+                except:
+                    break
+            else:
+                log.log(f"    [child] Cell {ci}: FAILED after {MAX_CHILD_RETRIES} attempts")
+                return {"status": "error", "error": f"Child cell {ci} failed: {output[:200]}",
+                        "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
+        if cell_ok:
+            cells_ok += 1
+            migrated_child_cells.append(current_code)
+        else:
+            return {"status": "error", "error": f"Child cell {ci} did not pass",
+                    "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
+    # Save the migrated child notebook back to AIDP
+    try:
+        nb_json = json.dumps({
+            "cells": [{"cell_type": "code", "source": [c], "metadata": {}, "outputs": [], "execution_count": None}
+                      for c in migrated_child_cells],
+            "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+            "nbformat": 4, "nbformat_minor": 5,
+        })
+        b64 = base64.b64encode(nb_json.encode("utf-8")).decode("ascii")
+        await session.execute(f"""
+import base64, builtins, os
+path = "{child_path}"
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with builtins.open(path, 'wb') as f:
+    f.write(base64.b64decode('{b64[:45000]}'))
+""", timeout=30)
+        if len(b64) > 45000:
+            for chunk in [b64[j:j+45000] for j in range(45000, len(b64), 45000)]:
+                await session.execute(f"""
+import base64, builtins
+with builtins.open("{child_path}", 'ab') as f:
+    f.write(base64.b64decode('{chunk}'))
+""", timeout=30)
+        log.log(f"    [child] Saved migrated child: {child_path}")
+    except Exception as e:
+        log.log(f"    [child] WARNING: Failed to save child: {e}")
+
+    return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
+
 # ─── Notebook Processing ─────────────────────────────────────────────
 
 async def process_notebook(
@@ -380,34 +584,62 @@ async def process_notebook(
             except Exception:
                 cell_context = f"Analysis:\n{analysis[:1500]}"
 
-            # ── Check if this is a %run cell we can handle deterministically ──
+            # ── Check if this is a %run or dbutils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
+            is_nb_run_cell = "dbutils.notebook.run(" in source or "notebook.run(" in source
 
-            if is_run_cell and dep_path_map:
-                # Handle %run cells entirely ourselves - no Opus needed
+            if is_run_cell:
                 # Extract the path from the %run line
                 run_line = source.strip()[4:].strip()  # remove %run
                 run_path = run_line.split()[0]  # first token is the path
-                # Remove any $param references
                 run_path = re.sub(r'\$\w+', '', run_path).strip()
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
 
                 # Look up the migrated path
                 migrated_run_path = None
-                for orig, mig in dep_path_map.items():
-                    if mig and (orig == run_path or run_path.endswith(orig) or orig.endswith(run_path.lstrip("/"))):
-                        migrated_run_path = mig
-                        break
+                if dep_path_map:
+                    for orig, mig in dep_path_map.items():
+                        if mig and (orig == run_path or run_path.endswith(orig) or orig.endswith(run_path.lstrip("/"))):
+                            migrated_run_path = mig
+                            break
 
-                if migrated_run_path:
-                    migrated_code = f'dbutils.notebook.run("{migrated_run_path}", timeout_seconds=3600)'
+                child_path = migrated_run_path or run_path
+
+                if run_all:
+                    # INLINE the child notebook: migrate + execute each child cell
+                    # in the current session (which has the parent's namespace)
+                    log.log(f"  Cell {i}: %run -> inlining child: {child_path}")
+                    child_result = await _inline_child_notebook(
+                        child_path, session, log, job_name,
+                        analysis, catalog_context, dependent_context,
+                        dep_path_map or {},
+                    )
+                    # In the saved notebook, replace %run with dbutils.notebook.run to the migrated path
+                    migrated_code = f'dbutils.notebook.run("{child_path}", timeout_seconds=3600)  # was: %run {run_path}'
+                    migrated_cell = copy.deepcopy(cell)
+                    migrated_cell["source"] = [migrated_code]
+                    migrated_cell["outputs"] = []
+                    migrated_cells.append(migrated_cell)
+
+                    if child_result.get("status") == "ok":
+                        cells_ok += 1
+                        cell_results.append({"cell": i, "status": "ok", "code": migrated_code, "child": child_path,
+                                            "child_cells_ok": child_result.get("cells_ok", 0),
+                                            "child_cells_fixed": child_result.get("cells_fixed", 0)})
+                        log.log(f"Cell {i}/{total_cells}: OK (inlined {child_result.get('cells_ok', 0)} child cells, {child_result.get('cells_fixed', 0)} fixed)")
+                    else:
+                        cells_failed += 1
+                        cell_results.append({"cell": i, "status": "error", "code": migrated_code, "child": child_path,
+                                            "child_error": child_result.get("error", "")})
+                        log.log(f"Cell {i}/{total_cells}: CHILD FAILED: {child_result.get('error', '')[:150]}")
+                    continue
                 else:
-                    # No migrated version found - use original path
-                    migrated_code = f'dbutils.notebook.run("{run_path}", timeout_seconds=3600)'
+                    # Code-only: just convert to notebook.run reference
+                    migrated_code = f'dbutils.notebook.run("{child_path}", timeout_seconds=3600)'
+                    migration_notes.append(f"Cell {i}: %run converted deterministically")
+                    log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
 
-                migration_notes.append(f"Cell {i}: %run converted deterministically")
-                log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
             else:
                 # ── Migrate this cell with Opus (with tool use for path exploration) ──
                 migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
