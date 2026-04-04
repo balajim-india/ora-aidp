@@ -372,13 +372,9 @@ else:
             cells_ok += 1
             continue
 
-        # Migrate the child cell with Opus
-        bucket_ctx = get_bucket_mapping_context()
-        migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
-            f"Migrate child cell {ci} from {child_path} (running in parent namespace):\n\n{bucket_ctx[:2000]}\n\n{catalog_context[:2000]}\n\n```python\n{child_source}\n```",
-            session=session, max_tokens=64000, log_fn=log.log)
-        migrated_code = _extract_code_from_response(migrate_resp)
-        current_code = migrated_code
+        # The child cell is already pass-1 migrated (code-only).
+        # Execute it directly. If it fails, THEN call Opus to fix.
+        current_code = child_source
 
         # Execute + fix loop (up to 10 attempts)
         MAX_CHILD_RETRIES = 10
