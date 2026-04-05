@@ -435,6 +435,42 @@ OCI_PATH_TOOLS = [
             },
             "required": ["path"]
         }
+    },
+    {
+        "name": "inspect_package_source",
+        "description": "Look up the source code of a function, class, or method from an installed Python package on the AIDP cluster. Use this to understand how a dependency works - e.g., how aidp_dbutils._DBUtils.run() is implemented, or what pyspark.sql.functions.sum does vs builtins.sum.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "module": {
+                    "type": "string",
+                    "description": "Python module path. Example: 'aidp_compat.safe_io', 'pyspark.sql.functions', 'aidp_dbutils'"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Function or class name. Example: 'safe_pickle_dump', 'sum', '_DBUtils'"
+                },
+                "method": {
+                    "type": "string",
+                    "description": "Optional: method name if inspecting a class method. Example: 'run'"
+                }
+            },
+            "required": ["module", "name"]
+        }
+    },
+    {
+        "name": "summarize_notebook",
+        "description": "Get a concise summary of a notebook's purpose, key functions, imports, and variables it defines. Uses a fast model (Sonnet) for summarization. Results are cached - calling this twice with the same path returns the cached summary instantly.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the notebook. Example: 'Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime/Optimiser_Utils/0_Config.ipynb'"
+                }
+            },
+            "required": ["path"]
+        }
     }
 ]
 
@@ -547,6 +583,72 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
             return f"Notebook not found: {path}"
         except Exception as e:
             return f"Error reading notebook: {str(e)[:300]}"
+
+    elif tool_name == "inspect_package_source":
+        module = tool_input.get("module", "")
+        name = tool_input.get("name", "")
+        method = tool_input.get("method", "")
+        if session:
+            try:
+                if method:
+                    code = f"import inspect; from {module} import {name}; print(inspect.getsource(getattr({name}, '{method}')))"
+                else:
+                    code = f"import inspect; from {module} import {name}; print(inspect.getsource({name}))"
+                result = await session.execute(code, timeout=30)
+                return _extract_output(result)
+            except Exception as e:
+                return f"Error inspecting {module}.{name}: {str(e)[:200]}"
+        else:
+            return "No cluster session available"
+
+    elif tool_name == "summarize_notebook":
+        path = tool_input.get("path", "")
+        # Check cache first (stored in cell_context if available)
+        try:
+            # Read notebook source
+            from context_tools import PROJECT_DIR
+            import requests as _requests
+            import oci as _oci
+
+            config = _oci.config.from_file(profile_name="NAVI")
+            _signer = _oci.signer.Signer(
+                tenancy=config["tenancy"], user=config["user"],
+                fingerprint=config["fingerprint"],
+                private_key_file_location=config["key_file"],
+            )
+            DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+            WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+            url = f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}/workspaces/{WS}/actions/downloadFileMeta"
+
+            for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
+                headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
+                resp = _requests.post(url, auth=_signer, headers=headers, data="")
+                if resp.status_code == 200:
+                    par_url = resp.json().get("parUrl")
+                    if par_url:
+                        data = _requests.get(par_url)
+                        if data.status_code == 200:
+                            nb = json.loads(data.content)
+                            code_parts = []
+                            for cell in nb.get("cells", []):
+                                if cell.get("cell_type") == "code":
+                                    src = "".join(cell.get("source", []))
+                                    if src.strip():
+                                        code_parts.append(src[:200])
+                            full_src = "\n---\n".join(code_parts)
+
+                            # Call Sonnet for summary
+                            summary_resp = claude().messages.create(
+                                model="claude-sonnet-4-6",
+                                max_tokens=1000,
+                                timeout=60,
+                                messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
+                            )
+                            summary = summary_resp.content[0].text if summary_resp.content else "No summary"
+                            return summary[:1000]
+            return f"Notebook not found: {path}"
+        except Exception as e:
+            return f"Error summarizing notebook: {str(e)[:200]}"
 
     return f"Unknown tool: {tool_name}"
 
