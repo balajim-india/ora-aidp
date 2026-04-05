@@ -31,6 +31,13 @@ from datetime import datetime, date
 from typing import List, Dict, Optional, Tuple, Set
 from collections import defaultdict
 
+# Timestamped print for all migration output
+_original_print = print
+def tprint(*args, **kwargs):
+    """Print with timestamp prefix."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    _original_print(f"[{ts}]", *args, **kwargs)
+
 import oci
 import requests as http_requests
 
@@ -265,7 +272,7 @@ class NotebookLog:
         line = f"[{ts}] {msg}"
         self.lines.append(line)
         # Also print to stdout with job/task prefix for visibility
-        print(f"  [{self.job_name}/{self.task_key}] {msg}")
+        tprint(f"  [{self.job_name}/{self.task_key}] {msg}")
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -309,9 +316,9 @@ if os.path.exists(path):
     with open(path) as f:
         nb = json.load(f)
     code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
-    print(json.dumps({{'count': len(code_cells), 'indices': code_cells}}))
+    tprint(json.dumps({{'count': len(code_cells), 'indices': code_cells}}))
 else:
-    print(json.dumps({{'error': 'not_found'}}))
+    tprint(json.dumps({{'error': 'not_found'}}))
 """, timeout=30)
     count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
 
@@ -350,7 +357,7 @@ import json
 with open('{safe_path}') as f:
     nb = json.load(f)
 src = ''.join(nb['cells'][{idx}].get('source', []))
-print(src)
+tprint(src)
 """, timeout=30)
             cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
             if cell_src.strip():
@@ -581,7 +588,7 @@ for cell in nb.get('cells', []):
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with builtins.open(path, 'w') as f:
     json.dump(nb, f, indent=1)
-print(f'Saved {{code_idx}} cells')
+tprint(f'Saved {{code_idx}} cells')
 """, timeout=60)
         log.log(f"    [child:{child_name}] Saved {cells_fixed} fixed cells back to: {child_path}")
     except Exception as e:
@@ -1319,14 +1326,14 @@ async def ensure_migrated(
 
     # Check cache
     if normalized in _migration_cache:
-        print(f"{indent}[dep] Already migrated: {normalized}")
+        tprint(f"{indent}[dep] Already migrated: {normalized}")
         return _migration_cache[normalized]
 
-    # Check if already on workspace from a previous run (validate it's valid JSON)
+    # Check if already migrated on workspace (brief lock for cluster I/O only)
     check_path = migrated_path
     try:
-        check_result = await session.execute(
-            f"""
+        # Brief lock: just the exists check on cluster
+        check_result = await session.execute(f"""
 import os, json
 p = '{check_path}'
 if os.path.exists(p):
@@ -1344,28 +1351,29 @@ else:
 """, timeout=15)
         check_output = format_outputs(check_result.get("outputs", []))
         if "VALID" in check_output:
-            print(f"{indent}[dep] Found existing migration: {check_path}")
+            tprint(f"{indent}[dep] Found existing migration: {check_path}")
             _migration_cache[normalized] = check_path
             return check_path
         elif "CORRUPT" in check_output or "EMPTY" in check_output:
-            print(f"{indent}[dep] Found CORRUPT migration, will re-migrate: {check_path}")
+            tprint(f"{indent}[dep] Found CORRUPT migration, will re-migrate: {check_path}")
             await session.execute(f"import os; os.remove('{check_path}')", timeout=10)
     except:
         pass
+    # Lock released here - Opus API calls below run WITHOUT holding the lock
 
-    print(f"{indent}[dep] Migrating dependency: {normalized}")
+    tprint(f"{indent}[dep] Migrating dependency: {normalized}")
 
-    # Download
+    # Download (no lock needed - uses AIDP REST API, not cluster session)
     content = download_notebook(normalized)
     if not content:
-        print(f"{indent}[dep] CANNOT DOWNLOAD: {normalized}")
+        tprint(f"{indent}[dep] CANNOT DOWNLOAD: {normalized}")
         _migration_cache[normalized] = None
         return None
 
     # Scan for sub-dependencies
     sub_deps = scan_for_run_deps(content)
     if sub_deps:
-        print(f"{indent}[dep] {normalized} has {len(sub_deps)} sub-deps: {[d[0] for d in sub_deps]}")
+        tprint(f"{indent}[dep] {normalized} has {len(sub_deps)} sub-deps: {[d[0] for d in sub_deps]}")
 
     # Deduplicate sub-deps
     seen = set()
@@ -1390,7 +1398,7 @@ else:
 
     if len(unique_sub_deps) > 3:
         # Parallel when there are enough deps to justify it (any depth)
-        print(f"{indent}[dep] Migrating {len(unique_sub_deps)} sub-deps in parallel (max 5)...")
+        tprint(f"{indent}[dep] Migrating {len(unique_sub_deps)} sub-deps in parallel (max 5)...")
         results = await asyncio.gather(
             *[_migrate_one_dep(dp, dpar) for dp, dpar in unique_sub_deps],
             return_exceptions=True
@@ -1431,10 +1439,10 @@ else:
 
     if result.get("status") in ("PASS", "PARTIAL"):
         _migration_cache[normalized] = migrated_path
-        print(f"{indent}[dep] Migrated OK (code-only): {normalized} -> {migrated_path}")
+        tprint(f"{indent}[dep] Migrated OK (code-only): {normalized} -> {migrated_path}")
         return migrated_path
     else:
-        print(f"{indent}[dep] MIGRATION FAILED: {normalized}")
+        tprint(f"{indent}[dep] MIGRATION FAILED: {normalized}")
         _migration_cache[normalized] = None
         return None
 
@@ -1452,19 +1460,19 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     # Set MIGRATED_BASE per job (notebooks/ inside the job output dir)
     MIGRATED_BASE = f"{OUTPUT_BASE}/{job_name}/notebooks"
 
-    print(f"\n{'='*60}")
-    print(f"JOB: {job_name} ({len(job['tasks'])} tasks, {len(layers)} layers)")
-    print(f"Parameters: {json.dumps(parameters)}")
-    print(f"Output: {OUTPUT_BASE}/{job_name}/")
-    print(f"Notebooks: {MIGRATED_BASE}/")
-    print(f"{'='*60}")
+    tprint(f"\n{'='*60}")
+    tprint(f"JOB: {job_name} ({len(job['tasks'])} tasks, {len(layers)} layers)")
+    tprint(f"Parameters: {json.dumps(parameters)}")
+    tprint(f"Output: {OUTPUT_BASE}/{job_name}/")
+    tprint(f"Notebooks: {MIGRATED_BASE}/")
+    tprint(f"{'='*60}")
 
     task_results = {}
     consecutive_nb_failures = 0
     task_counter = 0  # for numbered directory prefixes
 
     for layer_idx, layer in enumerate(layers):
-        print(f"\n  Layer {layer_idx}: {layer}")
+        tprint(f"\n  Layer {layer_idx}: {layer}")
 
         for task_key in layer:
             task_counter += 1
@@ -1475,7 +1483,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
 
             nb_path = task.get("resolved_path", task.get("notebook_path", ""))
             if task.get("resolution_status") == "NOT_FOUND":
-                print(f"  SKIP {task_key}: notebook not found ({nb_path})")
+                tprint(f"  SKIP {task_key}: notebook not found ({nb_path})")
                 task_results[task_key] = {"path": nb_path, "task": task_key, "status": "NOT_FOUND"}
                 continue
 
@@ -1484,7 +1492,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
             for dep in task.get("depends_on", []):
                 dep_result = task_results.get(dep, {})
                 if dep_result.get("status") in ("FAIL", "NOT_FOUND", "BLOCKED", "DOWNLOAD_FAILED"):
-                    print(f"  BLOCKED {task_key}: dependency {dep} failed")
+                    tprint(f"  BLOCKED {task_key}: dependency {dep} failed")
                     task_results[task_key] = {"path": nb_path, "task": task_key, "status": "BLOCKED", "blocked_by": dep}
                     blocked = True
                     break
@@ -1496,7 +1504,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
             merged_params.update(task.get("base_parameters", {}))
 
             # Step 1: Scan and migrate deps (depth-first, serial)
-            print(f"  [{task_key}] Scanning for %run dependencies...")
+            tprint(f"  [{task_key}] Scanning for %run dependencies...")
             nb_content = download_notebook(nb_path)
             dep_path_map = {}
             if nb_content:
@@ -1510,7 +1518,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                         unique_deps.append((dep_path, dep_params))
 
                 if unique_deps:
-                    print(f"  [{task_key}] Found {len(unique_deps)} unique %run deps: {[d[0] for d in unique_deps]}")
+                    tprint(f"  [{task_key}] Found {len(unique_deps)} unique %run deps: {[d[0] for d in unique_deps]}")
                     for dep_path, dep_params in unique_deps:
                         migrated = await ensure_migrated(
                             dep_path, session, depth=1, job_name=job_name)
@@ -1522,9 +1530,9 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                                 dep_path_map[dep_path[:-6]] = migrated
                             if not dep_path.startswith("/Workspace/"):
                                 dep_path_map[f"/Workspace/{dep_norm}"] = migrated
-                    print(f"  [{task_key}] Dep migration complete: {len(dep_path_map)} paths mapped")
+                    tprint(f"  [{task_key}] Dep migration complete: {len(dep_path_map)} paths mapped")
                 else:
-                    print(f"  [{task_key}] No %run dependencies")
+                    tprint(f"  [{task_key}] No %run dependencies")
 
             # Step 2: Migrate this notebook with dep paths mapped
             numbered_key = f"{task_counter:02d}_{task_key}"
@@ -1534,7 +1542,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                     run_all=True, session_pool=None, dep_path_map=dep_path_map
                 )
             except Exception as e:
-                print(f"  [{task_key}] ERROR: {e}")
+                tprint(f"  [{task_key}] ERROR: {e}")
                 result = {"path": nb_path, "task": task_key, "status": "ERROR", "error": str(e)[:200]}
 
             task_results[task_key] = result
@@ -1545,7 +1553,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                 consecutive_nb_failures = 0
 
             if consecutive_nb_failures >= CONSECUTIVE_NB_FAIL_THRESHOLD:
-                print(f"  CIRCUIT BREAKER: {consecutive_nb_failures} consecutive failures in {job_name}")
+                tprint(f"  CIRCUIT BREAKER: {consecutive_nb_failures} consecutive failures in {job_name}")
                 for future_layer in layers[layer_idx + 1:]:
                     for tk in future_layer:
                         task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": "circuit_breaker"}
@@ -1613,7 +1621,7 @@ async def main():
     # Load bucket mapping
     from context_tools import load_bucket_mapping
     mapping = load_bucket_mapping(args.bucket_mapping)
-    print(f"Bucket mapping: {len(mapping)} S3 buckets loaded from {args.bucket_mapping}")
+    tprint(f"Bucket mapping: {len(mapping)} S3 buckets loaded from {args.bucket_mapping}")
 
     # Load manifest
     with open(args.manifest) as f:
@@ -1624,13 +1632,13 @@ async def main():
         selected = set(args.jobs.split(","))
         jobs = [j for j in jobs if j["job_name"] in selected]
 
-    print(f"{'='*60}")
-    print(f"Job Migration Orchestrator (serial)")
-    print(f"{'='*60}")
-    print(f"Jobs: {len(jobs)}")
-    print(f"Cluster: {args.cluster}")
-    print(f"Output: {OUTPUT_BASE}")
-    print(f"Started: {datetime.now().isoformat()}")
+    tprint(f"{'='*60}")
+    tprint(f"Job Migration Orchestrator (serial)")
+    tprint(f"{'='*60}")
+    tprint(f"Jobs: {len(jobs)}")
+    tprint(f"Cluster: {args.cluster}")
+    tprint(f"Output: {OUTPUT_BASE}")
+    tprint(f"Started: {datetime.now().isoformat()}")
 
     # Create single session
     session = AIDPSession(cluster_id=args.cluster)
@@ -1659,8 +1667,8 @@ async def main():
             pass
 
     # Summary
-    print(f"\n{'='*60}")
-    print(f"MIGRATION COMPLETE")
+    tprint(f"\n{'='*60}")
+    tprint(f"MIGRATION COMPLETE")
     print(f"{'='*60}")
     for result in job_results:
         name = result.get("job_name", "?")
