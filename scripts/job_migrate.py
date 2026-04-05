@@ -349,37 +349,52 @@ print(src)
     migrated_child_cells = []
 
     for ci, child_source in enumerate(child_cells):
-        # Skip magic commands and empty cells
-        if child_source.strip().startswith("%") or child_source.strip().startswith("!"):
-            # If it's a %run inside the child, recurse
-            if child_source.strip().startswith("%run"):
-                run_path = child_source.strip()[4:].strip().split()[0]
-                run_path = re.sub(r'\$\w+', '', run_path).strip()
-                if not run_path.endswith(".ipynb"):
-                    run_path += ".ipynb"
-                # Resolve relative to child's directory
-                if run_path.startswith("./"):
-                    child_dir = os.path.dirname(child_path)
-                    run_path = os.path.join(child_dir, run_path[2:])
-                # Look up migrated path
-                resolved = None
-                for orig, mig in dep_path_map.items():
-                    if mig and (orig == run_path or run_path.endswith(orig) or orig.endswith(run_path.lstrip("/"))):
-                        resolved = mig
-                        break
-                target = resolved or run_path
-                log.log(f"    [child] Cell {ci}: %run -> inlining nested: {target}")
-                nested = await _inline_child_notebook(
-                    target, session, log, job_name,
-                    analysis, catalog_context, dependent_context, dep_path_map)
-                if nested.get("status") == "ok":
-                    cells_ok += 1
-                    cells_fixed += nested.get("cells_fixed", 0)
-                else:
-                    return {"status": "error", "error": f"Nested child failed: {target}: {nested.get('error', '')}",
-                            "cells_ok": cells_ok, "cells_fixed": cells_fixed}
-                migrated_child_cells.append(f'dbutils.notebook.run("{target}", timeout_seconds=3600)  # was: %run {run_path}')
-                continue
+        stripped = child_source.strip()
+
+        # Detect %run or dbutils.notebook.run - both need inlining
+        run_path_to_inline = None
+
+        if stripped.startswith("%run"):
+            run_path_to_inline = stripped[4:].strip().split()[0]
+        elif "dbutils.notebook.run(" in stripped or "notebook.run(" in stripped:
+            # Extract path from dbutils.notebook.run("path", ...)
+            m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', stripped)
+            if m:
+                run_path_to_inline = m.group(1)
+
+        if run_path_to_inline:
+            run_path_to_inline = re.sub(r'\$\w+', '', run_path_to_inline).strip()
+            if not run_path_to_inline.endswith(".ipynb"):
+                run_path_to_inline += ".ipynb"
+            # Resolve relative to child's directory
+            if run_path_to_inline.startswith("./"):
+                child_dir = os.path.dirname(child_path)
+                run_path_to_inline = os.path.join(child_dir, run_path_to_inline[2:])
+            # Look up migrated path
+            resolved = None
+            for orig, mig in dep_path_map.items():
+                if mig and (orig == run_path_to_inline or run_path_to_inline.endswith(orig) or orig.endswith(run_path_to_inline.lstrip("/"))):
+                    resolved = mig
+                    break
+            # Also check if the path itself is already a migrated path
+            if not resolved and run_path_to_inline.startswith("/Workspace/sid-rao-oracle/"):
+                resolved = run_path_to_inline
+            target = resolved or run_path_to_inline
+            log.log(f"    [child] Cell {ci}: run -> inlining nested: {target}")
+            nested = await _inline_child_notebook(
+                target, session, log, job_name,
+                analysis, catalog_context, dependent_context, dep_path_map)
+            if nested.get("status") == "ok":
+                cells_ok += 1
+                cells_fixed += nested.get("cells_fixed", 0)
+            else:
+                return {"status": "error", "error": f"Nested child failed: {target}: {nested.get('error', '')}",
+                        "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+            migrated_child_cells.append(f'dbutils.notebook.run("{target}", timeout_seconds=3600)  # inlined at migration time')
+            continue
+
+        # Skip other magic commands
+        if stripped.startswith("%") or stripped.startswith("!"):
             migrated_child_cells.append(child_source)
             cells_ok += 1
             continue
