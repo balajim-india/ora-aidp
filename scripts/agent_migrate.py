@@ -662,16 +662,19 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         total_usage["input"] += response.usage.input_tokens
         total_usage["output"] += response.usage.output_tokens
 
-        # Log thinking blocks
+        # Log thinking blocks and usage stats
+        thinking_tokens = getattr(response.usage, 'thinking_tokens', None) or 0
         for block in response.content:
             if block.type == "thinking":
                 thinking_text = block.thinking or ""
-                # Log full thinking, line by line (up to 500 chars)
-                for line in thinking_text[:500].split("\n"):
+                # Log up to 2000 chars of thinking, line by line
+                for line in thinking_text[:2000].split("\n"):
                     if line.strip():
                         _log(f"[thinking] {line.strip()}")
-                if len(thinking_text) > 500:
+                if len(thinking_text) > 2000:
                     _log(f"[thinking] ... ({len(thinking_text)} chars total)")
+        if thinking_tokens:
+            _log(f"[usage] in={response.usage.input_tokens} out={response.usage.output_tokens} thinking={thinking_tokens}")
 
         # Check if response has tool use
         has_tool_use = any(block.type == "tool_use" for block in response.content)
