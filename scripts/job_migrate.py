@@ -891,15 +891,29 @@ These ARE issues (reply ISSUE with FIX suggestion):
                     consecutive_failures = 0
                     executed_code.append(current_code)
 
-                    # Inject execution output into notebook cell
+                    # Inject execution output into notebook cell (unwrap AIDP JSON wrapper + dedup)
+                    from context_tools import _unwrap_aidp_text
                     nb_outputs = []
+                    seen_texts = set()
                     for ro in raw_outputs:
                         if ro.get("type") == "stream":
-                            nb_outputs.append({"output_type": "stream", "name": ro.get("name", "stdout"), "text": [ro.get("text", "")]})
+                            raw_text = ro.get("text", "")
+                            clean_text = _unwrap_aidp_text(raw_text)
+                            if clean_text and clean_text not in seen_texts:
+                                seen_texts.add(clean_text)
+                                nb_outputs.append({"output_type": "stream", "name": ro.get("name", "stdout"), "text": [clean_text]})
                         elif ro.get("type") == "execute_result":
-                            nb_outputs.append({"output_type": "execute_result", "data": ro.get("data", {}), "metadata": ro.get("metadata", {}), "execution_count": None})
+                            data = ro.get("data", {})
+                            if "text/plain" in data:
+                                data = dict(data)
+                                data["text/plain"] = _unwrap_aidp_text(data["text/plain"])
+                            nb_outputs.append({"output_type": "execute_result", "data": data, "metadata": ro.get("metadata", {}), "execution_count": None})
                         elif ro.get("type") == "error":
-                            nb_outputs.append({"output_type": "error", "ename": ro.get("ename", ""), "evalue": ro.get("evalue", ""), "traceback": ro.get("traceback", [])})
+                            # Strip ANSI codes from traceback for clean display
+                            import re as _re
+                            tb = ro.get("traceback", [])
+                            clean_tb = [_re.sub(r'\x1b\[[0-9;]*m', '', line) for line in tb]
+                            nb_outputs.append({"output_type": "error", "ename": ro.get("ename", ""), "evalue": ro.get("evalue", ""), "traceback": clean_tb})
                     migrated_cells[-1]["outputs"] = nb_outputs
 
                     if attempt > 0:

@@ -31,9 +31,9 @@ def _unwrap_aidp_text(raw_text: str) -> str:
     if not raw_text:
         return ""
 
-    # Try single JSON array first
+    # Try single JSON array first (strict=False allows control chars like \n in strings)
     try:
-        items = json.loads(raw_text)
+        items = json.loads(raw_text, strict=False)
         if isinstance(items, list):
             parts = []
             for item in items:
@@ -54,7 +54,7 @@ def _unwrap_aidp_text(raw_text: str) -> str:
             if not chunk.endswith("]"):
                 chunk = chunk + "]"
             try:
-                items = json.loads(chunk)
+                items = json.loads(chunk, strict=False)
                 if isinstance(items, list):
                     for item in items:
                         if isinstance(item, dict) and "value" in item:
