@@ -216,7 +216,11 @@ class AIDPSession:
         self._pending: Dict[str, dict] = {}
         self._outputs: Dict[str, List[dict]] = {}
         self._listener_thread = None
+        self._keepalive_thread = None
         self._running = False
+        self._ws_alive = False
+        self._last_recv_time = 0
+        self._reconnect_count = 0
 
     async def connect(self):
         """Create a notebook session and connect the WebSocket."""
@@ -284,8 +288,14 @@ class AIDPSession:
         # Start message listener thread
         import threading
         self._running = True
+        self._ws_alive = True
+        self._last_recv_time = time.time()
         self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
         self._listener_thread.start()
+
+        # Start keepalive thread
+        self._keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True)
+        self._keepalive_thread.start()
 
         # Wait for kernel to be ready
         await asyncio.sleep(2)
@@ -296,6 +306,48 @@ class AIDPSession:
         await asyncio.sleep(1)
 
         print("[AIDP] Kernel ready.")
+
+    def _keepalive_loop(self):
+        """Background thread that sends pings every 60s to keep the WebSocket alive."""
+        while self._running:
+            time.sleep(60)
+            if not self._running:
+                break
+            try:
+                if self.ws and self.ws.connected:
+                    self.ws.ping()
+                else:
+                    self._ws_alive = False
+            except Exception:
+                self._ws_alive = False
+
+    async def _reconnect(self):
+        """Reconnect the WebSocket after a connection drop.
+        Creates a new session and WebSocket connection."""
+        self._reconnect_count += 1
+        print(f"[AIDP] Reconnecting (attempt {self._reconnect_count})...")
+
+        # Clean up old connection
+        self._running = False
+        if self.ws:
+            try:
+                self.ws.close()
+            except:
+                pass
+
+        # Small delay before reconnect
+        await asyncio.sleep(2)
+
+        # Reconnect by calling connect() again
+        # This creates a new session + WebSocket
+        old_session = self.session_id
+        try:
+            await self.connect()
+            print(f"[AIDP] Reconnected! New session: {self.session_id} (was {old_session})")
+            return True
+        except Exception as e:
+            print(f"[AIDP] Reconnect failed: {e}")
+            return False
 
     def _sign_ws_headers(self, url: str, ws_host: str) -> dict:
         """Sign a GET request for WebSocket upgrade using OCI signer.
@@ -321,8 +373,13 @@ class AIDPSession:
         """Background thread to listen for WebSocket messages."""
         while self._running and self.ws and self.ws.connected:
             try:
+                self.ws.settimeout(30)  # Don't block forever
                 opcode, data = self.ws.recv_data(control_frame=True)
+                self._last_recv_time = time.time()
+
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
+                    print("[AIDP] WebSocket received CLOSE frame")
+                    self._ws_alive = False
                     break
                 if opcode == websocket.ABNF.OPCODE_PING:
                     self.ws.pong(data)
@@ -337,11 +394,23 @@ class AIDPSession:
                 if msg:
                     self._handle_message(msg)
 
+            except websocket.WebSocketTimeoutException:
+                # No data received within timeout - that's fine, send a ping
+                try:
+                    if self.ws and self.ws.connected:
+                        self.ws.ping()
+                except:
+                    self._ws_alive = False
+                    break
+                continue
             except websocket.WebSocketConnectionClosedException:
+                print("[AIDP] WebSocket connection closed")
+                self._ws_alive = False
                 break
             except Exception as e:
                 if self._running:
                     print(f"[AIDP] Listener error: {e}")
+                self._ws_alive = False
                 break
 
     def _handle_message(self, msg: dict):
@@ -392,9 +461,16 @@ class AIDPSession:
                 pending["event"].set()
 
     async def execute(self, code: str, timeout: float = 300) -> dict:
-        """Execute code on the AIDP kernel and return results."""
-        if not self.ws:
-            raise RuntimeError("Not connected. Call connect() first.")
+        """Execute code on the AIDP kernel and return results.
+        Auto-reconnects if the WebSocket connection has died."""
+        # Check if connection is alive, reconnect if needed
+        if not self._ws_alive or not self.ws or not self.ws.connected:
+            print("[AIDP] Connection lost, attempting reconnect...")
+            success = await self._reconnect()
+            if not success:
+                return {"status": "error", "outputs": [{"type": "error",
+                         "ename": "ConnectionError",
+                         "evalue": "WebSocket reconnect failed"}]}
 
         import threading
 
@@ -406,13 +482,46 @@ class AIDPSession:
         self._pending[msg_id] = {"event": event, "result": result_holder}
 
         # Send execute request
-        msg = make_execute_request(msg_id, self.session_id, code)
-        self.ws.send_binary(msg)
+        try:
+            msg = make_execute_request(msg_id, self.session_id, code)
+            self.ws.send_binary(msg)
+        except (websocket.WebSocketConnectionClosedException, BrokenPipeError, OSError) as e:
+            # Connection died between check and send - reconnect and retry
+            print(f"[AIDP] Send failed ({e}), reconnecting...")
+            self._pending.pop(msg_id, None)
+            self._outputs.pop(msg_id, None)
+            success = await self._reconnect()
+            if not success:
+                return {"status": "error", "outputs": [{"type": "error",
+                         "ename": "ConnectionError",
+                         "evalue": "WebSocket reconnect failed after send error"}]}
+            # Retry with new connection
+            msg_id = str(uuid.uuid4())
+            self._outputs[msg_id] = []
+            event = threading.Event()
+            result_holder = {}
+            self._pending[msg_id] = {"event": event, "result": result_holder}
+            msg = make_execute_request(msg_id, self.session_id, code)
+            self.ws.send_binary(msg)
 
         # Wait for reply (in async context, poll the threading event)
         start = time.time()
         while not event.is_set() and (time.time() - start) < timeout:
             await asyncio.sleep(0.1)
+            # Check if connection died while waiting
+            if not self._ws_alive and not event.is_set():
+                elapsed = time.time() - start
+                if elapsed > 30:  # Give it 30s grace for reconnect
+                    print(f"[AIDP] Connection lost during execution after {elapsed:.0f}s, reconnecting...")
+                    self._pending.pop(msg_id, None)
+                    self._outputs.pop(msg_id, None)
+                    success = await self._reconnect()
+                    if success:
+                        # Retry execution
+                        return await self.execute(code, timeout=timeout - elapsed)
+                    return {"status": "error", "outputs": [{"type": "error",
+                             "ename": "ConnectionError",
+                             "evalue": "WebSocket died during execution"}]}
 
         if not event.is_set():
             self._pending.pop(msg_id, None)
