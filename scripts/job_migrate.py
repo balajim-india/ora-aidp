@@ -1397,17 +1397,56 @@ else:
                 dep_normalized, session, depth + 1, job_name)
 
     if len(unique_sub_deps) > 3:
-        # Parallel when there are enough deps to justify it (any depth)
-        tprint(f"{indent}[dep] Migrating {len(unique_sub_deps)} sub-deps in parallel (max 5)...")
-        results = await asyncio.gather(
-            *[_migrate_one_dep(dp, dpar) for dp, dpar in unique_sub_deps],
-            return_exceptions=True
-        )
-        for r in results:
-            if isinstance(r, Exception):
-                print(f"{indent}[dep] Parallel dep failed: {r}")
-                continue
-            dep_path, dep_normalized, migrated_dep = r
+        # Parallel: first batch-check which deps already exist (one cluster call),
+        # then run Opus migrations in parallel for the ones that need it.
+        tprint(f"{indent}[dep] Batch-checking {len(unique_sub_deps)} sub-deps...")
+
+        # Single cluster call to check all paths at once
+        paths_to_check = []
+        for dp, _ in unique_sub_deps:
+            n = normalize_nb_path(dp)
+            if not n.endswith(".ipynb"):
+                n += ".ipynb"
+            paths_to_check.append((dp, n, f"{MIGRATED_BASE}/{n}"))
+
+        check_code = "import os, json\nresults = {}\n"
+        for _, _, check_path in paths_to_check:
+            safe = check_path.replace("'", "\\'")
+            check_code += f"try:\n  p = '{safe}'\n  if os.path.exists(p):\n    nb=json.load(open(p));results[p]='VALID' if nb.get('cells') else 'EMPTY'\n  else:\n    results[p]='MISSING'\nexcept:\n  results[p]='CORRUPT'\n"
+        check_code += "print(json.dumps(results))"
+
+        try:
+            from context_tools import _unwrap_aidp_text
+            check_result = await session.execute(check_code, timeout=30)
+            check_output = _unwrap_aidp_text(format_outputs(check_result.get("outputs", [])))
+            exists_map = json.loads(check_output)
+        except Exception:
+            exists_map = {}
+
+        # Split into already-done and need-migration
+        needs_migration = []
+        for dp, dp_norm, check_path in paths_to_check:
+            status = exists_map.get(check_path, "MISSING")
+            if status == "VALID":
+                _migration_cache[dp_norm] = check_path
+                dep_path_map[dp] = check_path
+                dep_path_map[dp_norm] = check_path
+            else:
+                needs_migration.append((dp, None))
+
+        skipped = len(unique_sub_deps) - len(needs_migration)
+        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration (parallel, max 5)...")
+
+        if needs_migration:
+            results = await asyncio.gather(
+                *[_migrate_one_dep(dp, dpar) for dp, dpar in needs_migration],
+                return_exceptions=True
+            )
+            for r in results:
+                if isinstance(r, Exception):
+                    tprint(f"{indent}[dep] Parallel dep failed: {r}")
+                    continue
+                dep_path, dep_normalized, migrated_dep = r
             if migrated_dep:
                 dep_path_map[dep_path] = migrated_dep
                 dep_path_map[dep_normalized] = migrated_dep
