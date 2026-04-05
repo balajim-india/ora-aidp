@@ -235,7 +235,8 @@ Rules:
 - If cell reads and writes same path, add .cache() before write [CONSISTENCY_RISK]
 - Keep logic identical, only change Databricks-specific APIs
 
-Return ONLY the migrated Python code. No markdown, no explanation."""
+You MUST call the submit_code tool to return your migrated Python code. Do NOT return code as text.
+The code field must contain ONLY valid executable Python. No markdown, no prose."""
 
 
 # ─── Per-Notebook Logger ──────────────────────────────────────────────

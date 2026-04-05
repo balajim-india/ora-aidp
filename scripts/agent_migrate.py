@@ -282,8 +282,11 @@ CRITICAL - OCI Path Resolution:
 CRITICAL - Do NOT:
 - Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
 - Generate Slack webhook calls or external notification code (replace with a pass comment)
-- Include explanation text in your response - return ONLY executable Python code
-- REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved"""
+- REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved
+
+CRITICAL - HOW TO RETURN YOUR ANSWER:
+You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
+The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -393,6 +396,20 @@ OCI_PATH_TOOLS = [
         }
     },
     {
+        "name": "submit_code",
+        "description": "Submit your final migrated or fixed Python code. You MUST call this tool to return your answer. Put the complete executable Python code in the 'code' field. Do NOT include markdown fences, explanations, or prose - ONLY valid Python code that can be exec()'d.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "The complete Python code. Must be valid, executable Python. No markdown, no prose, no explanations."
+                }
+            },
+            "required": ["code"]
+        }
+    },
+    {
         "name": "read_notebook_source",
         "description": "Read the source code of a notebook from the AIDP workspace. Use this to understand dependent notebooks referenced via %run or dbutils.notebook.run - check function definitions, imports, variable assignments etc.",
         "input_schema": {
@@ -413,6 +430,10 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
     """Execute a tool call and return the result string.
     If session is provided, can run cluster-based tools (async)."""
     from context_tools import explore_oci_path, suggest_oci_path, search_catalog
+
+    if tool_name == "submit_code":
+        # This is handled specially in call_opus_with_tools - should not reach here
+        return "Code submitted"
 
     if tool_name == "explore_path":
         path = tool_input.get("path", "")
@@ -637,13 +658,32 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                 _log(f"Tool loop done after {round_num} round(s), {total_usage['input']+total_usage['output']} tokens")
             return "\n".join(text_parts), total_usage
 
-        # Handle tool calls
+        # Check if submit_code was called - extract code directly
+        for block in response.content:
+            if block.type == "tool_use" and block.name == "submit_code":
+                code = block.input.get("code", "")
+                if code.strip():
+                    _log(f"submit_code: {len(code)} chars")
+                    if round_num > 0:
+                        _log(f"Tool loop done after {round_num+1} round(s), {total_usage['input']+total_usage['output']} tokens")
+                    return code, total_usage
+
+        # Handle other tool calls
         messages.append({"role": "assistant", "content": response.content})
 
         # Process each tool use block (async - can execute on cluster)
         tool_results = []
         for block in response.content:
             if block.type == "tool_use":
+                if block.name == "submit_code":
+                    # Already handled above, but provide a result to continue the conversation
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": "Code submitted successfully"
+                    })
+                    continue
+
                 tool_input_str = json.dumps(block.input)
                 if len(tool_input_str) > 120:
                     tool_input_str = tool_input_str[:120] + "..."
@@ -732,7 +772,8 @@ The error:
 IMPORTANT: Use the tools available to you (explore_path, suggest_oci_path, search_catalog, run_on_cluster)
 to verify data availability BEFORE rewriting the code. Do not guess paths - check them first.
 
-Return ONLY the fixed Python code. No markdown fences, no explanation."""
+You MUST call the submit_code tool to return your fixed Python code. Do NOT return code as text.
+The code field must contain ONLY valid executable Python."""
 
     if session:
         # Use tool-enabled version for path exploration
