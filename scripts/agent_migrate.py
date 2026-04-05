@@ -643,6 +643,8 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
             system=system,
             messages=messages,
             tools=OCI_PATH_TOOLS,
+            thinking={"type": "enabled", "budget_tokens": 10000},
+            temperature=1,
         ))
 
         total_usage["input"] += response.usage.input_tokens
@@ -734,6 +736,8 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         timeout=600,
         system=system,
         messages=messages,
+        thinking={"type": "enabled", "budget_tokens": 10000},
+        temperature=1,
         # No tools - forces text response
     ))
     total_usage["input"] += final_response.usage.input_tokens
