@@ -308,18 +308,42 @@ class AIDPSession:
         print("[AIDP] Kernel ready.")
 
     def _keepalive_loop(self):
-        """Background thread that sends pings every 60s to keep the WebSocket alive."""
+        """Background thread that pings every 30s and proactively reconnects."""
         while self._running:
-            time.sleep(60)
+            time.sleep(30)
             if not self._running:
                 break
+
+            # Check if WebSocket is alive
+            ws_ok = False
             try:
                 if self.ws and self.ws.connected:
                     self.ws.ping()
-                else:
-                    self._ws_alive = False
+                    ws_ok = True
             except Exception:
+                pass
+
+            if not ws_ok:
                 self._ws_alive = False
+                print(f"[AIDP] Keepalive: WebSocket dead, proactive reconnect...")
+                try:
+                    # Synchronous reconnect from the keepalive thread
+                    import asyncio
+                    loop = asyncio.new_event_loop()
+                    loop.run_until_complete(self._reconnect())
+                    loop.close()
+                except Exception as e:
+                    print(f"[AIDP] Keepalive: reconnect failed: {e}")
+
+            # Also check for stale connection (no data received in 5 min)
+            if self._last_recv_time and (time.time() - self._last_recv_time) > 300:
+                if self._ws_alive:
+                    print(f"[AIDP] Keepalive: no data received in 5 min, connection may be stale")
+                    try:
+                        if self.ws and self.ws.connected:
+                            self.ws.ping()
+                    except Exception:
+                        self._ws_alive = False
 
     async def _reconnect(self):
         """Reconnect the WebSocket after a connection drop.
