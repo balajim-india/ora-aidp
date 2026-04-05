@@ -1396,7 +1396,7 @@ else:
             return dep_path, dep_normalized, await ensure_migrated(
                 dep_normalized, session, depth + 1, job_name)
 
-    if len(unique_sub_deps) > 3:
+    if False and len(unique_sub_deps) > 3:  # DISABLED: parallel + session recycling causes deadlocks. TODO: fix properly
         # Parallel: first batch-check which deps already exist (one cluster call),
         # then run Opus migrations in parallel for the ones that need it.
         tprint(f"{indent}[dep] Batch-checking {len(unique_sub_deps)} sub-deps...")
