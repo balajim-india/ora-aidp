@@ -1396,7 +1396,7 @@ else:
             return dep_path, dep_normalized, await ensure_migrated(
                 dep_normalized, session, depth + 1, job_name)
 
-    if False and len(unique_sub_deps) > 3:  # DISABLED: parallel + session recycling causes deadlocks. TODO: fix properly
+    if len(unique_sub_deps) > 3:  # Parallel safe: callers use singleton, not session refs
         # Parallel: first batch-check which deps already exist (one cluster call),
         # then run Opus migrations in parallel for the ones that need it.
         tprint(f"{indent}[dep] Batch-checking {len(unique_sub_deps)} sub-deps...")
@@ -1679,12 +1679,15 @@ async def main():
     tprint(f"Output: {OUTPUT_BASE}")
     tprint(f"Started: {datetime.now().isoformat()}")
 
-    # Create single session
-    session = AIDPSession(cluster_id=args.cluster)
-    await session.connect()
-    await session.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
-    await session.execute(f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)", timeout=30)
-    print("Session ready.")
+    # Create singleton cluster session
+    from cluster_session import cluster
+    await cluster.connect(cluster_id=args.cluster)
+    await cluster.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
+    await cluster.execute(f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)", timeout=30)
+    tprint("Session ready.")
+
+    # 'session' is now the singleton - all functions that take 'session' use this
+    session = cluster
 
     # Process jobs one at a time
     job_results = []
