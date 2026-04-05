@@ -1,0 +1,299 @@
+"""
+AIDP Safe I/O Helpers
+======================
+Wrappers for file operations that handle AIDP's /Volumes FUSE mount
+consistency issues. The FUSE layer (backed by OCI Object Storage) has
+write-then-read delays - a file written may not be immediately visible.
+
+Usage in migrated notebooks:
+    from aidp_compat.safe_io import safe_pickle_dump, safe_pickle_load, safe_write_parquet
+
+These are also available as:
+    from aidp_compat import safe_pickle_dump, safe_pickle_load, safe_write_parquet
+"""
+
+import os
+import time
+import pickle
+import shutil
+import tempfile
+from typing import Any, Optional
+
+# Default delay after write before read on /Volumes FUSE mount
+FUSE_WRITE_DELAY = 3  # seconds
+
+
+def safe_pickle_dump(obj: Any, filepath: str, delay: float = FUSE_WRITE_DELAY) -> str:
+    """Write a pickle file with FUSE consistency handling.
+
+    Writes to a temp file first, flushes, fsyncs, then renames to final path.
+    Adds a delay after write to allow FUSE propagation.
+
+    Args:
+        obj: Object to pickle
+        filepath: Target file path
+        delay: Seconds to wait after write for FUSE consistency
+
+    Returns:
+        The filepath written to
+    """
+    dirpath = os.path.dirname(filepath)
+    os.makedirs(dirpath, exist_ok=True)
+
+    # Write to temp file in same directory (same filesystem for atomic rename)
+    tmp_path = filepath + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            pickle.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+
+        # Rename (atomic on same filesystem)
+        shutil.move(tmp_path, filepath)
+    except Exception:
+        # Cleanup temp on failure
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    # FUSE consistency delay
+    if delay > 0:
+        time.sleep(delay)
+
+    return filepath
+
+
+def safe_pickle_load(filepath: str, retries: int = 3, delay: float = FUSE_WRITE_DELAY) -> Any:
+    """Load a pickle file with retry for FUSE consistency.
+
+    Retries if the file is not yet visible after a write.
+
+    Args:
+        filepath: File to load
+        retries: Number of retry attempts
+        delay: Seconds between retries
+
+    Returns:
+        The unpickled object
+    """
+    for attempt in range(retries):
+        try:
+            with open(filepath, "rb") as f:
+                return pickle.load(f)
+        except (FileNotFoundError, EOFError) as e:
+            if attempt < retries - 1:
+                time.sleep(delay)
+            else:
+                raise FileNotFoundError(
+                    f"File not found after {retries} attempts ({delay}s each): {filepath}. "
+                    f"This may be a FUSE mount consistency issue."
+                ) from e
+
+
+def safe_write_parquet(df, path: str, mode: str = "overwrite", **kwargs):
+    """Write a Spark DataFrame to parquet with copy-on-write safety.
+
+    If mode is 'overwrite' and the DataFrame was read from the SAME path,
+    this uses a temp path to avoid the read-write-same-path issue on AIDP
+    (no ACID guarantees on OCI Object Storage for non-Delta tables).
+
+    Pattern:
+    1. Write to {path}_tmp/
+    2. Wait for FUSE consistency
+    3. Remove original {path}/
+    4. Rename {path}_tmp/ to {path}/
+
+    Args:
+        df: Spark DataFrame to write
+        path: Target path (OCI or /Volumes)
+        mode: Write mode ('overwrite', 'append', etc.)
+        **kwargs: Additional args passed to df.write.parquet()
+    """
+    if mode == "overwrite":
+        tmp_path = path.rstrip("/") + "_aidp_tmp"
+
+        # Write to temp location
+        df.write.mode("overwrite").parquet(tmp_path, **kwargs)
+
+        # FUSE consistency delay
+        time.sleep(FUSE_WRITE_DELAY)
+
+        # Remove original and rename
+        try:
+            _remove_path(path)
+        except Exception:
+            pass  # Original may not exist yet
+
+        _rename_path(tmp_path, path)
+        time.sleep(FUSE_WRITE_DELAY)
+    else:
+        # For append mode, write directly (no conflict)
+        df.write.mode(mode).parquet(path, **kwargs)
+
+
+def safe_save_as_table(df, table_name: str, mode: str = "overwrite",
+                       format: str = "parquet", **kwargs):
+    """Save DataFrame as a Spark table with consistency handling.
+
+    For overwrite mode, caches the DataFrame first to break the
+    read-write dependency chain.
+
+    Args:
+        df: Spark DataFrame
+        table_name: Target table name (schema.table)
+        mode: Write mode
+        format: Table format (parquet, delta, etc.)
+        **kwargs: Additional args
+    """
+    if mode == "overwrite":
+        # Cache to break read-write dependency
+        df = df.cache()
+        df.count()  # Force materialization
+
+    df.write.mode(mode).format(format).saveAsTable(table_name, **kwargs)
+
+    if mode == "overwrite":
+        df.unpersist()
+
+
+def safe_read_modify_write_parquet(spark, path: str, transform_fn, **write_kwargs):
+    """Read parquet from a path, transform, write back to the SAME path safely.
+
+    This is the most dangerous pattern on AIDP - reading and writing to the
+    same parquet path without ACID guarantees. This function handles it:
+
+    1. Read from original path
+    2. Cache the DataFrame (breaks lazy dependency on source files)
+    3. Apply transform function
+    4. Write to {path}_aidp_tmp/
+    5. Wait for FUSE consistency
+    6. Remove original path
+    7. Rename tmp to original path
+
+    Usage:
+        from aidp_compat import safe_read_modify_write_parquet
+
+        def my_transform(df):
+            return df.filter(df.status == 'active').withColumn('processed', lit(True))
+
+        safe_read_modify_write_parquet(spark, 'oci://bucket@ns/data/', my_transform)
+
+    Args:
+        spark: SparkSession
+        path: Parquet path to read from AND write back to
+        transform_fn: Function that takes a DataFrame and returns a transformed DataFrame
+        **write_kwargs: Additional args for df.write.parquet() (partitionBy, etc.)
+    """
+    from pyspark import StorageLevel
+
+    # Read and cache to break dependency on source files
+    df = spark.read.parquet(path)
+    df = df.cache()
+    df.count()  # Force full materialization into memory/disk
+
+    # Apply transformation
+    result_df = transform_fn(df)
+
+    # If the transform returns a different DataFrame, cache that too
+    if result_df is not df:
+        result_df = result_df.cache()
+        result_df.count()
+
+    # Write to temp path
+    tmp_path = path.rstrip("/") + "_aidp_tmp"
+    result_df.write.mode("overwrite").parquet(tmp_path, **write_kwargs)
+    time.sleep(FUSE_WRITE_DELAY)
+
+    # Swap: remove original, rename tmp
+    try:
+        _remove_path(path)
+    except Exception:
+        pass
+    _rename_path(tmp_path, path)
+    time.sleep(FUSE_WRITE_DELAY)
+
+    # Cleanup caches
+    df.unpersist()
+    if result_df is not df:
+        result_df.unpersist()
+
+    return spark.read.parquet(path)
+
+
+def safe_pandas_to_csv(df_pandas, filepath: str, delay: float = FUSE_WRITE_DELAY, **kwargs):
+    """Write a pandas DataFrame to CSV with FUSE consistency handling.
+
+    Writes to temp file, fsyncs, renames, then waits.
+
+    Args:
+        df_pandas: pandas DataFrame
+        filepath: Target CSV path
+        delay: FUSE consistency delay
+        **kwargs: Additional args for df.to_csv()
+    """
+    dirpath = os.path.dirname(filepath)
+    if dirpath:
+        os.makedirs(dirpath, exist_ok=True)
+
+    tmp_path = filepath + ".tmp"
+    try:
+        df_pandas.to_csv(tmp_path, **kwargs)
+        # fsync
+        with open(tmp_path, "rb") as f:
+            os.fsync(f.fileno())
+        shutil.move(tmp_path, filepath)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    if delay > 0:
+        time.sleep(delay)
+
+    return filepath
+
+
+def _remove_path(path: str):
+    """Remove a path (file or directory) using Spark's Hadoop filesystem if available,
+    otherwise use os operations."""
+    try:
+        from pyspark.sql import SparkSession
+        spark = SparkSession.getActiveSession()
+        if spark:
+            jvm = spark._jvm
+            hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+            fs_path = jvm.org.apache.hadoop.fs.Path(path)
+            uri = jvm.java.net.URI(path)
+            fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+            if fs.exists(fs_path):
+                fs.delete(fs_path, True)
+                return
+    except Exception:
+        pass
+
+    # Fallback to os operations
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    elif os.path.isfile(path):
+        os.remove(path)
+
+
+def _rename_path(src: str, dst: str):
+    """Rename/move a path using Spark's Hadoop filesystem if available."""
+    try:
+        from pyspark.sql import SparkSession
+        spark = SparkSession.getActiveSession()
+        if spark:
+            jvm = spark._jvm
+            hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+            src_path = jvm.org.apache.hadoop.fs.Path(src)
+            dst_path = jvm.org.apache.hadoop.fs.Path(dst)
+            uri = jvm.java.net.URI(src)
+            fs = jvm.org.apache.hadoop.fs.FileSystem.get(uri, hadoop_conf)
+            fs.rename(src_path, dst_path)
+            return
+    except Exception:
+        pass
+
+    # Fallback
+    shutil.move(src, dst)

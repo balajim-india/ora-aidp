@@ -24,11 +24,16 @@ from aidp_compat.dbutils_shim import DBUtils
 from aidp_compat.display import display, displayHTML
 from aidp_compat.sql_magic import sql
 from aidp_compat.path_translator import translate_path, PathTranslator
+from aidp_compat.safe_io import (
+    safe_pickle_dump, safe_pickle_load,
+    safe_write_parquet, safe_save_as_table,
+    safe_read_modify_write_parquet, safe_pandas_to_csv,
+)
 
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "dbutils",
     "DBUtils",
@@ -37,4 +42,10 @@ __all__ = [
     "sql",
     "translate_path",
     "PathTranslator",
+    "safe_pickle_dump",
+    "safe_pickle_load",
+    "safe_write_parquet",
+    "safe_save_as_table",
+    "safe_read_modify_write_parquet",
+    "safe_pandas_to_csv",
 ]
