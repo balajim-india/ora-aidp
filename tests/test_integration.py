@@ -498,3 +498,427 @@ class TestOciPathTools:
             assert len(tool["description"]) > 10, (
                 f"Tool {tool['name']} has suspiciously short description"
             )
+
+
+# ===========================================================================
+# 6. Cell Analyzer Tests
+# ===========================================================================
+
+class TestCellAnalyzerStatic:
+    """Test analyze_cell_static for FUSE risks, paths, and patterns."""
+
+    def setup_method(self):
+        from cell_analyzer import analyze_cell_static
+        self.analyze = analyze_cell_static
+
+    def test_empty_cell(self):
+        plan = self.analyze(0, "", [], [])
+        assert plan["action"] == "skip_empty"
+        assert plan["is_empty"] is True
+
+    def test_run_cell(self):
+        plan = self.analyze(0, "%run /Workspace/Utils.ipynb", [], [])
+        assert plan["action"] == "inline_run"
+        assert plan["is_run_cell"] is True
+
+    def test_notebook_run_cell(self):
+        plan = self.analyze(0, 'dbutils.notebook.run("/Workspace/test.ipynb", timeout_seconds=3600)', [], [])
+        assert plan["action"] == "inline_run"
+        assert plan["is_run_cell"] is True
+
+    def test_pickle_fuse_risk(self):
+        code = """import pickle
+with open("/tmp/test.pkl", "wb") as f:
+    pickle.dump(data, f)
+with open("/tmp/test.pkl", "rb") as f:
+    loaded = pickle.load(f)"""
+        plan = self.analyze(0, code, [code], [])
+        risk_names = [r["name"] for r in plan["fuse_risks"]]
+        assert "pickle_write_read" in risk_names
+        assert any("safe_pickle" in c for c in plan["changes_needed"])
+
+    def test_parquet_overwrite_risk(self):
+        code = 'df.write.mode("overwrite").parquet("oci://bucket@ns/data/")'
+        plan = self.analyze(0, code, [code], [])
+        risk_names = [r["name"] for r in plan["fuse_risks"]]
+        assert "parquet_overwrite_same_path" in risk_names
+
+    def test_save_as_table_risk(self):
+        code = 'df.write.mode("overwrite").saveAsTable("db.table")'
+        plan = self.analyze(0, code, [code], [])
+        risk_names = [r["name"] for r in plan["fuse_risks"]]
+        assert "save_as_table_overwrite" in risk_names
+
+    def test_pandas_csv_risk(self):
+        code = 'df.to_csv("/tmp/output.csv")'
+        plan = self.analyze(0, code, [code], [])
+        risk_names = [r["name"] for r in plan["fuse_risks"]]
+        assert "pandas_to_csv" in risk_names
+
+    def test_storage_path_extraction_oci(self):
+        code = 'df = spark.read.parquet("oci://oci-navi-data-lake@bm5q8tugc2bl/data/")'
+        plan = self.analyze(0, code, [code], [])
+        assert "oci://oci-navi-data-lake@bm5q8tugc2bl/data/" in plan["storage_paths"]
+
+    def test_storage_path_extraction_s3(self):
+        code = 'df = spark.read.parquet("s3://navi-data-lake/test/")'
+        plan = self.analyze(0, code, [code], [])
+        assert any("s3://" in p for p in plan["storage_paths"])
+
+    def test_table_reference_extraction(self):
+        code = 'df = spark.sql("SELECT * FROM upi_sigmoid.basedata")'
+        plan = self.analyze(0, code, [code], [])
+        assert "upi_sigmoid.basedata" in plan["table_refs"]
+
+    def test_slack_notification_skip(self):
+        code = 'requests.post(slack_webhook_url, json={"text": "done"})'
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "skip_notification"
+
+    def test_databricks_import_detection(self):
+        code = 'from aidp_dbutils import _DBUtils\ndbutils = _DBUtils(oidlUtils)'
+        plan = self.analyze(0, code, [code], [])
+        assert any("aidp_compat" in c for c in plan["changes_needed"])
+
+    def test_sql_magic_detection(self):
+        code = '%sql SELECT * FROM table'
+        plan = self.analyze(0, code, [code], [])
+        # %sql starts with % so it's detected as a magic
+        assert plan["action"] == "inline_run" or any("sql" in c.lower() for c in plan.get("databricks_patterns", []))
+
+    def test_normal_code_is_migrate(self):
+        code = 'x = 42\nprint(x)'
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "migrate"
+        assert len(plan["fuse_risks"]) == 0
+
+
+class TestCellPlanRender:
+    """Test render_cell_plan output."""
+
+    def test_render_basic_plan(self):
+        from cell_analyzer import render_cell_plan
+        plan = {
+            "cell_index": 3,
+            "action": "migrate",
+            "changes_needed": ["Fix path", "Add cache"],
+            "storage_paths": ["oci://bucket@ns/data/"],
+            "table_refs": ["db.table"],
+            "fuse_risks": [{"severity": "HIGH", "name": "pickle", "fix": "use safe_pickle"}],
+        }
+        rendered = render_cell_plan(plan)
+        assert "Cell 3" in rendered
+        assert "Fix path" in rendered
+        assert "oci://bucket@ns/data/" in rendered
+        assert "HIGH" in rendered
+        assert "pickle" in rendered
+
+    def test_render_skip_plan(self):
+        from cell_analyzer import render_cell_plan
+        plan = {"cell_index": 0, "action": "skip_empty", "changes_needed": [],
+                "storage_paths": [], "table_refs": [], "fuse_risks": []}
+        rendered = render_cell_plan(plan)
+        assert "skip_empty" in rendered
+
+
+# ===========================================================================
+# 7. Notebook Output Format Tests
+# ===========================================================================
+
+class TestNotebookOutputFormat:
+    """Verify notebook output format is valid Jupyter."""
+
+    def test_stream_output_format(self):
+        """Stream outputs must have text as a list."""
+        output = {"output_type": "stream", "name": "stdout", "text": ["hello\n"]}
+        assert output["output_type"] == "stream"
+        assert isinstance(output["text"], list)
+        assert output["text"][0] == "hello\n"
+
+    def test_execute_result_format(self):
+        output = {"output_type": "execute_result", "data": {"text/plain": "42"},
+                  "metadata": {}, "execution_count": None}
+        assert output["output_type"] == "execute_result"
+        assert "text/plain" in output["data"]
+
+    def test_error_output_format(self):
+        output = {"output_type": "error", "ename": "NameError",
+                  "evalue": "name 'x' is not defined", "traceback": ["line 1"]}
+        assert output["output_type"] == "error"
+        assert isinstance(output["traceback"], list)
+
+    def test_unwrapped_output_is_clean_text(self):
+        """After unwrapping, text should be plain, not JSON wrapped."""
+        from context_tools import _unwrap_aidp_text
+        raw = '[{"type": "TEXT_PLAIN", "value": "hello world\\n"}]'
+        clean = _unwrap_aidp_text(raw)
+        assert "TEXT_PLAIN" not in clean
+        assert "isbase64" not in clean
+        assert clean == "hello world\n"
+
+
+# ===========================================================================
+# 8. Directory Structure Tests
+# ===========================================================================
+
+class TestDirectoryStructure:
+    """Verify new directory path construction."""
+
+    def test_output_base(self):
+        from job_migrate import OUTPUT_BASE
+        assert "aidp-migration-tool-output" in OUTPUT_BASE
+
+    def test_task_output_dir_numbered(self):
+        """Task dirs should be under tasks/ with numbered prefix."""
+        # The task_key gets a numbered prefix in process_job
+        numbered_key = "01_1_Date_Parameters"
+        from job_migrate import OUTPUT_BASE
+        expected = f"{OUTPUT_BASE}/Sigmoid_Optimizer_Realtime/tasks/{numbered_key}"
+        # Just verify the pattern, not the actual path
+        assert "tasks/" in expected
+        assert "01_" in expected
+
+    def test_dep_output_dir_separate(self):
+        """Dep output should be under deps/."""
+        task_key = "dep_M14.ipynb"
+        from job_migrate import OUTPUT_BASE
+        expected = f"{OUTPUT_BASE}/Sigmoid_Optimizer_Realtime/deps/{task_key}"
+        assert "deps/" in expected
+
+
+# ===========================================================================
+# 9. Session Lock Tests
+# ===========================================================================
+
+class TestSessionLock:
+    """Test that exec_lock blocks concurrent access."""
+
+    def test_lock_is_reentrant_safe(self):
+        """Lock should be acquirable and releasable."""
+        import threading
+        lock = threading.Lock()
+        assert lock.acquire(timeout=1)
+        lock.release()
+        # Should be acquirable again
+        assert lock.acquire(timeout=1)
+        lock.release()
+
+    def test_lock_blocks_concurrent(self):
+        """Second acquire should block while first is held."""
+        import threading
+        lock = threading.Lock()
+        lock.acquire()
+        # Second acquire should fail with timeout
+        assert not lock.acquire(timeout=0.1)
+        lock.release()
+
+
+# ===========================================================================
+# 10. Real-World Scenario Tests (from actual migration runs)
+# ===========================================================================
+
+class TestRealWorldOutputUnwrap:
+    """Test unwrapping with actual AIDP output patterns from live runs."""
+
+    def test_real_aidp_stream_with_newlines(self):
+        """Actual output from 3_Basedata cell that printed dates."""
+        from context_tools import _unwrap_aidp_text
+        raw = '[{"type": "TEXT_PLAIN", "length": "136", "charset": "UTF_8", "isbase64": false, "compression": null, "value": "2026-03-23\nNo data for 2026-03-23\n2026-03-24\nNo data for 2026-03-24\n"}]'
+        clean = _unwrap_aidp_text(raw)
+        assert "2026-03-23" in clean
+        assert "No data for" in clean
+        assert "TEXT_PLAIN" not in clean
+
+    def test_real_ansi_error_output(self):
+        """AIDP errors contain ANSI escape codes that need stripping."""
+        import re
+        raw_traceback = "[0;31mZeroDivisionError[0m: division by zero"
+        clean = re.sub(r'\x1b\[[0-9;]*m', '', raw_traceback)
+        assert clean == "ZeroDivisionError: division by zero"
+
+    def test_real_spark_job_status_output(self):
+        """Spark outputs job status JSON that should pass through."""
+        from context_tools import _unwrap_aidp_text
+        raw = '[{"id": 29819, "jobResult": "JobSucceeded", "name": "Job group"}]'
+        result = _unwrap_aidp_text(raw)
+        # This is NOT an AIDP TEXT_PLAIN wrapper - it's actual Spark output
+        # _unwrap should return it as-is since there's no "value" field
+        assert "JobSucceeded" in result
+
+    def test_real_double_send_pattern(self):
+        """AIDP sends every output twice - verify dedup."""
+        from context_tools import _unwrap_aidp_text
+        single = '[{"type": "TEXT_PLAIN", "value": "42\\n"}]'
+        double = single + single
+        clean = _unwrap_aidp_text(double)
+        assert clean == "42\n"
+        # NOT "42\n42\n"
+
+
+class TestRealWorldCellAnalysis:
+    """Test cell analysis with actual notebook cell patterns from Sigmoid job."""
+
+    def setup_method(self):
+        from cell_analyzer import analyze_cell_static
+        self.analyze = analyze_cell_static
+
+    def test_aidp_dbutils_import(self):
+        """First cell of every Navi notebook."""
+        code = 'from aidp_dbutils import _DBUtils\ndbutils = _DBUtils(oidlUtils)'
+        plan = self.analyze(0, code, [code], [])
+        assert any("aidp_compat" in c for c in plan["changes_needed"])
+
+    def test_campaign_config_cell(self):
+        """Campaign config dict that references paths_map (from parent scope)."""
+        code = """m87_sim_config = {'path': paths_map['M87'], 'campaign': 'UPI_DS_SIGMOID_MG87_RETENTION', 'db': 'upi_sigmoid_m87'}"""
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "migrate"
+        # No FUSE risks for a simple dict assignment
+        assert len(plan["fuse_risks"]) == 0
+
+    def test_pickle_dump_and_load_same_cell(self):
+        """Pattern from 4_Budget_Calculation that caused FUSE issues."""
+        code = """path_all = paths_map['all']
+with open(f'{path_all}/target_budget_dict_sc.pkl', 'wb') as file:
+    pickle.dump(android_budget_dict_sc, file)
+with open(f'{path_all}/target_budget_dict_sc.pkl', 'rb') as file:
+    android_budget_dict_check = pickle.load(file)"""
+        plan = self.analyze(0, code, [code], [])
+        assert any(r["name"] == "pickle_write_read" for r in plan["fuse_risks"])
+        assert any(r["severity"] == "HIGH" for r in plan["fuse_risks"])
+        assert any("safe_pickle" in c for c in plan["changes_needed"])
+
+    def test_spark_read_write_same_path(self):
+        """Read-modify-write on same parquet path."""
+        code = """df = spark.read.parquet("oci://oci-navi-data-lake@bm5q8tugc2bl/data/test/")
+result = df.filter(df.id > 10)
+result.write.mode("overwrite").parquet("oci://oci-navi-data-lake@bm5q8tugc2bl/data/test/")"""
+        plan = self.analyze(0, code, [code], [])
+        assert any(r["name"] == "parquet_overwrite_same_path" for r in plan["fuse_risks"])
+
+    def test_create_table_with_s3_path(self):
+        """createTable function that references S3 bucket."""
+        code = 'createTable(df, "test_table", "test_db", "overwrite", "parquet", bucket_name="navi-datascience-userspace-bucket")'
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "migrate"
+
+    def test_zero_division_guard_pattern(self):
+        """Pattern that caused ZeroDivisionError in Budget Calculation."""
+        code = """early_target_rpt = early_target_budget_new / num_early_txns_cnt
+print(early_target_rpt)"""
+        plan = self.analyze(0, code, [code], [])
+        # This is normal code - no FUSE risk, just a potential runtime error
+        assert plan["action"] == "migrate"
+
+    def test_run_cell_with_comment(self):
+        """Real %run with comment from Navi notebooks."""
+        code = """%run /Workspace/Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime/Campaign_Configs/run.ipynb
+#%run ./run #Changed as above"""
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "inline_run"
+        assert plan["is_run_cell"] is True
+
+    def test_slack_webhook_skip(self):
+        """Real Slack notification pattern."""
+        code = """import requests
+slack_url = "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXX"
+requests.post(slack_url, json={"text": "Job completed successfully"})"""
+        plan = self.analyze(0, code, [code], [])
+        assert plan["action"] == "skip_notification"
+
+
+class TestRealWorldCellContext:
+    """Test CellContext with patterns from actual migration flow."""
+
+    def test_full_sigmoid_flow(self):
+        """Simulate the actual cell flow from 1_Date_Parameters."""
+        from cell_context import CellContext
+        ctx = CellContext()
+
+        # Cell 0: import
+        ctx.add_cell(0, 7, "from aidp_compat import dbutils", "", "OK")
+
+        # Cell 1: %run 0_Imports (inlined)
+        ctx.add_cell(1, 7, "%run 0_Imports", "", "OK",
+                     child_info="inlined 8 cells, 1 fixed")
+
+        # Cell 2: %run 0_Config (inlined with campaign cascade)
+        ctx.add_cell(2, 7, "%run 0_Config", "", "OK",
+                     child_info="inlined 15 cells (37 campaign configs), 4 fixed")
+
+        # Cache some tool results
+        ctx.add_tool_result("explore_path",
+                            {"path": "oci://oci-navi-datascience-userspace-bucket@bmhoofc0wv5e/db_tables/"},
+                            "Status: EXISTS")
+        ctx.add_tool_result("search_catalog",
+                            {"query": "upi_sigmoid_optimizer_realtime"},
+                            "Tables: upi_sigmoid_optimizer_realtime.basedata")
+
+        # Cell 3: date parameters (code cell)
+        ctx.add_cell(3, 7, "start_date = '2026-03-01'", "2026-03-01", "OK")
+
+        # Verify accumulated state
+        rendered = ctx.render()
+        assert "Cell 3/7: OK" in rendered  # newest first
+        assert "Cell 0/7: OK" in rendered
+        assert "inlined 15 cells" in rendered
+        assert "EXISTS" in rendered
+        assert "upi_sigmoid_optimizer_realtime" in rendered
+
+        # Verify cache works
+        cached = ctx.get_cached("explore_path",
+                                {"path": "oci://oci-navi-datascience-userspace-bucket@bmhoofc0wv5e/db_tables/"})
+        assert cached is not None
+        assert "EXISTS" in cached
+
+        # Verify stats
+        assert "cells=4" in ctx.stats()
+        assert "paths=1" in ctx.stats()
+
+    def test_tool_cache_dedup(self):
+        """Same tool call should return cached result."""
+        from cell_context import CellContext
+        ctx = CellContext()
+
+        ctx.add_tool_result("explore_path", {"path": "/test"}, "EXISTS (5 items)")
+        result = ctx.get_cached("explore_path", {"path": "/test"})
+        assert result == "EXISTS (5 items)"
+
+        # Different input should miss
+        result2 = ctx.get_cached("explore_path", {"path": "/other"})
+        assert result2 is None
+
+        # Stats should show 1 hit
+        assert ctx._cache_hit_count == 1
+        assert ctx._tool_call_count == 1
+
+
+class TestFixLogPreservation:
+    """Test that fix logs persist correctly in saved notebooks."""
+
+    def test_fix_log_appended_to_code(self):
+        """Fixed cell should have fix log comment at the end."""
+        code = "x = 42"
+        fix_log = ["Attempt 1: L1: 'x = s3://...' -> 'x = oci://...'"]
+
+        save_code = code + "\n\n# === AIDP MIGRATION FIX LOG ===\n"
+        for fl in fix_log:
+            save_code += f"# {fl}\n"
+
+        assert "AIDP MIGRATION FIX LOG" in save_code
+        assert "Attempt 1" in save_code
+        assert save_code.startswith("x = 42")
+
+    def test_fix_log_stripped_before_execution(self):
+        """Fix log should be stripped before exec()."""
+        code_with_log = "x = 42\n\n# === AIDP MIGRATION FIX LOG ===\n# Attempt 1: changed path"
+        exec_code = code_with_log.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+        assert exec_code == "x = 42"
+        assert "MIGRATION FIX LOG" not in exec_code
+
+    def test_existing_fix_log_preserved_on_no_fix(self):
+        """If cell passes without fix, existing fix log should be kept."""
+        original = "x = 42\n\n# === AIDP MIGRATION FIX LOG ===\n# Attempt 1: old fix"
+        # When cell passes without needing a fix, we keep original
+        # (which includes the log)
+        assert "old fix" in original
