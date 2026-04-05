@@ -726,7 +726,7 @@ async def process_notebook(
                 # ── Migrate this cell with Opus (with tool use for path exploration) ──
                 migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
                     f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_context}\n\n```python\n{source}\n```",
-                    session=session, max_tokens=200000, log_fn=log.log)
+                    session=session, max_tokens=128000, log_fn=log.log)
                 total_tokens += usage["input"] + usage["output"]
 
                 # Clean response - extract code, strip explanation text
