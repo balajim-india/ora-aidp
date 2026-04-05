@@ -361,6 +361,7 @@ print(src)
     cells_ok = 0
     cells_fixed = 0
     migrated_child_cells = []
+    child_cell_outputs = []  # parallel list of outputs for each cell
 
     for ci, child_source in enumerate(child_cells):
         stripped = child_source.strip()
@@ -405,12 +406,14 @@ print(src)
                 return {"status": "error", "error": f"Nested child failed: {target}: {nested.get('error', '')}",
                         "cells_ok": cells_ok, "cells_fixed": cells_fixed}
             migrated_child_cells.append(f'dbutils.notebook.run("{target}", timeout_seconds=3600)  # inlined at migration time')
+            child_cell_outputs.append([])  # no direct output for inlined cells
             continue
 
         # Skip other magic commands
         if stripped.startswith("%") or stripped.startswith("!"):
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: skip magic: {stripped[:60]}")
             migrated_child_cells.append(child_source)
+            child_cell_outputs.append([])
             cells_ok += 1
             continue
 
@@ -497,15 +500,31 @@ print(src)
 
         if cell_ok:
             cells_ok += 1
+            # Capture the execution outputs (unwrapped)
+            from context_tools import _unwrap_aidp_text
+            cell_outputs = []
+            seen = set()
+            for ro in result.get("outputs", []):
+                if ro.get("type") == "stream":
+                    text = _unwrap_aidp_text(ro.get("text", ""))
+                    if text and text not in seen:
+                        seen.add(text)
+                        cell_outputs.append({"output_type": "stream", "name": ro.get("name", "stdout"), "text": [text]})
+                elif ro.get("type") == "execute_result":
+                    data = ro.get("data", {})
+                    if "text/plain" in data:
+                        data = dict(data)
+                        data["text/plain"] = _unwrap_aidp_text(data["text/plain"])
+                    cell_outputs.append({"output_type": "execute_result", "data": data, "metadata": {}, "execution_count": None})
+            child_cell_outputs.append(cell_outputs)
+
             if fix_log:
-                # Cell was fixed this run - save the new code with fix log appended
                 save_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
                 save_code += "\n\n# === AIDP MIGRATION FIX LOG ===\n"
                 for fl in fix_log:
                     save_code += f"# {fl}\n"
                 migrated_child_cells.append(save_code)
             else:
-                # Cell passed without fix - keep original source (preserves any existing fix log)
                 migrated_child_cells.append(child_source)
         else:
             return {"status": "error", "error": f"Child cell {ci} did not pass",
@@ -520,25 +539,32 @@ print(src)
     # This preserves formatting for unfixed cells
     try:
         safe_path = child_path.replace("'", "\\'")
-        # Build a mapping of code_cell_index -> fixed_code (only cells that changed)
+        # Build mappings: code_cell_index -> fixed_code, code_cell_index -> outputs
         fixes_map = {}
+        outputs_map = {}
         for i, (new_code, orig_code) in enumerate(zip(migrated_child_cells, child_cells)):
             if new_code != orig_code:
                 fixes_map[str(i)] = new_code
-        fixes_json = json.dumps(fixes_map)
-        fixes_b64 = base64.b64encode(fixes_json.encode("utf-8")).decode("ascii")
+            # Always set outputs (even for unfixed cells)
+            if i < len(child_cell_outputs):
+                outputs_map[str(i)] = child_cell_outputs[i]
+
+        payload = json.dumps({"fixes": fixes_map, "outputs": outputs_map})
+        payload_b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
 
         await session.execute(f"""
 import json, base64, builtins, os
 
 path = '{safe_path}'
-fixes = json.loads(base64.b64decode('{fixes_b64}').decode('utf-8'))
+payload = json.loads(base64.b64decode('{payload_b64}').decode('utf-8'))
+fixes = payload.get('fixes', {{}})
+outputs = payload.get('outputs', {{}})
 
 # Read existing notebook
 with open(path) as f:
     nb = json.load(f)
 
-# Replace code cells with fixed versions
+# Replace code cells with fixed versions and add outputs
 code_idx = 0
 for cell in nb.get('cells', []):
     if cell.get('cell_type') == 'code':
@@ -547,6 +573,8 @@ for cell in nb.get('cells', []):
             idx_str = str(code_idx)
             if idx_str in fixes:
                 cell['source'] = [fixes[idx_str]]
+            if idx_str in outputs:
+                cell['outputs'] = outputs[idx_str]
             code_idx += 1
 
 # Save back
