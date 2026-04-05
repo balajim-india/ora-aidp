@@ -232,8 +232,19 @@ Rules:
 - Convert %sh to subprocess.run
 - Replace aidp_dbutils imports with: from aidp_compat import dbutils, display, displayHTML, sql, translate_path
 - Comment out spark.databricks.* configs
-- If cell reads and writes same path, add .cache() before write [CONSISTENCY_RISK]
 - Keep logic identical, only change Databricks-specific APIs
+
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.0):
+- Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
+- Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
+- Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
+- Replace pandas df.to_csv() with safe_pandas_to_csv()
+- These handle AIDP /Volumes FUSE write-then-read consistency automatically
+
+CRITICAL - CODE QUALITY:
+- No TODO comments, no placeholder code, no "implement later" stubs
+- No fallback/hack workarounds - fix the root cause
+- No try/except that silently swallows errors without logging
 
 You MUST call the submit_code tool to return your migrated Python code. Do NOT return code as text.
 The code field must contain ONLY valid executable Python. No markdown, no prose."""

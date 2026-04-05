@@ -284,6 +284,19 @@ CRITICAL - Do NOT:
 - Generate Slack webhook calls or external notification code (replace with a pass comment)
 - REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved
 
+CRITICAL - CODE QUALITY:
+- No TODO comments, no placeholder code, no "implement later" stubs
+- No fallback/hack workarounds - fix the root cause
+- No try/except that silently swallows errors without logging
+- Every fix must be complete and production-ready
+
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.0):
+- For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
+- For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
+- For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
+- For pandas CSV write: use safe_pandas_to_csv()
+- These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+
 CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
 The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations."""
@@ -614,7 +627,7 @@ def _extract_output(result: dict) -> str:
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 200000, max_tool_rounds: int = 30,
+                                max_tokens: int = 128000, max_tool_rounds: int = 60,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.6 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
