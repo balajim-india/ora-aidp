@@ -65,32 +65,70 @@ def get_signer():
 
 
 def deploy_wheel(wheel_path: str, cluster_id: str):
-    """Deploy wheel to AIDP cluster via libraries API."""
-    import requests
+    """Deploy wheel to AIDP cluster via session upload + libraries API."""
+    import asyncio
     import base64
+    import requests
 
     signer = get_signer()
     wheel_name = os.path.basename(wheel_path)
 
-    # Step 1: Upload wheel to /Workspace
-    print(f"Uploading {wheel_name} to /Workspace...")
-
     with open(wheel_path, "rb") as f:
         wheel_bytes = f.read()
 
-    # Upload via AIDP file API
-    upload_url = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/objects"
-    workspace_path = f"migration-dependencies/{wheel_name}"
+    # Step 1: Upload wheel to /Workspace via cluster session (binary-safe)
+    print(f"Uploading {wheel_name} ({len(wheel_bytes)} bytes) via cluster session...")
 
-    b64 = base64.b64encode(wheel_bytes).decode("ascii")
-    headers = {
-        "Content-Type": "application/json",
-        "path": workspace_path,
-        "type": "file",
-    }
-    body = json.dumps({"content": b64})
-    resp = requests.post(upload_url, data=body, auth=signer, headers=headers)
-    print(f"  Upload: {resp.status_code}")
+    from aidp_executor import AIDPSession
+
+    async def _upload():
+        session = AIDPSession(cluster_id=cluster_id)
+        await session.connect()
+
+        b64 = base64.b64encode(wheel_bytes).decode("ascii")
+        target = f"/Workspace/migration-dependencies/{wheel_name}"
+        CHUNK = 40000
+        chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
+
+        # First chunk - create file
+        await session.execute(f"""
+import base64, builtins, os
+path = "{target}"
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with builtins.open(path, 'wb') as f:
+    f.write(base64.b64decode("{chunks[0]}"))
+""", timeout=30)
+
+        # Remaining chunks - append
+        for chunk in chunks[1:]:
+            await session.execute(f"""
+import base64, builtins
+with builtins.open("{target}", 'ab') as f:
+    f.write(base64.b64decode("{chunk}"))
+""", timeout=30)
+
+        # Verify
+        result = await session.execute(f"""
+import os, zipfile
+path = "{target}"
+size = os.path.getsize(path)
+valid = False
+try:
+    with zipfile.ZipFile(path) as z:
+        valid = len(z.namelist()) > 0
+except:
+    pass
+print(f"{{size}} bytes, valid={{valid}}")
+""", timeout=15)
+
+        from context_tools import _unwrap_aidp_text
+        from aidp_executor import format_outputs
+        output = _unwrap_aidp_text(format_outputs(result.get("outputs", [])))
+        print(f"  Uploaded: {output.strip()}")
+
+        await session.close()
+
+    asyncio.run(_upload())
 
     # Step 2: Install via cluster libraries API
     print(f"Installing on cluster {cluster_id}...")
