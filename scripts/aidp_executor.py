@@ -216,11 +216,13 @@ class AIDPSession:
         self._pending: Dict[str, dict] = {}
         self._outputs: Dict[str, List[dict]] = {}
         self._listener_thread = None
-        self._keepalive_thread = None
+        self._recycle_thread = None
         self._running = False
         self._ws_alive = False
         self._last_recv_time = 0
         self._reconnect_count = 0
+        self._exec_lock = None  # threading.Lock - prevents recycle during execute
+        self._recycling = False  # True while recycle is in progress
 
     async def connect(self):
         """Create a notebook session and connect the WebSocket."""
@@ -290,12 +292,14 @@ class AIDPSession:
         self._running = True
         self._ws_alive = True
         self._last_recv_time = time.time()
+        if self._exec_lock is None:
+            self._exec_lock = threading.Lock()
         self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
         self._listener_thread.start()
 
-        # Start keepalive thread
-        self._keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True)
-        self._keepalive_thread.start()
+        # Start session recycle thread (replaces keepalive)
+        self._recycle_thread = threading.Thread(target=self._recycle_loop, daemon=True)
+        self._recycle_thread.start()
 
         # Wait for kernel to be ready
         await asyncio.sleep(2)
@@ -307,71 +311,102 @@ class AIDPSession:
 
         print("[AIDP] Kernel ready.")
 
-    def _keepalive_loop(self):
-        """Background thread that pings every 30s and proactively reconnects."""
+    def _recycle_loop(self):
+        """Background thread that proactively recycles the session every 5 minutes.
+
+        Instead of trying to detect a dead connection (unreliable), we preemptively
+        tear down and recreate the session on a timer. This guarantees a fresh
+        connection regardless of AIDP's WebSocket behavior.
+
+        Uses _exec_lock to avoid recycling during an active execute().
+        """
+        RECYCLE_INTERVAL = 300  # 5 minutes
+        HEALTH_CHECK_INTERVAL = 30  # 30 seconds between health checks
+
+        last_recycle = time.time()
+
         while self._running:
-            time.sleep(30)
+            time.sleep(HEALTH_CHECK_INTERVAL)
             if not self._running:
                 break
 
-            # Check if WebSocket is alive
-            ws_ok = False
-            try:
-                if self.ws and self.ws.connected:
-                    self.ws.ping()
-                    ws_ok = True
-            except Exception:
-                pass
+            now = time.time()
+            needs_recycle = False
 
-            if not ws_ok:
-                self._ws_alive = False
-                print(f"[AIDP] Keepalive: WebSocket dead, proactive reconnect...")
+            # Check 1: Is the WebSocket alive?
+            if not self._ws_alive or not self.ws or not self.ws.connected:
+                print(f"[AIDP] Recycle: WebSocket dead, forcing recycle")
+                needs_recycle = True
+
+            # Check 2: Has it been 5 minutes since last recycle?
+            if not needs_recycle and (now - last_recycle) >= RECYCLE_INTERVAL:
+                print(f"[AIDP] Recycle: scheduled 5-minute proactive recycle")
+                needs_recycle = True
+
+            if needs_recycle:
+                # Wait for any active execute() to finish (max 30s wait)
+                acquired = self._exec_lock.acquire(timeout=30)
+                if not acquired:
+                    print(f"[AIDP] Recycle: could not acquire lock (execute in progress), will retry")
+                    continue
+
                 try:
-                    # Synchronous reconnect from the keepalive thread
-                    import asyncio
-                    loop = asyncio.new_event_loop()
-                    loop.run_until_complete(self._reconnect())
-                    loop.close()
+                    self._recycling = True
+                    self._do_recycle_sync()
+                    last_recycle = time.time()
                 except Exception as e:
-                    print(f"[AIDP] Keepalive: reconnect failed: {e}")
+                    print(f"[AIDP] Recycle: failed: {e}")
+                finally:
+                    self._recycling = False
+                    self._exec_lock.release()
 
-            # Also check for stale connection (no data received in 5 min)
-            if self._last_recv_time and (time.time() - self._last_recv_time) > 300:
-                if self._ws_alive:
-                    print(f"[AIDP] Keepalive: no data received in 5 min, connection may be stale")
-                    try:
-                        if self.ws and self.ws.connected:
-                            self.ws.ping()
-                    except Exception:
-                        self._ws_alive = False
+    def _do_recycle_sync(self):
+        """Synchronously tear down and recreate the session.
+        Must be called with _exec_lock held."""
+        import asyncio
 
-    async def _reconnect(self):
-        """Reconnect the WebSocket after a connection drop.
-        Creates a new session and WebSocket connection."""
+        old_session = self.session_id
         self._reconnect_count += 1
-        print(f"[AIDP] Reconnecting (attempt {self._reconnect_count})...")
+        print(f"[AIDP] Recycling session (#{self._reconnect_count})...")
 
-        # Clean up old connection
+        # Tear down old connection
         self._running = False
+        self._ws_alive = False
         if self.ws:
             try:
                 self.ws.close()
-            except:
+            except Exception:
                 pass
 
-        # Small delay before reconnect
-        await asyncio.sleep(2)
+        # Delete old session via REST (best effort)
+        if old_session and self.signer:
+            try:
+                delete_url = (
+                    f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+                    f"/workspaces/{self.workspace_id}/notebook/api/sessions/{old_session}"
+                )
+                requests.delete(delete_url, auth=self.signer, timeout=10)
+            except Exception:
+                pass
 
-        # Reconnect by calling connect() again
-        # This creates a new session + WebSocket
-        old_session = self.session_id
+        time.sleep(2)
+
+        # Create new session
+        loop = asyncio.new_event_loop()
         try:
-            await self.connect()
-            print(f"[AIDP] Reconnected! New session: {self.session_id} (was {old_session})")
-            return True
+            loop.run_until_complete(self.connect())
+            print(f"[AIDP] Recycled! New session: {self.session_id} (was {old_session})")
         except Exception as e:
-            print(f"[AIDP] Reconnect failed: {e}")
-            return False
+            print(f"[AIDP] Recycle connect failed: {e}")
+            # Try once more after a longer delay
+            time.sleep(5)
+            try:
+                loop.run_until_complete(self.connect())
+                print(f"[AIDP] Recycled on retry! New session: {self.session_id}")
+            except Exception as e2:
+                print(f"[AIDP] Recycle retry failed: {e2}")
+        finally:
+            loop.close()
 
     def _sign_ws_headers(self, url: str, ws_host: str) -> dict:
         """Sign a GET request for WebSocket upgrade using OCI signer.
@@ -484,19 +519,42 @@ class AIDPSession:
                 }
                 pending["event"].set()
 
-    async def execute(self, code: str, timeout: float = 300) -> dict:
+    async def execute(self, code: str, timeout: float = 300, first_byte_timeout: float = 60) -> dict:
         """Execute code on the AIDP kernel and return results.
-        Auto-reconnects if the WebSocket connection has died."""
-        # Check if connection is alive, reconnect if needed
-        if not self._ws_alive or not self.ws or not self.ws.connected:
-            print("[AIDP] Connection lost, attempting reconnect...")
-            success = await self._reconnect()
-            if not success:
-                return {"status": "error", "outputs": [{"type": "error",
-                         "ename": "ConnectionError",
-                         "evalue": "WebSocket reconnect failed"}]}
 
+        Uses _exec_lock to prevent the recycle thread from tearing down
+        the session mid-execution. If the session was recycled while we
+        were waiting for the lock, we use the new session seamlessly.
+
+        Args:
+            code: Python code to execute
+            timeout: Total execution timeout in seconds
+            first_byte_timeout: Max seconds to wait for first output byte.
+                If no output arrives within this time, assume connection is dead.
+        """
         import threading
+
+        # Acquire lock (blocks recycle thread from recycling during our execution)
+        # If recycle is in progress, wait for it to finish (max 60s)
+        if not self._exec_lock.acquire(timeout=60):
+            return {"status": "error", "outputs": [{"type": "error",
+                     "ename": "LockTimeout",
+                     "evalue": "Could not acquire execution lock (recycle in progress?)"}]}
+
+        try:
+            return await self._execute_locked(code, timeout, first_byte_timeout)
+        finally:
+            self._exec_lock.release()
+
+    async def _execute_locked(self, code: str, timeout: float, first_byte_timeout: float) -> dict:
+        """Execute with the lock held."""
+        import threading
+
+        # Check connection health
+        if not self._ws_alive or not self.ws or not self.ws.connected:
+            return {"status": "error", "outputs": [{"type": "error",
+                     "ename": "ConnectionError",
+                     "evalue": "WebSocket not connected. Recycle thread should restore it."}]}
 
         msg_id = str(uuid.uuid4())
         self._outputs[msg_id] = []
@@ -510,42 +568,37 @@ class AIDPSession:
             msg = make_execute_request(msg_id, self.session_id, code)
             self.ws.send_binary(msg)
         except (websocket.WebSocketConnectionClosedException, BrokenPipeError, OSError) as e:
-            # Connection died between check and send - reconnect and retry
-            print(f"[AIDP] Send failed ({e}), reconnecting...")
             self._pending.pop(msg_id, None)
             self._outputs.pop(msg_id, None)
-            success = await self._reconnect()
-            if not success:
-                return {"status": "error", "outputs": [{"type": "error",
-                         "ename": "ConnectionError",
-                         "evalue": "WebSocket reconnect failed after send error"}]}
-            # Retry with new connection
-            msg_id = str(uuid.uuid4())
-            self._outputs[msg_id] = []
-            event = threading.Event()
-            result_holder = {}
-            self._pending[msg_id] = {"event": event, "result": result_holder}
-            msg = make_execute_request(msg_id, self.session_id, code)
-            self.ws.send_binary(msg)
+            self._ws_alive = False
+            return {"status": "error", "outputs": [{"type": "error",
+                     "ename": "SendError",
+                     "evalue": f"Failed to send: {str(e)[:200]}"}]}
 
-        # Wait for reply (in async context, poll the threading event)
+        # Wait for reply with first-byte timeout
         start = time.time()
+        got_first_byte = False
+
         while not event.is_set() and (time.time() - start) < timeout:
             await asyncio.sleep(0.1)
-            # Check if connection died while waiting
-            if not self._ws_alive and not event.is_set():
-                elapsed = time.time() - start
-                if elapsed > 30:  # Give it 30s grace for reconnect
-                    print(f"[AIDP] Connection lost during execution after {elapsed:.0f}s, reconnecting...")
+
+            # Check first-byte timeout
+            if not got_first_byte and (time.time() - start) > first_byte_timeout:
+                # Check if we got any output at all
+                if msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
+                    got_first_byte = True
+                else:
+                    # No output within first_byte_timeout - connection likely dead
                     self._pending.pop(msg_id, None)
                     self._outputs.pop(msg_id, None)
-                    success = await self._reconnect()
-                    if success:
-                        # Retry execution
-                        return await self.execute(code, timeout=timeout - elapsed)
+                    self._ws_alive = False
                     return {"status": "error", "outputs": [{"type": "error",
-                             "ename": "ConnectionError",
-                             "evalue": "WebSocket died during execution"}]}
+                             "ename": "FirstByteTimeout",
+                             "evalue": f"No output received within {first_byte_timeout}s - connection likely dead"}]}
+
+            # Track first byte
+            if not got_first_byte and msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
+                got_first_byte = True
 
         if not event.is_set():
             self._pending.pop(msg_id, None)
