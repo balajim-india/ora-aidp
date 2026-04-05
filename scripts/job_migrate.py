@@ -343,7 +343,8 @@ print(src)
             cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
             if cell_src.strip():
                 child_cells.append(cell_src)
-    log.log(f"    [child] {child_path}: {len(child_cells)} code cells")
+    child_name = os.path.basename(child_path)
+    log.log(f"    [child:{child_name}] {child_path}: {len(child_cells)} code cells")
 
     cells_ok = 0
     cells_fixed = 0
@@ -381,7 +382,7 @@ print(src)
             if not resolved and run_path_to_inline.startswith("/Workspace/sid-rao-oracle/"):
                 resolved = run_path_to_inline
             target = resolved or run_path_to_inline
-            log.log(f"    [child] Cell {ci}: run -> inlining nested: {target}")
+            log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: run -> inlining nested: {os.path.basename(target)}")
             nested = await _inline_child_notebook(
                 target, session, log, job_name,
                 analysis, catalog_context, dependent_context, dep_path_map)
@@ -396,6 +397,7 @@ print(src)
 
         # Skip other magic commands
         if stripped.startswith("%") or stripped.startswith("!"):
+            log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: skip magic: {stripped[:60]}")
             migrated_child_cells.append(child_source)
             cells_ok += 1
             continue
@@ -405,6 +407,8 @@ print(src)
         current_code = child_source
         original_code = child_source  # keep original for diff tracking
         fix_log = []  # track all fixes applied to this cell
+        code_preview = stripped[:80].replace('\n', ' ')
+        log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: exec ({len(stripped)} chars): {code_preview}")
 
         # Execute + fix loop (up to 10 attempts)
         MAX_CHILD_RETRIES = 10
@@ -436,14 +440,16 @@ print(src)
                 cell_ok = True
                 if attempt > 0:
                     cells_fixed += 1
-                    log.log(f"    [child] Cell {ci}: OK (fixed attempt {attempt})")
+                    log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: OK (fixed attempt {attempt})")
                 else:
-                    log.log(f"    [child] Cell {ci}: OK")
+                    log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: OK")
                 break
 
             # Fix with Opus
             if attempt < MAX_CHILD_RETRIES - 1:
-                log.log(f"    [child] Cell {ci}: FAIL (attempt {attempt+1}): {output[:150]}")
+                # Log the error with enough detail to debug
+                error_preview = output[:200].replace('\n', ' ').replace('\x1b[', '')
+                log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAIL (attempt {attempt+1}): {error_preview}")
                 try:
                     bucket_ctx = get_bucket_mapping_context()
                     # Include fix history so Opus doesn't revert previous fixes
@@ -470,10 +476,10 @@ print(src)
                         fix_desc = f"Attempt {attempt+1}: {'; '.join(diff_lines[:3])}"
                         fix_log.append(fix_desc)
                 except Exception as fix_err:
-                    log.log(f"    [child] Cell {ci}: fix call failed: {str(fix_err)[:150]}")
+                    log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: fix call failed: {str(fix_err)[:150]}")
                     continue  # retry with same code rather than giving up
             else:
-                log.log(f"    [child] Cell {ci}: FAILED after {MAX_CHILD_RETRIES} attempts")
+                log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAILED after {MAX_CHILD_RETRIES} attempts")
                 return {"status": "error", "error": f"Child cell {ci} failed: {output[:200]}",
                         "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
@@ -492,7 +498,7 @@ print(src)
 
     # Save the migrated child notebook back to AIDP (only if we fixed something)
     if cells_fixed == 0:
-        log.log(f"    [child] No fixes needed, keeping existing file: {child_path}")
+        log.log(f"    [child:{child_name}] No fixes needed, keeping existing file")
         return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
     # Read the original notebook, replace only the fixed cells, save back
@@ -530,9 +536,9 @@ with builtins.open(path, 'w') as f:
     json.dump(nb, f, indent=1)
 print(f'Saved {{code_idx}} cells')
 """, timeout=60)
-        log.log(f"    [child] Saved {cells_fixed} fixed cells back to: {child_path}")
+        log.log(f"    [child:{child_name}] Saved {cells_fixed} fixed cells back to: {child_path}")
     except Exception as e:
-        log.log(f"    [child] WARNING: Failed to save child: {e}")
+        log.log(f"    [child:{child_name}] WARNING: Failed to save child: {e}")
 
     return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
