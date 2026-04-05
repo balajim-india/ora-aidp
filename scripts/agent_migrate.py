@@ -282,7 +282,8 @@ CRITICAL - OCI Path Resolution:
 CRITICAL - Do NOT:
 - Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
 - Generate Slack webhook calls or external notification code (replace with a pass comment)
-- Include explanation text in your response - return ONLY executable Python code"""
+- Include explanation text in your response - return ONLY executable Python code
+- REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved"""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:

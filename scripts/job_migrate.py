@@ -402,13 +402,18 @@ print(src)
         # The child cell is already pass-1 migrated (code-only).
         # Execute it directly. If it fails, THEN call Opus to fix.
         current_code = child_source
+        original_code = child_source  # keep original for diff tracking
+        fix_log = []  # track all fixes applied to this cell
 
         # Execute + fix loop (up to 10 attempts)
         MAX_CHILD_RETRIES = 10
         cell_ok = False
         for attempt in range(MAX_CHILD_RETRIES):
+            # Strip any existing fix log comment before execution (don't execute comments)
+            exec_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+
             try:
-                result = await session.execute(current_code, timeout=14400)
+                result = await session.execute(exec_code, timeout=14400)
             except Exception as e:
                 result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(e)[:200]}]}
 
@@ -440,9 +445,29 @@ print(src)
                 log.log(f"    [child] Cell {ci}: FAIL (attempt {attempt+1}): {output[:150]}")
                 try:
                     bucket_ctx = get_bucket_mapping_context()
-                    fix_context = f"{bucket_ctx[:3000]}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available."
-                    current_code = await call_fix(current_code, output[:5000], [], attempt + 1,
+                    # Include fix history so Opus doesn't revert previous fixes
+                    fix_history = ""
+                    if fix_log:
+                        fix_history = "\n\nPREVIOUS FIXES APPLIED TO THIS CELL (DO NOT REVERT THESE):\n"
+                        for fl in fix_log:
+                            fix_history += f"- {fl}\n"
+                    fix_context = f"{bucket_ctx[:3000]}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available.{fix_history}"
+                    prev_code = exec_code
+                    current_code = await call_fix(exec_code, output[:5000], [], attempt + 1,
                                                   extra_context=fix_context, session=session, log_fn=log.log)
+                    # Record what changed
+                    if current_code != prev_code:
+                        # Generate a brief diff description
+                        diff_lines = []
+                        prev_lines = prev_code.split("\n")
+                        new_lines = current_code.split("\n")
+                        for j, (old, new) in enumerate(zip(prev_lines, new_lines)):
+                            if old != new:
+                                diff_lines.append(f"L{j+1}: '{old[:60]}' -> '{new[:60]}'")
+                        if len(new_lines) != len(prev_lines):
+                            diff_lines.append(f"Lines: {len(prev_lines)} -> {len(new_lines)}")
+                        fix_desc = f"Attempt {attempt+1}: {'; '.join(diff_lines[:3])}"
+                        fix_log.append(fix_desc)
                 except Exception as fix_err:
                     log.log(f"    [child] Cell {ci}: fix call failed: {str(fix_err)[:150]}")
                     continue  # retry with same code rather than giving up
@@ -453,7 +478,13 @@ print(src)
 
         if cell_ok:
             cells_ok += 1
-            migrated_child_cells.append(current_code)
+            # Append fix log as comment so it persists with the cell
+            save_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            if fix_log:
+                save_code += "\n\n# === AIDP MIGRATION FIX LOG ===\n"
+                for fl in fix_log:
+                    save_code += f"# {fl}\n"
+            migrated_child_cells.append(save_code)
         else:
             return {"status": "error", "error": f"Child cell {ci} did not pass",
                     "cells_ok": cells_ok, "cells_fixed": cells_fixed}
