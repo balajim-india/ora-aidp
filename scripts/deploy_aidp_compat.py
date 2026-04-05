@@ -80,7 +80,7 @@ def deploy_wheel(wheel_path: str, cluster_id: str):
 
     # Upload via AIDP file API
     upload_url = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/objects"
-    workspace_path = f"migration-dependencies/python_libs/{wheel_name}"
+    workspace_path = f"migration-dependencies/{wheel_name}"
 
     b64 = base64.b64encode(wheel_bytes).decode("ascii")
     headers = {
@@ -89,7 +89,7 @@ def deploy_wheel(wheel_path: str, cluster_id: str):
         "type": "file",
     }
     body = json.dumps({"content": b64})
-    resp = requests.put(upload_url, data=body, auth=signer, headers=headers)
+    resp = requests.post(upload_url, data=body, auth=signer, headers=headers)
     print(f"  Upload: {resp.status_code}")
 
     # Step 2: Install via cluster libraries API
