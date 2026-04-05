@@ -614,7 +614,7 @@ def _extract_output(result: dict) -> str:
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 64000, max_tool_rounds: int = 30,
+                                max_tokens: int = 200000, max_tool_rounds: int = 30,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.6 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
@@ -781,14 +781,14 @@ The code field must contain ONLY valid executable Python."""
 
     if session:
         # Use tool-enabled version for path exploration
-        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=64000, log_fn=log_fn)
+        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=200000, log_fn=log_fn)
     else:
         loop = asyncio.get_event_loop()
         def _call_streaming():
             text_parts = []
             with claude().messages.stream(
                 model="claude-opus-4-6",
-                max_tokens=64000,
+                max_tokens=200000,
                 system=FIX_PROMPT,
                 messages=[{"role": "user", "content": fix_input}]
             ) as stream:
