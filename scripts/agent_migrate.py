@@ -652,8 +652,13 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # Log thinking blocks
         for block in response.content:
             if block.type == "thinking":
-                thinking_preview = (block.thinking or "")[:150].replace("\n", " ")
-                _log(f"[thinking] {thinking_preview}")
+                thinking_text = block.thinking or ""
+                # Log full thinking, line by line (up to 500 chars)
+                for line in thinking_text[:500].split("\n"):
+                    if line.strip():
+                        _log(f"[thinking] {line.strip()}")
+                if len(thinking_text) > 500:
+                    _log(f"[thinking] ... ({len(thinking_text)} chars total)")
 
         # Check if response has tool use
         has_tool_use = any(block.type == "tool_use" for block in response.content)
