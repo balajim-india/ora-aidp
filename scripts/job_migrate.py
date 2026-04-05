@@ -496,13 +496,16 @@ print(src)
 
         if cell_ok:
             cells_ok += 1
-            # Append fix log as comment so it persists with the cell
-            save_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
             if fix_log:
+                # Cell was fixed this run - save the new code with fix log appended
+                save_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
                 save_code += "\n\n# === AIDP MIGRATION FIX LOG ===\n"
                 for fl in fix_log:
                     save_code += f"# {fl}\n"
-            migrated_child_cells.append(save_code)
+                migrated_child_cells.append(save_code)
+            else:
+                # Cell passed without fix - keep original source (preserves any existing fix log)
+                migrated_child_cells.append(child_source)
         else:
             return {"status": "error", "error": f"Child cell {ci} did not pass",
                     "cells_ok": cells_ok, "cells_fixed": cells_fixed}
@@ -516,8 +519,12 @@ print(src)
     # This preserves formatting for unfixed cells
     try:
         safe_path = child_path.replace("'", "\\'")
-        # Build a mapping of code_cell_index -> fixed_code
-        fixes_json = json.dumps({str(i): code for i, code in enumerate(migrated_child_cells)})
+        # Build a mapping of code_cell_index -> fixed_code (only cells that changed)
+        fixes_map = {}
+        for i, (new_code, orig_code) in enumerate(zip(migrated_child_cells, child_cells)):
+            if new_code != orig_code:
+                fixes_map[str(i)] = new_code
+        fixes_json = json.dumps(fixes_map)
         fixes_b64 = base64.b64encode(fixes_json.encode("utf-8")).decode("ascii")
 
         await session.execute(f"""
