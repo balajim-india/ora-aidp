@@ -443,30 +443,47 @@ print(src)
             return {"status": "error", "error": f"Child cell {ci} did not pass",
                     "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
-    # Save the migrated child notebook back to AIDP
+    # Save the migrated child notebook back to AIDP (only if we fixed something)
+    if cells_fixed == 0:
+        log.log(f"    [child] No fixes needed, keeping existing file: {child_path}")
+        return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
+    # Read the original notebook, replace only the fixed cells, save back
+    # This preserves formatting for unfixed cells
     try:
-        nb_json = json.dumps({
-            "cells": [{"cell_type": "code", "source": [c], "metadata": {}, "outputs": [], "execution_count": None}
-                      for c in migrated_child_cells],
-            "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
-            "nbformat": 4, "nbformat_minor": 5,
-        })
-        b64 = base64.b64encode(nb_json.encode("utf-8")).decode("ascii")
+        safe_path = child_path.replace("'", "\\'")
+        # Build a mapping of code_cell_index -> fixed_code
+        fixes_json = json.dumps({str(i): code for i, code in enumerate(migrated_child_cells)})
+        fixes_b64 = base64.b64encode(fixes_json.encode("utf-8")).decode("ascii")
+
         await session.execute(f"""
-import base64, builtins, os
-path = "{child_path}"
+import json, base64, builtins, os
+
+path = '{safe_path}'
+fixes = json.loads(base64.b64decode('{fixes_b64}').decode('utf-8'))
+
+# Read existing notebook
+with open(path) as f:
+    nb = json.load(f)
+
+# Replace code cells with fixed versions
+code_idx = 0
+for cell in nb.get('cells', []):
+    if cell.get('cell_type') == 'code':
+        src = ''.join(cell.get('source', []))
+        if src.strip():
+            idx_str = str(code_idx)
+            if idx_str in fixes:
+                cell['source'] = [fixes[idx_str]]
+            code_idx += 1
+
+# Save back
 os.makedirs(os.path.dirname(path), exist_ok=True)
-with builtins.open(path, 'wb') as f:
-    f.write(base64.b64decode('{b64[:45000]}'))
-""", timeout=30)
-        if len(b64) > 45000:
-            for chunk in [b64[j:j+45000] for j in range(45000, len(b64), 45000)]:
-                await session.execute(f"""
-import base64, builtins
-with builtins.open("{child_path}", 'ab') as f:
-    f.write(base64.b64decode('{chunk}'))
-""", timeout=30)
-        log.log(f"    [child] Saved migrated child: {child_path}")
+with builtins.open(path, 'w') as f:
+    json.dump(nb, f, indent=1)
+print(f'Saved {{code_idx}} cells')
+""", timeout=60)
+        log.log(f"    [child] Saved {cells_fixed} fixed cells back to: {child_path}")
     except Exception as e:
         log.log(f"    [child] WARNING: Failed to save child: {e}")
 
