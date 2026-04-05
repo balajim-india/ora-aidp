@@ -53,7 +53,7 @@ DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPAC
 OCI_PROFILE = "NAVI"
 DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-OUTPUT_BASE = "/Workspace/sid-rao-oracle/job-migration"
+OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
@@ -273,7 +273,8 @@ class NotebookLog:
 
 # ─── Inline Child Notebook Execution ─────────────────────────────────
 
-MIGRATED_BASE = f"{OUTPUT_BASE}/migrated-notebooks"
+# MIGRATED_BASE is set per-job in process_job(): {OUTPUT_BASE}/{job_name}/notebooks
+MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 
 async def _inline_child_notebook(
     child_path: str,
@@ -575,7 +576,11 @@ async def process_notebook(
 ) -> dict:
     """Cell-by-cell: download -> analyze whole notebook -> migrate each cell -> execute -> fix."""
 
-    output_dir = f"{OUTPUT_BASE}/{job_name}/{task_key}"
+    # Task output goes in tasks/ subdirectory (dep outputs go in notebooks/)
+    if task_key.startswith("dep_"):
+        output_dir = f"{OUTPUT_BASE}/{job_name}/deps/{task_key}"
+    else:
+        output_dir = f"{OUTPUT_BASE}/{job_name}/tasks/{task_key}"
     log = NotebookLog(notebook_path, job_name, task_key)
     log.log(f"START: {notebook_path}")
 
@@ -1190,7 +1195,8 @@ with builtins.open('{remote_target}', 'ab') as f:
 
 # ─── Dependency Scanner & Recursive Migration ────────────────────────
 
-MIGRATED_BASE = f"{OUTPUT_BASE}/migrated-notebooks"
+# MIGRATED_BASE is set per-job in process_job(): {OUTPUT_BASE}/{job_name}/notebooks
+MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
 
@@ -1372,23 +1378,31 @@ else:
 
 async def process_job(job: dict, session: AIDPSession) -> dict:
     """Process one job, respecting DAG layer ordering."""
+    global MIGRATED_BASE
     job_name = job["job_name"]
     layers = job.get("execution_layers", [])
     tasks_by_key = {t["task_key"]: t for t in job["tasks"]}
     parameters = job.get("parameters", {})
 
+    # Set MIGRATED_BASE per job (notebooks/ inside the job output dir)
+    MIGRATED_BASE = f"{OUTPUT_BASE}/{job_name}/notebooks"
+
     print(f"\n{'='*60}")
     print(f"JOB: {job_name} ({len(job['tasks'])} tasks, {len(layers)} layers)")
     print(f"Parameters: {json.dumps(parameters)}")
+    print(f"Output: {OUTPUT_BASE}/{job_name}/")
+    print(f"Notebooks: {MIGRATED_BASE}/")
     print(f"{'='*60}")
 
     task_results = {}
     consecutive_nb_failures = 0
+    task_counter = 0  # for numbered directory prefixes
 
     for layer_idx, layer in enumerate(layers):
         print(f"\n  Layer {layer_idx}: {layer}")
 
         for task_key in layer:
+            task_counter += 1
             task = tasks_by_key.get(task_key)
             if not task:
                 task_results[task_key] = {"task": task_key, "status": "MISSING_TASK"}
@@ -1448,9 +1462,10 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                     print(f"  [{task_key}] No %run dependencies")
 
             # Step 2: Migrate this notebook with dep paths mapped
+            numbered_key = f"{task_counter:02d}_{task_key}"
             try:
                 result = await process_notebook(
-                    nb_path, session, job_name, task_key, merged_params,
+                    nb_path, session, job_name, numbered_key, merged_params,
                     run_all=True, session_pool=None, dep_path_map=dep_path_map
                 )
             except Exception as e:
