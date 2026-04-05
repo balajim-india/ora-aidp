@@ -1699,14 +1699,7 @@ async def main():
             print(f"  JOB ERROR: {job['job_name']}: {e}")
             job_results.append({"job_name": job["job_name"], "error": str(e)})
 
-        # Reconnect session every job to keep it fresh
-        try:
-            await session.close()
-            session = AIDPSession(cluster_id=args.cluster)
-            await session.connect()
-            await session.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
-        except:
-            pass
+        # Singleton handles its own recycling every 5 min - no manual reconnect needed
 
     # Summary
     tprint(f"\n{'='*60}")
