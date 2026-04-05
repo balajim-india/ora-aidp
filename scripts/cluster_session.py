@@ -74,81 +74,24 @@ class ClusterSession:
     async def execute(self, code: str, timeout: float = 300, first_byte_timeout: float = 60) -> dict:
         """Execute code on the cluster. Thread-safe.
 
-        Lock is only held briefly to send the command. Response waiting
-        is lock-free so multiple execute() calls can be in-flight simultaneously.
-        The recycle thread acquires the lock to prevent sends during recycle.
+        Lock serializes all operations (execute, recycle, ping).
+        The REPL is synchronous: send command, wait for response, done.
+        No interleaving possible.
         """
-        import threading
-
-        # Wait if recycle is in progress
-        if not self._lock.acquire(timeout=60):
+        # Queue behind other operations
+        if not self._lock.acquire(timeout=timeout + 30):
             return {"status": "error", "outputs": [{"type": "error",
                      "ename": "LockTimeout",
-                     "evalue": "Could not acquire cluster lock (recycle in progress?)"}]}
-
+                     "evalue": "Could not acquire cluster lock"}]}
         try:
-            # Check session health
             if not self._session or not self._session._ws_alive:
-                self._lock.release()
-                print(f"[cluster] Session dead, waiting for recycle...")
-                for _ in range(30):
-                    await asyncio.sleep(1)
-                    if self._session and self._session._ws_alive:
-                        break
-                if not self._lock.acquire(timeout=30):
-                    return {"status": "error", "outputs": [{"type": "error",
-                             "ename": "LockTimeout",
-                             "evalue": "Could not re-acquire lock after recycle"}]}
-
-            # Send the execute request (brief lock)
-            session = self._session
-            msg_id = str(uuid.uuid4())
-            session._outputs[msg_id] = []
-            event = threading.Event()
-            result_holder = {}
-            session._pending[msg_id] = {"event": event, "result": result_holder}
-
-            try:
-                from aidp_executor import make_execute_request
-                msg = make_execute_request(msg_id, session.session_id, code)
-                session.ws.send_binary(msg)
-            except Exception as e:
-                session._pending.pop(msg_id, None)
-                session._outputs.pop(msg_id, None)
-                session._ws_alive = False
                 return {"status": "error", "outputs": [{"type": "error",
-                         "ename": "SendError", "evalue": str(e)[:200]}]}
+                         "ename": "SessionDead",
+                         "evalue": "Session not connected. Recycle should restore it."}]}
+
+            return await self._session._execute_locked(code, timeout, first_byte_timeout)
         finally:
-            try:
-                self._lock.release()
-            except RuntimeError:
-                pass
-
-        # Wait for response (NO LOCK - multiple calls can wait concurrently)
-        start = time.time()
-        got_first_byte = False
-        while not event.is_set() and (time.time() - start) < timeout:
-            await asyncio.sleep(0.1)
-            if not got_first_byte and (time.time() - start) > first_byte_timeout:
-                if msg_id in session._outputs and len(session._outputs[msg_id]) > 0:
-                    got_first_byte = True
-                else:
-                    session._pending.pop(msg_id, None)
-                    session._outputs.pop(msg_id, None)
-                    return {"status": "error", "outputs": [{"type": "error",
-                             "ename": "FirstByteTimeout",
-                             "evalue": f"No output within {first_byte_timeout}s"}]}
-            if not got_first_byte and msg_id in session._outputs and len(session._outputs[msg_id]) > 0:
-                got_first_byte = True
-
-        if not event.is_set():
-            session._pending.pop(msg_id, None)
-            session._outputs.pop(msg_id, None)
-            return {"status": "error", "outputs": [{"type": "error",
-                     "ename": "TimeoutError",
-                     "evalue": f"Execution timed out after {timeout}s"}]}
-
-        return result_holder.get("result", {"status": "error", "outputs": []})
+            self._lock.release()
 
     async def upload(self, local_content: str, remote_path: str) -> bool:
         """Upload content to a file on the cluster filesystem. Thread-safe."""

@@ -1447,13 +1447,13 @@ else:
                     tprint(f"{indent}[dep] Parallel dep failed: {r}")
                     continue
                 dep_path, dep_normalized, migrated_dep = r
-            if migrated_dep:
-                dep_path_map[dep_path] = migrated_dep
-                dep_path_map[dep_normalized] = migrated_dep
-                if dep_path.endswith(".ipynb"):
-                    dep_path_map[dep_path[:-6]] = migrated_dep
-                if not dep_path.startswith("/Workspace/"):
-                    dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+                if migrated_dep:
+                    dep_path_map[dep_path] = migrated_dep
+                    dep_path_map[dep_normalized] = migrated_dep
+                    if dep_path.endswith(".ipynb"):
+                        dep_path_map[dep_path[:-6]] = migrated_dep
+                    if not dep_path.startswith("/Workspace/"):
+                        dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
     else:
         # Serial for deeper levels or single deps
         for dep_path, dep_params in unique_sub_deps:
