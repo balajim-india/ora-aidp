@@ -1370,19 +1370,51 @@ else:
             seen.add(dep_path)
             unique_sub_deps.append((dep_path, dep_params))
 
-    # Recursively migrate sub-deps first (leaf nodes first)
+    # Migrate sub-deps (parallel for code-only, with semaphore)
     dep_path_map = {}
-    for dep_path, dep_params in unique_sub_deps:
-        dep_normalized = normalize_nb_path(dep_path)
-        migrated_dep = await ensure_migrated(
-            dep_normalized, session, depth + 1, job_name)
-        if migrated_dep:
-            dep_path_map[dep_path] = migrated_dep
-            dep_path_map[dep_normalized] = migrated_dep
-            if dep_path.endswith(".ipynb"):
-                dep_path_map[dep_path[:-6]] = migrated_dep
-            if not dep_path.startswith("/Workspace/"):
-                dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+    _dep_semaphore = getattr(ensure_migrated, '_semaphore', None)
+    if _dep_semaphore is None:
+        ensure_migrated._semaphore = asyncio.Semaphore(5)
+        _dep_semaphore = ensure_migrated._semaphore
+
+    async def _migrate_one_dep(dep_path, dep_params):
+        async with _dep_semaphore:
+            dep_normalized = normalize_nb_path(dep_path)
+            return dep_path, dep_normalized, await ensure_migrated(
+                dep_normalized, session, depth + 1, job_name)
+
+    if len(unique_sub_deps) > 1 and depth == 0:
+        # Parallel at top level only (deeper levels stay serial to avoid contention)
+        print(f"{indent}[dep] Migrating {len(unique_sub_deps)} sub-deps in parallel (max 5)...")
+        results = await asyncio.gather(
+            *[_migrate_one_dep(dp, dpar) for dp, dpar in unique_sub_deps],
+            return_exceptions=True
+        )
+        for r in results:
+            if isinstance(r, Exception):
+                print(f"{indent}[dep] Parallel dep failed: {r}")
+                continue
+            dep_path, dep_normalized, migrated_dep = r
+            if migrated_dep:
+                dep_path_map[dep_path] = migrated_dep
+                dep_path_map[dep_normalized] = migrated_dep
+                if dep_path.endswith(".ipynb"):
+                    dep_path_map[dep_path[:-6]] = migrated_dep
+                if not dep_path.startswith("/Workspace/"):
+                    dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+    else:
+        # Serial for deeper levels or single deps
+        for dep_path, dep_params in unique_sub_deps:
+            dep_normalized = normalize_nb_path(dep_path)
+            migrated_dep = await ensure_migrated(
+                dep_normalized, session, depth + 1, job_name)
+            if migrated_dep:
+                dep_path_map[dep_path] = migrated_dep
+                dep_path_map[dep_normalized] = migrated_dep
+                if dep_path.endswith(".ipynb"):
+                    dep_path_map[dep_path[:-6]] = migrated_dep
+                if not dep_path.startswith("/Workspace/"):
+                    dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
 
     # Now migrate this notebook - deps are code-only (no execution)
     # They'll be executed in the parent's namespace via dbutils.notebook.run()
