@@ -1388,8 +1388,8 @@ else:
             return dep_path, dep_normalized, await ensure_migrated(
                 dep_normalized, session, depth + 1, job_name)
 
-    if len(unique_sub_deps) > 1 and depth == 0:
-        # Parallel at top level only (deeper levels stay serial to avoid contention)
+    if len(unique_sub_deps) > 3:
+        # Parallel when there are enough deps to justify it (any depth)
         print(f"{indent}[dep] Migrating {len(unique_sub_deps)} sub-deps in parallel (max 5)...")
         results = await asyncio.gather(
             *[_migrate_one_dep(dp, dpar) for dp, dpar in unique_sub_deps],
