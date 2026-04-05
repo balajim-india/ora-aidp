@@ -649,11 +649,17 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         total_usage["input"] += response.usage.input_tokens
         total_usage["output"] += response.usage.output_tokens
 
+        # Log thinking blocks
+        for block in response.content:
+            if block.type == "thinking":
+                thinking_preview = (block.thinking or "")[:150].replace("\n", " ")
+                _log(f"[thinking] {thinking_preview}")
+
         # Check if response has tool use
         has_tool_use = any(block.type == "tool_use" for block in response.content)
 
         if not has_tool_use or response.stop_reason == "end_turn":
-            # Extract text from response
+            # Extract text from response (skip thinking blocks)
             text_parts = [block.text for block in response.content if block.type == "text"]
             if round_num > 0:
                 _log(f"Tool loop done after {round_num} round(s), {total_usage['input']+total_usage['output']} tokens")
