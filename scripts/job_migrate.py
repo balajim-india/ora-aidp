@@ -651,14 +651,16 @@ async def process_notebook(
         dependent_context = get_dependent_notebook_context(content.decode('utf-8', errors='replace'), downloaded_deps)
         log.log(f"Context: {len(deps)} deps loaded, {len(downloaded_deps)} found, catalog={len(catalog_context)} chars")
 
-        # ── Step 1: Analyze whole notebook (Opus with tools) ──
-        log.log("Analyzing with Opus...")
+        # ── Step 1: Cell-by-cell analysis (static + cluster verification) ──
+        log.log("Analyzing cells...")
         bucket_mapping_ctx = get_bucket_mapping_context()
-        analysis_input = f"Analyze for migration:\nPath: {notebook_path}\nJob: {job_name}\nTask: {task_key}\nParams: {json.dumps(parameters)}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:3000]}\n\n{dependent_context[:2000]}\n\n```\n{readable}\n```"
-        analysis, usage = await call_opus_with_tools(ANALYSIS_PROMPT, analysis_input,
-            session=session, max_tokens=32000, log_fn=log.log)
-        total_tokens += usage["input"] + usage["output"]
-        log.log(f"Analysis complete ({usage['input']+usage['output']} tokens)")
+        from cell_analyzer import analyze_notebook_cells, render_cell_plan
+        from cell_context import CellContext
+        cell_context = CellContext()
+        cell_plans = await analyze_notebook_cells(
+            cells, session, cell_context, catalog_context, bucket_mapping_ctx, log_fn=log.log)
+        analysis = "\n".join(render_cell_plan(p) for p in cell_plans if p["action"] != "skip_empty")
+        log.log(f"Analysis complete: {len(cell_plans)} cell plans")
 
         # ── Step 2: Inject parameters + bootstrap (only if executing) ──
         if run_all:
@@ -706,14 +708,11 @@ async def process_notebook(
                 skip_empty += 1
                 continue
 
-            # ── Gather cell-level context ──
-            try:
-                cell_context = await build_cell_context(
-                    session, source, i, total_cells, notebook_path,
-                    analysis, dependent_context, catalog_context
-                )
-            except Exception:
-                cell_context = f"Analysis:\n{analysis[:1500]}"
+            # ── Gather cell-level context (plan + accumulated context) ──
+            cell_plan = cell_plans[i] if i < len(cell_plans) else {}
+            cell_plan_text = render_cell_plan(cell_plan) if cell_plan else ""
+            accumulated_ctx = cell_context.render() if cell_context else ""
+            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx[:2000]}\n\n{catalog_context[:2000]}"
 
             # ── Check if this is a %run or dbutils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
@@ -776,7 +775,7 @@ async def process_notebook(
             else:
                 # ── Migrate this cell with Opus (with tool use for path exploration) ──
                 migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
-                    f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_context}\n\n```python\n{source}\n```",
+                    f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
                     session=session, max_tokens=128000, log_fn=log.log)
                 total_tokens += usage["input"] + usage["output"]
 
@@ -971,6 +970,12 @@ These ARE issues (reply ISSUE with FIX suggestion):
                     cells_ok += 1
                     fix_note = f" (fixed attempt {attempt})" if attempt > 0 else ""
                     log.log(f"Cell {i}/{total_cells}: OK{fix_note}")
+
+                    # Update accumulated cell context
+                    output_preview = _unwrap_aidp_text(output[:200]) if output else ""
+                    code_preview = current_code.strip()[:80].replace('\n', ' ')
+                    cell_context.add_cell(i, total_cells, code_preview, output_preview, "OK",
+                        fixes=[f"attempt {attempt}"] if attempt > 0 else None)
                     break
 
                 # ── Verification failed - fix with Opus ──
