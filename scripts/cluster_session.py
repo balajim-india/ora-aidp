@@ -1,106 +1,189 @@
 """
-Cluster Session Singleton
-============================
-Thread-safe singleton that owns the AIDP WebSocket session.
-All code execution goes through this - callers never hold session references.
+Cluster Session Singleton + Stateless Pool
+==========================================
+Two-tier WebSocket access to the AIDP cluster:
+
+1. ClusterSession (singleton) — main executor:
+   - Single WebSocket, asyncio.Lock
+   - Serializes code execution (kernel state is shared)
+   - Lock window: acquire → ws.send → await response → release
+   - asyncio.Lock: waiting coroutines yield to each other (event loop stays alive)
+   - Async recycle task: cooperative, no threading.Thread, no asyncio.new_event_loop()
+
+2. StatelessPool — concurrent I/O:
+   - 3 independent WebSocket sessions
+   - No lock, no shared state
+   - File I/O (exists, upload, download), path checks, catalog queries route here
+   - asyncio.Queue for fair round-robin across pool sessions
 
 Usage:
     from cluster_session import cluster
 
-    # Initialize once
     await cluster.connect(cluster_id="2ff36c98-...")
 
-    # Execute from anywhere (thread-safe)
+    # Code execution (serialized)
     result = await cluster.execute("print('hello')")
 
-    # Clean up
-    await cluster.close()
+    # Stateless I/O (concurrent, pool)
+    exists = await cluster.file_exists("/tmp/foo.txt")
+    ok = await cluster.upload("content", "/tmp/foo.txt")
+    text = await cluster.download("/tmp/foo.txt")
 
-The singleton handles:
-- Session recycling every 5 minutes
-- Lock-based thread safety (execute blocks during recycle)
-- Auto-reconnect on dead connection
-- First-byte timeout detection
+    # Explicit stateless (for tools)
+    result = await cluster.run_stateless("import os; print(os.listdir('/'))")
+
+    await cluster.close()
 """
 
 import asyncio
-import threading
 import time
 import json
-import uuid
-from typing import Optional, Dict, List
+import base64
+from typing import Optional, List
 
 from aidp_executor import AIDPSession
 
 
+# ─── Stateless Pool ─────────────────────────────────────────────────────
+
+
+class StatelessPool:
+    """Pool of independent WebSocket sessions for concurrent stateless I/O.
+
+    Each session has its own Python namespace — no shared kernel state.
+    Operations: file exists/read/write, path checks, catalog queries.
+    """
+
+    def __init__(self, cluster_id: str, size: int = 3):
+        self._cluster_id = cluster_id
+        self._size = size
+        self._queue: Optional[asyncio.Queue] = None
+
+    async def start(self):
+        self._queue = asyncio.Queue()
+        for i in range(self._size):
+            # Each pool session uses a unique path so AIDP creates independent kernels
+            s = AIDPSession(cluster_id=self._cluster_id,
+                            session_name=f"aidp_pool_session_{i}")
+            await s.connect()
+            await self._queue.put(s)
+        print(f"[pool] Started {self._size} stateless sessions")
+
+    async def run(self, code: str, timeout: float = 30) -> dict:
+        """Run code on any available pool session. Concurrent, no ordering guarantee."""
+        session = await self._queue.get()
+        try:
+            if not session._ws_alive:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                session = AIDPSession(cluster_id=self._cluster_id)
+                await session.connect()
+            return await session._execute_locked(code, timeout, first_byte_timeout=15)
+        finally:
+            await self._queue.put(session)
+
+    async def stop(self):
+        if not self._queue:
+            return
+        sessions = []
+        while not self._queue.empty():
+            sessions.append(await self._queue.get())
+        for s in sessions:
+            try:
+                await s.close()
+            except Exception:
+                pass
+
+
+# ─── Cluster Session Singleton ───────────────────────────────────────────
+
+
 class ClusterSession:
-    """Singleton wrapper around AIDPSession. Thread-safe."""
+    """Singleton: owns the AIDP main executor + stateless pool.
+
+    Main executor: asyncio.Lock serializes one WS round-trip at a time.
+    Stateless pool: 3 sessions for concurrent file I/O / path checks.
+    Recycle: asyncio.Task (cooperative, no threading, no isolated loops).
+    """
 
     _instance: Optional['ClusterSession'] = None
-    _init_lock = threading.Lock()
+    _init_lock = asyncio.Lock()
 
     def __new__(cls):
-        with cls._init_lock:
-            if cls._instance is None:
-                cls._instance = super().__new__(cls)
-                cls._instance._initialized = False
-            return cls._instance
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
 
     def __init__(self):
         if self._initialized:
             return
         self._session: Optional[AIDPSession] = None
-        self._lock = threading.Lock()
+        self._lock = asyncio.Lock()          # asyncio.Lock: cooperative wait, no event loop freeze
         self._cluster_id: Optional[str] = None
-        self._recycle_thread: Optional[threading.Thread] = None
+        self._recycle_task: Optional[asyncio.Task] = None
+        self._pool: Optional[StatelessPool] = None
         self._running = False
         self._recycle_count = 0
         self._last_recycle = 0
         self._initialized = True
 
     async def connect(self, cluster_id: str, **kwargs):
-        """Initialize the session. Call once at startup."""
+        """Initialize the session and pool. Call once at startup."""
         self._cluster_id = cluster_id
         self._session = AIDPSession(cluster_id=cluster_id, **kwargs)
-        # Don't use AIDPSession's built-in recycle - we manage it here
         await self._session.connect()
         self._running = True
         self._last_recycle = time.time()
 
-        # Start our own recycle thread
-        self._recycle_thread = threading.Thread(target=self._recycle_loop, daemon=True)
-        self._recycle_thread.start()
+        # Start stateless pool (3 concurrent sessions)
+        self._pool = StatelessPool(cluster_id=cluster_id, size=3)
+        await self._pool.start()
+
+        # Start async recycle task (replaces threading.Thread)
+        if self._recycle_task and not self._recycle_task.done():
+            self._recycle_task.cancel()
+            try:
+                await self._recycle_task
+            except asyncio.CancelledError:
+                pass
+        self._recycle_task = asyncio.create_task(self._recycle_loop_async())
 
     async def execute(self, code: str, timeout: float = 300, first_byte_timeout: float = 60) -> dict:
-        """Execute code on the cluster. Thread-safe.
+        """Execute code on the main kernel. Serialized via asyncio.Lock.
 
-        Lock serializes all operations (execute, recycle, ping).
-        The REPL is synchronous: send command, wait for response, done.
-        No interleaving possible.
+        Lock window: acquire → ws.send → await response → release.
+        With asyncio.Lock, waiting coroutines yield cooperatively — the event
+        loop stays alive for Opus API calls, asyncio tasks, etc.
         """
-        # Queue behind other operations
-        if not self._lock.acquire(timeout=timeout + 30):
-            return {"status": "error", "outputs": [{"type": "error",
-                     "ename": "LockTimeout",
-                     "evalue": "Could not acquire cluster lock"}]}
-        try:
+        async with self._lock:
             if not self._session or not self._session._ws_alive:
                 return {"status": "error", "outputs": [{"type": "error",
                          "ename": "SessionDead",
                          "evalue": "Session not connected. Recycle should restore it."}]}
-
             return await self._session._execute_locked(code, timeout, first_byte_timeout)
-        finally:
-            self._lock.release()
+
+    async def run_stateless(self, code: str, timeout: float = 30) -> dict:
+        """Run stateless I/O code on the pool. Concurrent, no lock.
+
+        Use for: file exists/read/write, path checks, catalog queries,
+        inspect_package_source, explore_path, describe_table, etc.
+        Do NOT use for: code that depends on main kernel state (variables, imports).
+        """
+        if self._pool:
+            return await self._pool.run(code, timeout)
+        # Fallback if pool not started (shouldn't happen)
+        return await self.execute(code, timeout)
 
     async def upload(self, local_content: str, remote_path: str) -> bool:
-        """Upload content to a file on the cluster filesystem. Thread-safe."""
-        import base64
+        """Upload content to a file on the cluster filesystem. Uses stateless pool."""
         b64 = base64.b64encode(local_content.encode("utf-8")).decode("ascii")
         CHUNK = 45000
 
         if len(b64) <= CHUNK:
-            result = await self.execute(f"""
+            result = await self.run_stateless(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
 with builtins.open('{remote_path}', 'wb') as f:
@@ -109,14 +192,14 @@ print('OK')
 """, timeout=30)
         else:
             chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
-            await self.execute(f"""
+            await self.run_stateless(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
 with builtins.open('{remote_path}', 'wb') as f:
     f.write(base64.b64decode('{chunks[0]}'))
 """, timeout=30)
             for chunk in chunks[1:]:
-                await self.execute(f"""
+                await self.run_stateless(f"""
 import base64, builtins
 with builtins.open('{remote_path}', 'ab') as f:
     f.write(base64.b64decode('{chunk}'))
@@ -126,8 +209,8 @@ with builtins.open('{remote_path}', 'ab') as f:
         return result.get("status") == "ok"
 
     async def download(self, remote_path: str) -> Optional[str]:
-        """Read a file from the cluster filesystem. Thread-safe."""
-        result = await self.execute(f"""
+        """Read a file from the cluster filesystem. Uses stateless pool."""
+        result = await self.run_stateless(f"""
 import builtins
 with builtins.open('{remote_path}', 'r') as f:
     print(f.read())
@@ -135,12 +218,22 @@ with builtins.open('{remote_path}', 'r') as f:
         if result.get("status") == "ok":
             from context_tools import _unwrap_aidp_text
             from aidp_executor import format_outputs
-            return _unwrap_aidp_text(format_outputs(result.get("outputs", [])))
+            raw = format_outputs(result.get("outputs", []))
+            # _unwrap_aidp_text handles the AIDP JSON wrapper; deduplicate duplicates
+            unwrapped = _unwrap_aidp_text(raw)
+            # If unwrap didn't work (multiple JSON chunks), try first chunk only
+            if unwrapped.startswith('[{"type"') or unwrapped.startswith('[{"type":'):
+                outputs = result.get("outputs", [])
+                if outputs:
+                    first = outputs[0].get("text", "")
+                    unwrapped = _unwrap_aidp_text(first)
+            return unwrapped
         return None
 
     async def file_exists(self, remote_path: str) -> bool:
-        """Check if a file exists on the cluster. Thread-safe."""
-        result = await self.execute(f"import os; print(os.path.exists('{remote_path}'))", timeout=15)
+        """Check if a file exists on the cluster. Uses stateless pool."""
+        result = await self.run_stateless(
+            f"import os; print(os.path.exists('{remote_path}'))", timeout=15)
         if result.get("status") == "ok":
             from context_tools import _unwrap_aidp_text
             from aidp_executor import format_outputs
@@ -149,67 +242,76 @@ with builtins.open('{remote_path}', 'r') as f:
         return False
 
     async def close(self):
-        """Shut down the session."""
+        """Shut down executor, pool, and recycle task."""
         self._running = False
+        if self._recycle_task and not self._recycle_task.done():
+            self._recycle_task.cancel()
+            try:
+                await self._recycle_task
+            except asyncio.CancelledError:
+                pass
+        if self._pool:
+            await self._pool.stop()
+            self._pool = None
         if self._session:
             await self._session.close()
             self._session = None
 
-    def _recycle_loop(self):
-        """Background thread: health ping every 15s, recycle every 5 minutes."""
-        RECYCLE_INTERVAL = 300  # 5 minutes
-        PING_INTERVAL = 15     # ping every 15s
+    # ─── Async Recycle Loop ───────────────────────────────────────────
+
+    async def _recycle_loop_async(self):
+        """Async task: health ping every 30s, scheduled recycle every 5 min.
+
+        Runs as asyncio.create_task() — cooperative, no threading.Thread,
+        no asyncio.new_event_loop(). Acquires asyncio.Lock cooperatively.
+        """
+        RECYCLE_INTERVAL = 300   # 5 minutes
+        PING_INTERVAL = 30       # ping every 30s
 
         while self._running:
-            time.sleep(PING_INTERVAL)
+            await asyncio.sleep(PING_INTERVAL)
             if not self._running:
                 break
 
             now = time.time()
             needs_recycle = False
 
-            # Health ping: try to execute a trivial command
+            # Health ping — acquires lock cooperatively (no event loop freeze)
             if self._session and self._session._ws_alive:
                 try:
-                    if self._lock.acquire(timeout=1):
-                        try:
-                            # Quick ping - if this hangs, we know the session is dead
-                            loop = asyncio.new_event_loop()
-                            result = loop.run_until_complete(
-                                self._session._execute_locked("print('pong')", timeout=10, first_byte_timeout=8))
-                            loop.close()
-                            if result.get("status") != "ok":
-                                print(f"[cluster] Health ping failed: {result.get('status')}")
-                                needs_recycle = True
-                        finally:
-                            self._lock.release()
-                    # If couldn't acquire lock, someone else is using it - that's fine, session is alive
+                    async with self._lock:
+                        result = await self._session._execute_locked(
+                            "print('pong')", timeout=10, first_byte_timeout=8)
+                    if result.get("status") != "ok":
+                        print(f"[cluster] Health ping failed ({result.get('status')}), recycling...")
+                        needs_recycle = True
                 except Exception as e:
-                    print(f"[cluster] Health ping error: {e}")
+                    print(f"[cluster] Ping error: {e}, recycling...")
                     needs_recycle = True
             else:
+                print(f"[cluster] Session dead, recycling...")
                 needs_recycle = True
 
-            # Scheduled recycle every 5 min
+            # Scheduled 5-min recycle
             if not needs_recycle and (now - self._last_recycle) >= RECYCLE_INTERVAL:
                 print(f"[cluster] Scheduled 5-min recycle...")
                 needs_recycle = True
 
             if needs_recycle:
-                self._do_recycle()
+                await self._do_recycle_async()
 
-    def _do_recycle(self):
-        """Recycle the session. Acquires lock to block all execute() calls."""
-        if not self._lock.acquire(timeout=30):
-            print(f"[cluster] Recycle: could not acquire lock, will retry")
-            return
+    async def _do_recycle_async(self):
+        """Tear down and recreate the main executor session.
 
-        try:
+        Acquires asyncio.Lock — blocks execute() calls during recycle.
+        Pool sessions are independent and not recycled here.
+        """
+        async with self._lock:
             self._recycle_count += 1
             old_id = self._session.session_id if self._session else "none"
             print(f"[cluster] Recycling session #{self._recycle_count} (was {old_id})...")
 
-            # Tear down old
+            # Tear down old session
             if self._session:
                 self._session._running = False
                 self._session._ws_alive = False
@@ -218,43 +320,41 @@ with builtins.open('{remote_path}', 'r') as f:
                         self._session.ws.close()
                     except Exception:
                         pass
-
-                # Delete old session via REST
+                # REST delete in executor (blocking HTTP)
                 if self._session.session_id and self._session.signer:
-                    try:
-                        import requests
-                        delete_url = (
-                            f"{self._session.aidp_endpoint}/20240831/dataLakes/{self._session.lake_ocid}"
-                            f"/workspaces/{self._session.workspace_id}/notebook/api/sessions/{self._session.session_id}"
-                        )
-                        requests.delete(delete_url, auth=self._session.signer, timeout=10)
-                    except Exception:
-                        pass
+                    old_session = self._session
+                    loop = asyncio.get_event_loop()
+                    await loop.run_in_executor(None, self._delete_session_rest, old_session)
 
-            time.sleep(2)
+            await asyncio.sleep(2)
 
             # Create new session
-            loop = asyncio.new_event_loop()
-            try:
-                self._session = AIDPSession(cluster_id=self._cluster_id)
-                loop.run_until_complete(self._session.connect())
-                self._last_recycle = time.time()
-                print(f"[cluster] Recycled! New session: {self._session.session_id}")
-            except Exception as e:
-                print(f"[cluster] Recycle failed: {e}")
-                # Retry once
-                time.sleep(5)
+            for attempt in range(2):
                 try:
-                    self._session = AIDPSession(cluster_id=self._cluster_id)
-                    loop.run_until_complete(self._session.connect())
+                    self._session = AIDPSession(cluster_id=self._cluster_id,
+                                                session_name="aidp_executor_session")
+                    await self._session.connect()
                     self._last_recycle = time.time()
-                    print(f"[cluster] Recycled on retry: {self._session.session_id}")
-                except Exception as e2:
-                    print(f"[cluster] Recycle retry failed: {e2}")
-            finally:
-                loop.close()
-        finally:
-            self._lock.release()
+                    print(f"[cluster] Recycled! New session: {self._session.session_id}")
+                    return
+                except Exception as e:
+                    print(f"[cluster] Recycle attempt {attempt + 1} failed: {e}")
+                    if attempt == 0:
+                        await asyncio.sleep(5)
+            print(f"[cluster] All recycle attempts failed — session may be unavailable")
+
+    @staticmethod
+    def _delete_session_rest(session: AIDPSession):
+        """Synchronous REST DELETE for old session. Runs in executor thread."""
+        import requests
+        try:
+            url = (
+                f"{session.aidp_endpoint}/20240831/dataLakes/{session.lake_ocid}"
+                f"/workspaces/{session.workspace_id}/notebook/api/sessions/{session.session_id}"
+            )
+            requests.delete(url, auth=session.signer, timeout=10)
+        except Exception:
+            pass
 
     @property
     def session_id(self):

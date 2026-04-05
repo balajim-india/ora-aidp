@@ -198,11 +198,13 @@ class AIDPSession:
     def __init__(self, lake_ocid: str = DEFAULT_LAKE_OCID,
                  workspace_id: str = DEFAULT_WORKSPACE_ID,
                  cluster_id: str = DEFAULT_CLUSTER_ID,
-                 oci_profile: str = DEFAULT_OCI_PROFILE):
+                 oci_profile: str = DEFAULT_OCI_PROFILE,
+                 session_name: str = "aidp_executor_session"):
         self.lake_ocid = lake_ocid
         self.workspace_id = workspace_id
         self.cluster_id = cluster_id
         self.oci_profile = oci_profile
+        self._session_name = session_name
 
         self.region = get_region_from_ocid(lake_ocid)
         self.aidp_endpoint = f"https://aidp.{self.region}.oci.oraclecloud.com"
@@ -216,13 +218,9 @@ class AIDPSession:
         self._pending: Dict[str, dict] = {}
         self._outputs: Dict[str, List[dict]] = {}
         self._listener_thread = None
-        self._recycle_thread = None
         self._running = False
         self._ws_alive = False
         self._last_recv_time = 0
-        self._reconnect_count = 0
-        self._exec_lock = None  # threading.Lock - prevents recycle during execute
-        self._recycling = False  # True while recycle is in progress
 
     async def connect(self):
         """Create a notebook session and connect the WebSocket."""
@@ -242,9 +240,9 @@ class AIDPSession:
 
         body = json.dumps({
             "type": "notebook",
-            "name": "aidp_executor_session.ipynb",
+            "name": f"{self._session_name}.ipynb",
             "kernel": {"name": "notebook"},
-            "path": "Workspace/aidp_executor_session.ipynb",
+            "path": f"Workspace/{self._session_name}.ipynb",
             "cluster_id": self.cluster_id,
         })
 
@@ -292,14 +290,8 @@ class AIDPSession:
         self._running = True
         self._ws_alive = True
         self._last_recv_time = time.time()
-        if self._exec_lock is None:
-            self._exec_lock = threading.Lock()
         self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
         self._listener_thread.start()
-
-        # Start session recycle thread (replaces keepalive)
-        self._recycle_thread = threading.Thread(target=self._recycle_loop, daemon=True)
-        self._recycle_thread.start()
 
         # Wait for kernel to be ready
         await asyncio.sleep(2)
@@ -310,103 +302,6 @@ class AIDPSession:
         await asyncio.sleep(1)
 
         print("[AIDP] Kernel ready.")
-
-    def _recycle_loop(self):
-        """Background thread that proactively recycles the session every 5 minutes.
-
-        Instead of trying to detect a dead connection (unreliable), we preemptively
-        tear down and recreate the session on a timer. This guarantees a fresh
-        connection regardless of AIDP's WebSocket behavior.
-
-        Uses _exec_lock to avoid recycling during an active execute().
-        """
-        RECYCLE_INTERVAL = 300  # 5 minutes
-        HEALTH_CHECK_INTERVAL = 30  # 30 seconds between health checks
-
-        last_recycle = time.time()
-
-        while self._running:
-            time.sleep(HEALTH_CHECK_INTERVAL)
-            if not self._running:
-                break
-
-            now = time.time()
-            needs_recycle = False
-
-            # Check 1: Is the WebSocket alive?
-            if not self._ws_alive or not self.ws or not self.ws.connected:
-                print(f"[AIDP] Recycle: WebSocket dead, forcing recycle")
-                needs_recycle = True
-
-            # Check 2: Has it been 5 minutes since last recycle?
-            if not needs_recycle and (now - last_recycle) >= RECYCLE_INTERVAL:
-                print(f"[AIDP] Recycle: scheduled 5-minute proactive recycle")
-                needs_recycle = True
-
-            if needs_recycle:
-                # Wait for any active execute() to finish (max 30s wait)
-                acquired = self._exec_lock.acquire(timeout=30)
-                if not acquired:
-                    print(f"[AIDP] Recycle: could not acquire lock (execute in progress), will retry")
-                    continue
-
-                try:
-                    self._recycling = True
-                    self._do_recycle_sync()
-                    last_recycle = time.time()
-                except Exception as e:
-                    print(f"[AIDP] Recycle: failed: {e}")
-                finally:
-                    self._recycling = False
-                    self._exec_lock.release()
-
-    def _do_recycle_sync(self):
-        """Synchronously tear down and recreate the session.
-        Must be called with _exec_lock held."""
-        import asyncio
-
-        old_session = self.session_id
-        self._reconnect_count += 1
-        print(f"[AIDP] Recycling session (#{self._reconnect_count})...")
-
-        # Tear down old connection
-        self._running = False
-        self._ws_alive = False
-        if self.ws:
-            try:
-                self.ws.close()
-            except Exception:
-                pass
-
-        # Delete old session via REST (best effort)
-        if old_session and self.signer:
-            try:
-                delete_url = (
-                    f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
-                    f"/workspaces/{self.workspace_id}/notebook/api/sessions/{old_session}"
-                )
-                requests.delete(delete_url, auth=self.signer, timeout=10)
-            except Exception:
-                pass
-
-        time.sleep(2)
-
-        # Create new session
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(self.connect())
-            print(f"[AIDP] Recycled! New session: {self.session_id} (was {old_session})")
-        except Exception as e:
-            print(f"[AIDP] Recycle connect failed: {e}")
-            # Try once more after a longer delay
-            time.sleep(5)
-            try:
-                loop.run_until_complete(self.connect())
-                print(f"[AIDP] Recycled on retry! New session: {self.session_id}")
-            except Exception as e2:
-                print(f"[AIDP] Recycle retry failed: {e2}")
-        finally:
-            loop.close()
 
     def _sign_ws_headers(self, url: str, ws_host: str) -> dict:
         """Sign a GET request for WebSocket upgrade using OCI signer.
@@ -519,35 +414,11 @@ class AIDPSession:
                 }
                 pending["event"].set()
 
-    async def execute(self, code: str, timeout: float = 300, first_byte_timeout: float = 60) -> dict:
-        """Execute code on the AIDP kernel and return results.
-
-        Uses _exec_lock to prevent the recycle thread from tearing down
-        the session mid-execution. If the session was recycled while we
-        were waiting for the lock, we use the new session seamlessly.
-
-        Args:
-            code: Python code to execute
-            timeout: Total execution timeout in seconds
-            first_byte_timeout: Max seconds to wait for first output byte.
-                If no output arrives within this time, assume connection is dead.
-        """
-        import threading
-
-        # Acquire lock (blocks recycle thread from recycling during our execution)
-        # If recycle is in progress, wait for it to finish (max 60s)
-        if not self._exec_lock.acquire(timeout=60):
-            return {"status": "error", "outputs": [{"type": "error",
-                     "ename": "LockTimeout",
-                     "evalue": "Could not acquire execution lock (recycle in progress?)"}]}
-
-        try:
-            return await self._execute_locked(code, timeout, first_byte_timeout)
-        finally:
-            self._exec_lock.release()
-
     async def _execute_locked(self, code: str, timeout: float, first_byte_timeout: float) -> dict:
-        """Execute with the lock held."""
+        """Execute code on the kernel. Caller (ClusterSession) holds the asyncio lock.
+
+        send → poll event.is_set() → return. No lock held here.
+        """
         import threading
 
         # Check connection health

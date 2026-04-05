@@ -433,9 +433,10 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
 # ─── OCI Path Validation ─────────────────────────────────────────────
 
 async def check_oci_path(session, path: str) -> bool:
-    """Check if an OCI path exists."""
+    """Check if an OCI path exists. Uses stateless pool if available."""
     from aidp_executor import format_outputs
-    result = await session.execute(f"""
+    run = getattr(session, 'run_stateless', session.execute)
+    result = await run(f"""
 try:
     jvm = spark._jvm
     hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
@@ -569,7 +570,8 @@ result = explore_path('{safe_path}')
 print(json.dumps(result))
 '''
 
-    exec_result = await session.execute(code, timeout=120)
+    run = getattr(session, 'run_stateless', session.execute)
+    exec_result = await run(code, timeout=30)
     output = format_outputs(exec_result.get("outputs", []))
     # AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"text"}]
     output = _unwrap_aidp_text(output)

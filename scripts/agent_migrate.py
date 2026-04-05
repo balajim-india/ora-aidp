@@ -518,9 +518,10 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
         table_name = tool_input.get("table_name", "")
         if session:
             try:
-                result = await session.execute(
+                run = getattr(session, 'run_stateless', session.execute)
+                result = await run(
                     f"spark.sql('DESCRIBE TABLE {table_name}').show(100, truncate=False)",
-                    timeout=120)
+                    timeout=60)
                 return _extract_output(result)
             except Exception as e:
                 return f"Error describing {table_name}: {str(e)[:300]}"
@@ -531,14 +532,15 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
         schema = tool_input.get("schema", "")
         if session:
             try:
+                run = getattr(session, 'run_stateless', session.execute)
                 if schema:
-                    result = await session.execute(
+                    result = await run(
                         f"for t in spark.sql('SHOW TABLES IN {schema}').collect()[:50]: print(f'{{t.tableName}}')",
-                        timeout=120)
+                        timeout=60)
                 else:
-                    result = await session.execute(
+                    result = await run(
                         "for s in spark.sql('SHOW SCHEMAS').collect()[:50]: print(f'{s[0]}')",
-                        timeout=120)
+                        timeout=60)
                 return _extract_output(result)
             except Exception as e:
                 return f"Error listing: {str(e)[:300]}"
@@ -594,7 +596,8 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
                     code = f"import inspect; from {module} import {name}; print(inspect.getsource(getattr({name}, '{method}')))"
                 else:
                     code = f"import inspect; from {module} import {name}; print(inspect.getsource({name}))"
-                result = await session.execute(code, timeout=30)
+                run = getattr(session, 'run_stateless', session.execute)
+                result = await run(code, timeout=30)
                 return _extract_output(result)
             except Exception as e:
                 return f"Error inspecting {module}.{name}: {str(e)[:200]}"
