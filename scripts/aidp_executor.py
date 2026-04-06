@@ -414,10 +414,16 @@ class AIDPSession:
                 }
                 pending["event"].set()
 
-    async def _execute_locked(self, code: str, timeout: float, first_byte_timeout: float) -> dict:
+    async def _execute_locked(self, code: str, timeout: float,
+                              first_byte_timeout: Optional[float] = None) -> dict:
         """Execute code on the kernel. Caller (ClusterSession) holds the asyncio lock.
 
         send → poll event.is_set() → return. No lock held here.
+
+        first_byte_timeout: if set, return FirstByteTimeout error if no output arrives within
+        this many seconds. Only use for health pings and stateless pool (where the kernel must
+        respond quickly). Leave None for main cell execution — a long Spark query may produce
+        no output for hours, and _ws_alive from the listener thread detects genuine WS death.
         """
         import threading
 
@@ -446,7 +452,7 @@ class AIDPSession:
                      "ename": "SendError",
                      "evalue": f"Failed to send: {str(e)[:200]}"}]}
 
-        # Wait for reply with first-byte timeout
+        # Wait for reply
         start = time.time()
         got_first_byte = False
 
@@ -461,19 +467,19 @@ class AIDPSession:
                          "ename": "ConnectionDied",
                          "evalue": "WebSocket connection died during execution"}]}
 
-            # Check first-byte timeout
-            if not got_first_byte and (time.time() - start) > first_byte_timeout:
-                # Check if we got any output at all
-                if msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
-                    got_first_byte = True
-                else:
-                    # No output within first_byte_timeout - connection likely dead
-                    self._pending.pop(msg_id, None)
-                    self._outputs.pop(msg_id, None)
-                    self._ws_alive = False
-                    return {"status": "error", "outputs": [{"type": "error",
-                             "ename": "FirstByteTimeout",
-                             "evalue": f"No output received within {first_byte_timeout}s - connection likely dead"}]}
+            # First-byte timeout (health pings and stateless pool only — NOT main cell execution).
+            # A large Spark query may produce no output for hours; _ws_alive handles genuine death.
+            if first_byte_timeout is not None and not got_first_byte:
+                if (time.time() - start) > first_byte_timeout:
+                    if msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
+                        got_first_byte = True
+                    else:
+                        self._pending.pop(msg_id, None)
+                        self._outputs.pop(msg_id, None)
+                        self._ws_alive = False
+                        return {"status": "error", "outputs": [{"type": "error",
+                                 "ename": "FirstByteTimeout",
+                                 "evalue": f"No output received within {first_byte_timeout}s - connection likely dead"}]}
 
             # Track first byte
             if not got_first_byte and msg_id in self._outputs and len(self._outputs[msg_id]) > 0:

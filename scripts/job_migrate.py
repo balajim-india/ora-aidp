@@ -62,6 +62,8 @@ DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
+START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
+
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
 CONSECUTIVE_NB_FAIL_THRESHOLD = 2  # stop entire job
@@ -1703,11 +1705,25 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     # Clear job-wide cell history at start of each job
     _cell_history.clear()
 
+    # --start-task: skip tasks until we find the one matching START_TASK (substring match on task_key)
+    _skipping = bool(START_TASK)
+
     for layer_idx, layer in enumerate(layers):
         tprint(f"\n  Layer {layer_idx}: {layer}")
 
         for task_key in layer:
             task_counter += 1
+
+            # Resume from --start-task
+            if _skipping:
+                if START_TASK in task_key:
+                    _skipping = False
+                    tprint(f"  [--start-task] Resuming from {task_key} (matched '{START_TASK}')")
+                else:
+                    tprint(f"  [--start-task] Skipping {task_key}")
+                    task_results[task_key] = {"task": task_key, "status": "SKIPPED"}
+                    continue
+
             task = tasks_by_key.get(task_key)
             if not task:
                 task_results[task_key] = {"task": task_key, "status": "MISSING_TASK"}
@@ -1860,10 +1876,13 @@ async def main():
                         help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     parser.add_argument("--output-base", default=OUTPUT_BASE,
                         help="Workspace path for migrated notebooks and reports (default: %(default)s)")
+    parser.add_argument("--start-task", default="",
+                        help="Skip all tasks before this task_key (substring match). "
+                             "Useful for resuming a run that was interrupted mid-job.")
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK
     AIDP_BASE       = args.aidp_base
     DATALAKE_OCID   = args.datalake_ocid
     WORKSPACE_ID    = args.workspace_id
@@ -1872,6 +1891,7 @@ async def main():
     DOWNLOAD_META_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
                          f"/actions/downloadFileMeta")
     _SIGNER = None  # reset so signer() picks up new OCI_PROFILE
+    START_TASK = args.start_task.strip()
     # Propagate into agent_migrate (separate module with its own copies)
     import agent_migrate as _am
     _am.AIDP_BASE     = AIDP_BASE

@@ -151,19 +151,22 @@ class ClusterSession:
                 pass
         self._recycle_task = asyncio.create_task(self._recycle_loop_async())
 
-    async def execute(self, code: str, timeout: float = 300, first_byte_timeout: float = 60) -> dict:
+    async def execute(self, code: str, timeout: float = 300) -> dict:
         """Execute code on the main kernel. Serialized via asyncio.Lock.
 
         Lock window: acquire → ws.send → await response → release.
         With asyncio.Lock, waiting coroutines yield cooperatively — the event
         loop stays alive for Opus API calls, asyncio tasks, etc.
+
+        No first_byte_timeout: a large Spark query may produce no output for hours.
+        _ws_alive (set by the listener thread on WS CLOSE) detects genuine connection death.
         """
         async with self._lock:
             if not self._session or not self._session._ws_alive:
                 return {"status": "error", "outputs": [{"type": "error",
                          "ename": "SessionDead",
                          "evalue": "Session not connected. Recycle should restore it."}]}
-            return await self._session._execute_locked(code, timeout, first_byte_timeout)
+            return await self._session._execute_locked(code, timeout, first_byte_timeout=None)
 
     async def run_stateless(self, code: str, timeout: float = 30) -> dict:
         """Run stateless I/O code on the pool. Concurrent, no lock.
