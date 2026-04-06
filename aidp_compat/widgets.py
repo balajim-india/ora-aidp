@@ -37,7 +37,7 @@ class AIDPWidgetUtils:
                 param_name = key[11:]
                 self._values[param_name] = value
 
-    def text(self, name: str, defaultValue: str = "", label: str = ""):
+    def text(self, name: str, defaultValue: str = "", label: str = "", hint: str = ""):
         """Create a text input widget."""
         self._widgets[name] = {
             "type": "text",

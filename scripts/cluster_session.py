@@ -128,6 +128,7 @@ class ClusterSession:
         self._running = False
         self._recycle_count = 0
         self._last_recycle = 0
+        self._lock_acquired_at: float = 0   # timestamp when execute() acquired the lock (0 = free)
         self._kwargs: dict = {}              # saved kwargs for fresh session creation
         self._initialized = True
 
@@ -162,13 +163,19 @@ class ClusterSession:
 
         No first_byte_timeout: a large Spark query may produce no output for hours.
         _ws_alive (set by the listener thread on WS CLOSE) detects genuine connection death.
+        _lock_acquired_at tracks when the lock was taken so the recycle loop can detect
+        a frozen kernel (lock held >2 min) and force-close the WS to unblock this method.
         """
         async with self._lock:
-            if not self._session or not self._session._ws_alive:
-                return {"status": "error", "outputs": [{"type": "error",
-                         "ename": "SessionDead",
-                         "evalue": "Session not connected. Recycle should restore it."}]}
-            return await self._session._execute_locked(code, timeout, first_byte_timeout=None)
+            self._lock_acquired_at = time.time()
+            try:
+                if not self._session or not self._session._ws_alive:
+                    return {"status": "error", "outputs": [{"type": "error",
+                             "ename": "SessionDead",
+                             "evalue": "Session not connected. Recycle should restore it."}]}
+                return await self._session._execute_locked(code, timeout, first_byte_timeout=None)
+            finally:
+                self._lock_acquired_at = 0
 
     async def run_stateless(self, code: str, timeout: float = 30) -> dict:
         """Run stateless I/O code on the pool. Concurrent, no lock.
@@ -269,9 +276,16 @@ with builtins.open('{remote_path}', 'r') as f:
 
         Runs as asyncio.create_task() — cooperative, no threading.Thread,
         no asyncio.new_event_loop(). Acquires asyncio.Lock cooperatively.
+
+        Freeze detection: if execute() holds the lock for >2 min (kernel frozen,
+        not a long Spark job), force-closes the WS WITHOUT acquiring the lock.
+        This trips _ws_alive=False in the listener thread, which causes the
+        _execute_locked() poll loop to return immediately with a ConnectionDied error,
+        releasing the lock so the recycle can proceed normally.
         """
         RECYCLE_INTERVAL = 300   # 5 minutes
         PING_INTERVAL = 30       # ping every 30s
+        FREEZE_THRESHOLD = 120   # 2 min lock-held → frozen kernel (not a long Spark job)
 
         while self._running:
             await asyncio.sleep(PING_INTERVAL)
@@ -280,6 +294,22 @@ with builtins.open('{remote_path}', 'r') as f:
 
             now = time.time()
             needs_recycle = False
+
+            # Freeze detection: lock held too long → kernel frozen, not just slow.
+            # Force-close WS to unblock execute() without acquiring the lock.
+            if self._lock.locked() and self._lock_acquired_at > 0:
+                held = now - self._lock_acquired_at
+                if held > FREEZE_THRESHOLD and self._session:
+                    print(f"[cluster] FREEZE DETECTED: lock held {held:.0f}s. "
+                          f"Force-closing WS to unblock execute()...")
+                    try:
+                        self._session._ws_alive = False  # signal poll loop to return
+                        if self._session.ws:
+                            self._session.ws.close()     # listener confirms _ws_alive=False
+                    except Exception as e:
+                        print(f"[cluster] Force-close error: {e}")
+                    # execute() will return shortly; skip ping, let next iteration recycle
+                    continue
 
             # Health ping — acquires lock cooperatively (no event loop freeze)
             if self._session and self._session._ws_alive:

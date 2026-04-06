@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="aidp_compat",
-    version="0.4.2",
+    version="0.4.3",
     packages=find_packages(where=".."),
     package_dir={"": ".."},
     description="AIDP Compatibility Layer for Databricks DBUtils",

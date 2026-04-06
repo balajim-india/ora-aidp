@@ -346,7 +346,7 @@ class TestSafePickleLoadRetry:
     def test_raises_after_retries_on_missing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "nonexistent.pkl")
-            with pytest.raises(FileNotFoundError, match="not found after"):
+            with pytest.raises(FileNotFoundError, match="Failed to load after"):
                 safe_pickle_load(path, retries=2, delay=0)
 
     def test_single_retry_on_missing(self):
@@ -401,47 +401,64 @@ class TestSafePandasToCsv:
 # ===================================================================
 
 class TestAIDPSessionRecyclingAttributes:
-    """Verify AIDPSession has the new session recycling methods/attributes."""
+    """Verify AIDPSession and ClusterSession have correct recycling architecture.
+
+    Recycling moved from AIDPSession (sync threading) to ClusterSession (asyncio)
+    in the async rewrite. These tests reflect the current architecture.
+    """
 
     def _make_session(self):
         """Import AIDPSession without connecting to anything."""
         from aidp_executor import AIDPSession
         return AIDPSession()
 
-    def test_has_recycle_loop(self):
-        session = self._make_session()
-        assert hasattr(session, "_recycle_loop")
-        assert callable(session._recycle_loop)
-
-    def test_has_do_recycle_sync(self):
-        session = self._make_session()
-        assert hasattr(session, "_do_recycle_sync")
-        assert callable(session._do_recycle_sync)
+    def _make_cluster_session(self):
+        """Get a fresh ClusterSession (singleton — reset _initialized)."""
+        from cluster_session import ClusterSession
+        # Reset singleton so we get a fresh instance
+        ClusterSession._instance = None
+        s = ClusterSession()
+        return s
 
     def test_has_execute_locked(self):
+        """AIDPSession still has _execute_locked for direct WS execution."""
         session = self._make_session()
         assert hasattr(session, "_execute_locked")
         assert callable(session._execute_locked)
 
-    def test_has_exec_lock_attribute(self):
+    def test_has_ws_alive_flag(self):
+        """AIDPSession._ws_alive drives the poll-loop exit on WS death."""
         session = self._make_session()
-        # _exec_lock is initialized to None in __init__, gets set as a
-        # threading.Lock on connect()
-        assert hasattr(session, "_exec_lock")
+        assert hasattr(session, "_ws_alive")
 
-    def test_has_recycling_flag(self):
-        session = self._make_session()
-        assert hasattr(session, "_recycling")
-        assert session._recycling is False
+    def test_cluster_session_has_asyncio_lock(self):
+        """ClusterSession uses asyncio.Lock (not threading.Lock) for serialization."""
+        import asyncio
+        cs = self._make_cluster_session()
+        assert hasattr(cs, "_lock")
+        assert isinstance(cs._lock, asyncio.Lock)
 
-    def test_has_recycle_thread_attribute(self):
-        session = self._make_session()
-        assert hasattr(session, "_recycle_thread")
+    def test_cluster_session_has_lock_acquired_at(self):
+        """ClusterSession tracks when execute() acquired the lock for freeze detection."""
+        cs = self._make_cluster_session()
+        assert hasattr(cs, "_lock_acquired_at")
+        assert cs._lock_acquired_at == 0  # 0 = lock is free
 
-    def test_has_reconnect_count(self):
-        session = self._make_session()
-        assert hasattr(session, "_reconnect_count")
-        assert session._reconnect_count == 0
+    def test_cluster_session_has_recycle_task(self):
+        """ClusterSession.recycle_task is an asyncio.Task (not threading.Thread)."""
+        cs = self._make_cluster_session()
+        assert hasattr(cs, "_recycle_task")
+
+    def test_cluster_session_has_recycle_count(self):
+        """ClusterSession tracks recycle count for observability."""
+        cs = self._make_cluster_session()
+        assert hasattr(cs, "_recycle_count")
+        assert cs._recycle_count == 0
+
+    def test_cluster_session_has_stateless_pool(self):
+        """ClusterSession has a StatelessPool for concurrent I/O."""
+        cs = self._make_cluster_session()
+        assert hasattr(cs, "_pool")
 
 
 # ===================================================================
@@ -455,10 +472,10 @@ class TestOciPathTools:
         from agent_migrate import OCI_PATH_TOOLS
         return OCI_PATH_TOOLS
 
-    def test_tool_count_is_10(self):
+    def test_tool_count_is_17(self):
         tools = self._get_tools()
-        assert len(tools) == 10, (
-            f"Expected 10 tools, got {len(tools)}: "
+        assert len(tools) == 17, (
+            f"Expected 17 tools, got {len(tools)}: "
             f"{[t['name'] for t in tools]}"
         )
 

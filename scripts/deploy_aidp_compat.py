@@ -76,6 +76,8 @@ def deploy_wheel(wheel_path: str, cluster_id: str):
     with open(wheel_path, "rb") as f:
         wheel_bytes = f.read()
 
+    workspace_path = f"migration-dependencies/{wheel_name}"
+
     # Step 1: Upload wheel to /Workspace via cluster session (binary-safe)
     print(f"Uploading {wheel_name} ({len(wheel_bytes)} bytes) via cluster session...")
 
@@ -91,7 +93,7 @@ def deploy_wheel(wheel_path: str, cluster_id: str):
         chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
 
         # First chunk - create file
-        await session.execute(f"""
+        await session._execute_locked(f"""
 import base64, builtins, os
 path = "{target}"
 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -101,14 +103,14 @@ with builtins.open(path, 'wb') as f:
 
         # Remaining chunks - append
         for chunk in chunks[1:]:
-            await session.execute(f"""
+            await session._execute_locked(f"""
 import base64, builtins
 with builtins.open("{target}", 'ab') as f:
     f.write(base64.b64decode("{chunk}"))
 """, timeout=30)
 
         # Verify
-        result = await session.execute(f"""
+        result = await session._execute_locked(f"""
 import os, zipfile
 path = "{target}"
 size = os.path.getsize(path)
@@ -154,8 +156,8 @@ print(f"{{size}} bytes, valid={{valid}}")
                           headers={"Content-Type": "application/json"})
     print(f"  Install new: {resp.status_code}")
 
-    if resp.status_code == 200:
-        print(f"Deployed {wheel_name} to cluster {cluster_id}")
+    if resp.status_code in (200, 202):
+        print(f"Deployed {wheel_name} to cluster {cluster_id} (202 = async accepted)")
         print("NOTE: Cluster may need restart for new library to take effect")
     else:
         print(f"Deploy failed: {resp.text[:200]}")

@@ -158,11 +158,27 @@ def claude():
 _cell_history: list = []          # job-wide flat list, cleared per job
 _current_cell_notes: list = []    # notes for the current cell being processed
 _replay_cell_fn = None            # registered from job_migrate.py (avoids circular import)
+_current_task_key: str = ""       # set by process_job() before each task
+_job_manifest: dict = {}          # set by job_migrate.py
+_current_compactor = None         # ContextCompactor for the active call_opus_with_tools call
+_compactor_history: list = []     # all compactors created this session (for cross-call file retrieval)
 
 
 def register_replay_fn(fn):
     global _replay_cell_fn
     _replay_cell_fn = fn
+
+
+def set_current_task_key(task_key: str):
+    """Set the current task key for get_job_parameters tool."""
+    global _current_task_key
+    _current_task_key = task_key
+
+
+def set_job_manifest(manifest: dict):
+    """Set the job manifest for get_job_parameters tool."""
+    global _job_manifest
+    _job_manifest = manifest
 
 
 async def _summarize_cell_code(code: str) -> str:
@@ -343,7 +359,7 @@ CRITICAL - CODE QUALITY:
 - No try/except that silently swallows errors without logging
 - Every fix must be complete and production-ready
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.2):
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
 - For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
 - For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
@@ -360,7 +376,23 @@ over continuing to accumulate workarounds for this cell.
 
 CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
-The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations."""
+The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations.
+
+KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
+- "spark_catalog" doesn't exist / AnalysisException: catalog spark_catalog:
+  Replace spark_catalog.x.y with x.y throughout the cell
+- FileNotFoundError on /Volumes path that was just read successfully:
+  FUSE cache bug — use: from aidp_compat import safe_read_file; content = safe_read_file(path)
+- SparkOutOfMemoryError / OOM / driver memory exceeded:
+  Try: from aidp_compat import safe_materialize; df = safe_materialize(df, large=True, checkpoint_dir="/Volumes/default/default/checkpoints/")
+- ConnectTimeout / ConnectionError on navi-ppl.in or ds-internal-gateway:
+  If side-effect only: print("AIDP: Skipped — internal AWS endpoint not reachable")
+  If it fetches data: use run_on_cluster + explore_path to find that data in OCI first
+- "Table does not support deletes" / DELETE FROM on non-Delta table:
+  Replace with: df = spark.table("tbl").filter(~condition); df.write.mode("overwrite").saveAsTable("tbl")
+- NoCredentialsError from boto3 / botocore:
+  No AWS credentials on AIDP. Use describe_table/explore_path to find the data in the AIDP catalog
+  or OCI Object Storage, then read from there. Or use aidp_compat.read_s3_object / get_glue_table_s3_location."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -616,8 +648,192 @@ OCI_PATH_TOOLS = [
             },
             "required": ["start_index", "why"]
         }
-    }
+    },
+    {
+        "name": "scan_sensitive_info",
+        "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal Navi endpoints (navi-ppl.in, ds-internal-gateway), and Databricks REST API calls. Returns list of matches with cell index, pattern type, and matched line. Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "notebook_path": {
+                    "type": "string",
+                    "description": "Absolute path to the notebook file on the cluster (e.g. /Workspace/Users/.../notebook.ipynb)"
+                }
+            },
+            "required": ["notebook_path"]
+        }
+    },
+    {
+        "name": "get_job_parameters",
+        "description": "Get job-level parameters for the current task from the job manifest. Use when dbutils.widgets.get(name) raises ValueError — the parameter value may be defined at the job level, not in the notebook itself.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_key": {
+                    "type": "string",
+                    "description": "Task key to look up parameters for. Leave empty to use the current task."
+                }
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "get_tool_output",
+        "description": "Retrieve the full untruncated output of a previous tool call that was truncated to save context space. The filename is shown in the truncation notice (e.g. 'tool_003_run_on_cluster.txt'). Use this when you need details that were cut off.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "Filename from the truncation notice, e.g. 'tool_003_run_on_cluster.txt'"
+                }
+            },
+            "required": ["filename"]
+        }
+    },
 ]
+
+
+async def _handle_scan_sensitive_info(notebook_path: str, session, log_fn=None) -> str:
+    """Scan a notebook for hardcoded sensitive info."""
+    def _log(msg):
+        if log_fn: log_fn(msg)
+
+    import re as _re
+    import json as _json
+
+    _log(f"scan_sensitive_info: {notebook_path}")
+
+    SENSITIVE_PATTERNS = [
+        ("databricks_token", r'dapi[a-zA-Z0-9]{32,}'),
+        ("slack_token", r'xox[bprs]-[0-9A-Za-z\-]+'),
+        ("slack_webhook", r'hooks\.slack\.com/services/[A-Za-z0-9/]+'),
+        ("navi_internal", r'navi-ppl\.in|ds-internal-gateway'),
+        ("databricks_api", r'azuredatabricks\.net|api/2\.0/jobs'),
+    ]
+
+    # Read notebook via cluster — cap at 150 cells to stay within AIDP output limits
+    code = f"""
+import json, builtins
+with builtins.open("{notebook_path}", "r") as f:
+    nb = json.load(f)
+cells = nb.get("cells", [])
+sources = []
+for i, cell in enumerate(cells):
+    if cell.get("cell_type") == "code":
+        src = "".join(cell.get("source", []))
+        sources.append((i, src))
+    if len(sources) >= 150:
+        break
+print(json.dumps(sources))
+"""
+    run = getattr(session, 'run_stateless', session.execute)
+    result = await run(code, timeout=30)
+    raw = _unwrap_aidp_text(format_outputs(result.get("outputs", [])))
+
+    try:
+        sources = _json.loads(raw)
+    except Exception:
+        return (
+            f"Could not parse notebook sources (output may have been truncated by AIDP). "
+            f"Raw output ({len(raw)} chars): {raw[:300]}"
+        )
+
+    matches = []
+    for cell_idx, source in sources:
+        for pattern_name, pattern in SENSITIVE_PATTERNS:
+            for m in _re.finditer(pattern, source):
+                line = source[max(0, m.start()-30):m.end()+30].replace('\n', ' ')
+                matches.append({"cell_idx": cell_idx, "pattern": pattern_name, "match": line})
+
+    if not matches:
+        return "No sensitive info found."
+    return _json.dumps(matches, indent=2)
+
+
+async def _handle_get_job_parameters(task_key: str, log_fn=None) -> str:
+    """Get job-level parameters from the manifest for a task."""
+    def _log(msg):
+        if log_fn: log_fn(msg)
+
+    import json as _json
+
+    manifest = _job_manifest if _job_manifest else {}
+
+    effective_key = task_key or _current_task_key
+    _log(f"get_job_parameters: task_key={effective_key!r}")
+
+    tasks = manifest.get("tasks", [])
+    for task in tasks:
+        if task.get("task_key") == effective_key:
+            # Merge both sources: notebook_task.base_parameters (common) and
+            # top-level parameters (job-level override). Neither may be present.
+            params = {}
+            params.update(task.get("notebook_task", {}).get("base_parameters", {}))
+            params.update(task.get("parameters", {}))
+            return _json.dumps(params, indent=2) if params else f"No parameters found for task {effective_key!r}"
+
+    # List available task keys
+    keys = [t.get("task_key", "") for t in tasks]
+    return f"Task key {effective_key!r} not found. Available keys: {keys[:20]}"
+
+
+def _handle_get_tool_output(filename: str, log_fn=None) -> str:
+    """Read full tool output from disk.
+
+    Searches the current compactor first, then previous compactors in reverse
+    order (newest first). This allows the fix phase to retrieve files that were
+    saved during the eval phase of the same cell.
+    """
+    def _log(msg):
+        if log_fn: log_fn(msg)
+
+    if not _compactor_history:
+        return "No active compactor — tool output files not available."
+
+    _log(f"get_tool_output: {filename}")
+    # Search current first, then walk history in reverse order
+    for compactor in reversed(_compactor_history):
+        result = compactor.get_saved_output(filename)
+        if not result.startswith("[context_compactor] File not found"):
+            return result
+
+    # All compactors tried — return the last "not found" message (lists available files)
+    return result
+
+
+def _download_notebook_source(path: str):
+    """Download a notebook from the AIDP workspace and return the parsed JSON dict.
+
+    Returns the notebook dict on success, or None if not found.
+    Raises on network/auth errors.
+    """
+    import requests as _requests
+    import oci as _oci
+
+    config = _oci.config.from_file(profile_name="NAVI")
+    _signer = _oci.signer.Signer(
+        tenancy=config["tenancy"], user=config["user"],
+        fingerprint=config["fingerprint"],
+        private_key_file_location=config["key_file"],
+    )
+    DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+    WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+    url = (
+        f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}"
+        f"/workspaces/{WS}/actions/downloadFileMeta"
+    )
+
+    for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
+        headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
+        resp = _requests.post(url, auth=_signer, headers=headers, data="")
+        if resp.status_code == 200:
+            par_url = resp.json().get("parUrl")
+            if par_url:
+                data = _requests.get(par_url)
+                if data.status_code == 200:
+                    return json.loads(data.content)
+    return None
 
 
 async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_fn=None) -> str:
@@ -695,39 +911,17 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
     elif tool_name == "read_notebook_source":
         path = tool_input.get("path", "")
         try:
-            # Download from AIDP workspace
-            from context_tools import PROJECT_DIR
-            import requests as _requests
-            import oci as _oci
-
-            config = _oci.config.from_file(profile_name="NAVI")
-            _signer = _oci.signer.Signer(
-                tenancy=config["tenancy"], user=config["user"],
-                fingerprint=config["fingerprint"],
-                private_key_file_location=config["key_file"],
-            )
-            DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-            WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-            url = f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}/workspaces/{WS}/actions/downloadFileMeta"
-
-            for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
-                headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
-                resp = _requests.post(url, auth=_signer, headers=headers, data="")
-                if resp.status_code == 200:
-                    par_url = resp.json().get("parUrl")
-                    if par_url:
-                        data = _requests.get(par_url)
-                        if data.status_code == 200:
-                            nb = json.loads(data.content)
-                            code_parts = []
-                            for cell in nb.get("cells", []):
-                                if cell.get("cell_type") == "code":
-                                    src = "".join(cell.get("source", []))
-                                    if src.strip():
-                                        code_parts.append(src)
-                            full_src = "\n\n# ---\n\n".join(code_parts)
-                            return full_src[:50000] if len(full_src) > 50000 else full_src
-            return f"Notebook not found: {path}"
+            nb = _download_notebook_source(path)
+            if nb is None:
+                return f"Notebook not found: {path}"
+            code_parts = []
+            for cell in nb.get("cells", []):
+                if cell.get("cell_type") == "code":
+                    src = "".join(cell.get("source", []))
+                    if src.strip():
+                        code_parts.append(src)
+            full_src = "\n\n# ---\n\n".join(code_parts)
+            return full_src[:50000] if len(full_src) > 50000 else full_src
         except Exception as e:
             return f"Error reading notebook: {str(e)[:300]}"
 
@@ -753,48 +947,26 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         path = tool_input.get("path", "")
         # Check cache first (stored in cell_context if available)
         try:
-            # Read notebook source
-            from context_tools import PROJECT_DIR
-            import requests as _requests
-            import oci as _oci
+            nb = _download_notebook_source(path)
+            if nb is None:
+                return f"Notebook not found: {path}"
+            code_parts = []
+            for cell in nb.get("cells", []):
+                if cell.get("cell_type") == "code":
+                    src = "".join(cell.get("source", []))
+                    if src.strip():
+                        code_parts.append(src[:200])
+            full_src = "\n---\n".join(code_parts)
 
-            config = _oci.config.from_file(profile_name="NAVI")
-            _signer = _oci.signer.Signer(
-                tenancy=config["tenancy"], user=config["user"],
-                fingerprint=config["fingerprint"],
-                private_key_file_location=config["key_file"],
+            # Call Sonnet for summary
+            summary_resp = claude().messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=1000,
+                timeout=60,
+                messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
             )
-            DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-            WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-            url = f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}/workspaces/{WS}/actions/downloadFileMeta"
-
-            for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
-                headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
-                resp = _requests.post(url, auth=_signer, headers=headers, data="")
-                if resp.status_code == 200:
-                    par_url = resp.json().get("parUrl")
-                    if par_url:
-                        data = _requests.get(par_url)
-                        if data.status_code == 200:
-                            nb = json.loads(data.content)
-                            code_parts = []
-                            for cell in nb.get("cells", []):
-                                if cell.get("cell_type") == "code":
-                                    src = "".join(cell.get("source", []))
-                                    if src.strip():
-                                        code_parts.append(src[:200])
-                            full_src = "\n---\n".join(code_parts)
-
-                            # Call Sonnet for summary
-                            summary_resp = claude().messages.create(
-                                model="claude-sonnet-4-6",
-                                max_tokens=1000,
-                                timeout=60,
-                                messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
-                            )
-                            summary = summary_resp.content[0].text if summary_resp.content else "No summary"
-                            return summary[:1000]
-            return f"Notebook not found: {path}"
+            summary = summary_resp.content[0].text if summary_resp.content else "No summary"
+            return summary[:1000]
         except Exception as e:
             return f"Error summarizing notebook: {str(e)[:200]}"
 
@@ -811,6 +983,8 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         n = len(_cell_history)
         if from_idx < 0:
             from_idx = max(0, n + from_idx)
+        if to_idx is not None and to_idx < 0:
+            to_idx = max(0, n + to_idx)
         slice_ = _cell_history[from_idx:to_idx]
         lines = [f"Cell history (indices {from_idx}-{from_idx+len(slice_)-1} of {n} total):"]
         for e in slice_:
@@ -916,6 +1090,18 @@ print('patched')
                 f"Changed cells:\n{changes_summary}\n"
                 f"Now submit your fix for the current cell.")
 
+    elif tool_name == "scan_sensitive_info":
+        notebook_path = tool_input.get("notebook_path", "")
+        return await _handle_scan_sensitive_info(notebook_path, session, log_fn)
+
+    elif tool_name == "get_job_parameters":
+        task_key = tool_input.get("task_key", "")
+        return await _handle_get_job_parameters(task_key, log_fn)
+
+    elif tool_name == "get_tool_output":
+        filename = tool_input.get("filename", "")
+        return _handle_get_tool_output(filename, log_fn)
+
     return f"Unknown tool: {tool_name}"
 
 
@@ -1004,12 +1190,25 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     log_fn: optional callback(msg: str) for logging tool calls. If None, prints to stdout.
     Async because tool handlers need to execute code on AIDP cluster."""
     import asyncio
+    import uuid
+    from context_compactor import ContextCompactor
 
     def _log(msg):
         if log_fn:
             log_fn(msg)
         else:
             print(f"  [tools] {msg}")
+
+    # Set up context compactor for this call. Store it as a module global so
+    # _handle_get_tool_output can reference it. Each call_opus_with_tools
+    # invocation gets its own compactor; sequential calls (eval then fix)
+    # each set this, so only the most-recent call's files are directly
+    # accessible via get_tool_output.
+    call_id = str(uuid.uuid4())[:8]
+    compactor = ContextCompactor(call_id=call_id, log_fn=_log)
+    global _current_compactor, _compactor_history
+    _current_compactor = compactor
+    _compactor_history.append(compactor)
 
     # Prepend job execution history so Opus has context before reasoning
     history_ctx = _format_history_context()
@@ -1019,18 +1218,52 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     messages = [{"role": "user", "content": user_content}]
     total_usage = {"input": 0, "output": 0}
 
+    loop = asyncio.get_event_loop()
+
     for round_num in range(max_tool_rounds + 1):
+        # Apply context compaction before each API call
+        messages = compactor.maybe_compact(messages, system)
+
         # Run the sync API call in a thread to not block the event loop
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(None, lambda: claude().messages.create(
-            model="claude-opus-4-6",
-            max_tokens=max_tokens,
-            timeout=600,
-            system=system,
-            messages=messages,
-            tools=OCI_PATH_TOOLS,
-            thinking={"type": "adaptive"},
-        ))
+        try:
+            response = await loop.run_in_executor(None, lambda: claude().messages.create(
+                model="claude-opus-4-6",
+                max_tokens=max_tokens,
+                timeout=600,
+                system=system,
+                messages=messages,
+                tools=OCI_PATH_TOOLS,
+                thinking={"type": "adaptive"},
+            ))
+        except Exception as _api_exc:
+            _exc_str = str(_api_exc)
+            if "prompt is too long" in _exc_str or "prompt_too_long" in _exc_str:
+                _log(f"WARNING: Context overflow even after compaction. Falling back to emergency trim.")
+                if len(messages) > 3:
+                    messages = messages[:1] + messages[-2:]
+                    try:
+                        response = await loop.run_in_executor(None, lambda: claude().messages.create(
+                            model="claude-opus-4-6",
+                            max_tokens=max_tokens,
+                            timeout=600,
+                            system=system,
+                            messages=messages,
+                            tools=OCI_PATH_TOOLS,
+                            thinking={"type": "adaptive"},
+                        ))
+                    except Exception as _retry_exc:
+                        raise RuntimeError(
+                            f"Context overflow: prompt too long even after emergency trim "
+                            f"({len(messages)} msgs). Aborting this cell attempt so the fix "
+                            f"loop can retry with a fresh context. Original error: {_api_exc}"
+                        ) from _retry_exc
+                else:
+                    raise RuntimeError(
+                        f"Context overflow: prompt too long with only {len(messages)} messages. "
+                        f"Cannot trim further. Aborting this cell attempt. Error: {_api_exc}"
+                    ) from _api_exc
+            else:
+                raise
 
         total_usage["input"] += response.usage.input_tokens
         total_usage["output"] += response.usage.output_tokens
@@ -1094,6 +1327,9 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                 t0 = _time.time()
                 result_str = await _handle_tool_call(block.name, block.input, session=session, log_fn=log_fn)
                 elapsed = _time.time() - t0
+
+                # Tier 1 compaction: save full result to disk, truncate what goes into messages
+                result_str = compactor.save_and_truncate(block.name, result_str)
 
                 result_preview = result_str[:150].replace("\n", " ") if result_str else "(empty)"
                 _log(f"  -> {result_preview} ({elapsed:.1f}s)")
@@ -1179,8 +1415,10 @@ You MUST call the submit_code tool to return your fixed Python code. Do NOT retu
 The code field must contain ONLY valid executable Python."""
 
     if session:
-        # Use tool-enabled version for path exploration
+        # Tool-enabled path: call_opus_with_tools extracts code via submit_code,
+        # so the returned string is already clean Python — no further processing needed.
         resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, log_fn=log_fn)
+        return resp
     else:
         loop = asyncio.get_event_loop()
         def _call_streaming():
@@ -1195,9 +1433,7 @@ The code field must contain ONLY valid executable Python."""
                     text_parts.append(text)
             return "".join(text_parts)
         resp = await loop.run_in_executor(None, _call_streaming)
-
-    resp = _extract_code_from_response(resp)
-    return resp
+        return _extract_code_from_response(resp)
 
 
 def _extract_code_from_response(resp: str) -> str:

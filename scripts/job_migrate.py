@@ -125,6 +125,7 @@ from agent_migrate import (
     call_opus, call_fix, call_opus_with_tools,
     read_notebook as parse_notebook, _extract_code_from_response,
     _cell_history, _current_cell_notes, register_replay_fn, _summarize_cell_code,
+    set_current_task_key, set_job_manifest,
 )
 from context_tools import get_bucket_mapping_context
 
@@ -328,7 +329,7 @@ Rules:
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.2):
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
 - Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
@@ -379,7 +380,68 @@ CELL HISTORY TOOLS (use when you suspect a root cause is upstream):
 - get_history_entry(index): get full code and output for a specific history entry.
 - fixup_cell(start_index, why, fixed_code): rewind to a history index and replay all cells from there to current through the full execute+verify+fix loop. IDEMPOTENCY WARNING: replay re-executes every cell in the sequence — only use when cells are idempotent (no double file writes, no duplicate external calls).
 
+CRITICAL - KNOWN AIDP MIGRATION PATTERNS:
+
+DATA-FIRST PRINCIPLE: Before commenting out ANY cell, determine whether it produces a variable
+or DataFrame that downstream cells depend on. If yes, you MUST find a working AIDP equivalent —
+NOT a no-op. Use run_on_cluster, describe_table, explore_path, and suggest_oci_path to investigate.
+Only comment out side-effect-only calls (triggers, notifications, metrics) that produce NO data
+downstream — and even then, replace with print() confirming what was skipped.
+
+DATA SOURCE REPLACEMENTS (must produce equivalent data):
+- get_glue_table_s3_location(db, tbl): Use spark.sql(f"DESCRIBE FORMATTED {db}.{tbl}").collect()
+  to extract the Location field. Or: from aidp_compat import get_glue_table_s3_location (drop-in shim).
+  First use describe_table tool to verify the table exists in the AIDP catalog.
+- boto3.client('s3').get_object(Bucket=b, Key=k): Use suggest_oci_path to find OCI equivalent,
+  then read via spark.read or oci.object_storage. Or: from aidp_compat import read_s3_object.
+  Use explore_path to verify the data exists before committing to a path.
+- boto3.client('glue').get_table(...): Use spark.sql('DESCRIBE FORMATTED db.table') or describe_table tool.
+- s3a:// paths in spark.read: Use suggest_oci_path to translate to oci://bucket@namespace/key.
+- spark.read.format("org.apache.spark.sql.cassandra"): Use explore_path/describe_table to check
+  if data was pre-exported to OCI or a Spark table. If found, read from there. If NOT found, raise
+  RuntimeError("AIDP: Cassandra source not migrated — data at <source> not found in OCI catalog").
+  NEVER silently return empty data.
+- spark.read.format("hudi"): Keep the format — Hudi is supported on AIDP. Add comment:
+  # AIDP: requires hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar in cluster libs + spark.serializer=KryoSerializer
+
+SIDE-EFFECT-ONLY CALLS (safe to comment out — these produce NO data):
+- JobRunAPI(...) / requests.post to api/2.0/jobs/run-now:
+  Replace with: print("AIDP: Skipped Databricks job trigger — not applicable on OCI")
+- navi-ppl.in / ds-internal-gateway HTTP calls (notifications/pings only):
+  Replace with: print("AIDP: Skipped call to internal AWS endpoint: <url>")
+  If the call FETCHES DATA: use run_on_cluster + explore_path to find that data in OCI first.
+- %pip install cells: Replace with: print("AIDP: library installed at cluster level")
+  But first verify availability: run_on_cluster("import <lib>; print('available')")
+
+CODE FIXES (direct replacements, no data loss):
+- datetime.now() / timedelta without import: Add from datetime import datetime, timedelta, date at cell top
+- spark_catalog.schema.table: Replace with schema.table (spark_catalog catalog does not exist on AIDP)
+- DELETE FROM on non-Delta table: Replace with:
+    df = spark.table("tbl").filter(~condition)
+    df.write.mode("overwrite").saveAsTable("tbl")
+- spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", ...):
+  Replace with .option("mergeSchema", "true") on the write call
+- dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson():
+  The aidp_compat shim already handles this — dbutils.notebook.entry_point is mocked.
+  If the code imports dbutils from aidp_compat, no change needed. If it constructs its
+  own dbutils or calls entry_point without dbutils, replace with:
+  dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
+- /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
+- FUSE double-read FileNotFoundError on /Volumes: from aidp_compat import safe_read_file; content = safe_read_file(path)
+- Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
+
 WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
+
+
+# Spark performance config cell prepended to every migrated notebook
+AIDP_SPARK_CONFIG_CELL = """\
+# AIDP performance configuration — applied automatically by migration tool
+spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+spark.conf.set("spark.driver.maxResultSize", "0")
+spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "100")  # LOW: prevents driver OOM on 64GB cluster when converting large DFs via toPandas()
+spark.conf.set("spark.sql.constraintPropagation.enabled", "false")
+spark.conf.set("spark.sql.execution.arrow.pyspark.fallback.enabled", "true")
+"""
 
 
 # ─── Per-Notebook Logger ──────────────────────────────────────────────
@@ -513,10 +575,12 @@ print(src)
             run_path_to_inline = re.sub(r'\$\w+', '', run_path_to_inline).strip()
             if not run_path_to_inline.endswith(".ipynb"):
                 run_path_to_inline += ".ipynb"
-            # Resolve relative to child's directory
-            if run_path_to_inline.startswith("./"):
+            # Resolve relative paths (../foo, ./foo) relative to this notebook's directory.
+            # child_path is the *migrated* path under MIGRATED_BASE, which mirrors the original
+            # directory structure (via normalize_nb_path), so dirname(child_path) is correct.
+            if run_path_to_inline.startswith("../") or run_path_to_inline.startswith("./"):
                 child_dir = os.path.dirname(child_path)
-                run_path_to_inline = os.path.join(child_dir, run_path_to_inline[2:])
+                run_path_to_inline = os.path.normpath(os.path.join(child_dir, run_path_to_inline))
             # Look up migrated path
             resolved = None
             for orig, mig in dep_path_map.items():
@@ -846,7 +910,15 @@ async def process_notebook(
             if parameters:
                 params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
                 await session.execute(params_code, timeout=30)
-            bootstrap = "from aidp_compat import dbutils, display, displayHTML, sql, translate_path"
+            notebook_dir = os.path.dirname(notebook_path)
+            bootstrap = (
+                "from aidp_compat import dbutils, display, displayHTML, sql, translate_path, set_notebook_dir\n"
+                # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
+                + f"set_notebook_dir({notebook_dir!r})\n"
+                # Spark performance configs — also prepended as the first artifact cell (see below)
+                # so they apply both during migration testing and when customers run the artifact.
+                + AIDP_SPARK_CONFIG_CELL
+            )
             await session.execute(bootstrap, timeout=30)
 
         # ── Step 3: Cell-by-cell migrate (+ execute + fix if run_all) ──
@@ -904,6 +976,11 @@ async def process_notebook(
                 run_path = re.sub(r'\$\w+', '', run_path).strip()
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
+
+                # Resolve relative paths (../foo, ./foo) relative to current notebook's directory
+                if run_path.startswith("../") or run_path.startswith("./"):
+                    current_dir = os.path.dirname(notebook_path)
+                    run_path = os.path.normpath(os.path.join(current_dir, run_path))
 
                 # Look up the migrated path
                 migrated_run_path = None
@@ -1341,7 +1418,15 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 
             final_nb_path = os.path.join(tmpdir, "final.ipynb")
             final_nb = copy.deepcopy(nb)
-            final_nb["cells"] = migrated_cells
+            # Prepend AIDP performance config cell to every migrated notebook
+            config_cell = {
+                "cell_type": "code",
+                "source": [AIDP_SPARK_CONFIG_CELL],
+                "outputs": [],
+                "metadata": {},
+                "execution_count": None,
+            }
+            final_nb["cells"] = [config_cell] + migrated_cells
             with open(final_nb_path, 'w') as f:
                 json.dump(final_nb, f, indent=1)
 
@@ -1736,6 +1821,9 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     # Clear job-wide cell history at start of each job
     _cell_history.clear()
 
+    # Register job manifest for get_job_parameters tool
+    set_job_manifest(job)
+
     # --start-task: skip tasks until we find the one matching START_TASK (substring match on task_key)
     _skipping = bool(START_TASK)
 
@@ -1759,6 +1847,9 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
             if not task:
                 task_results[task_key] = {"task": task_key, "status": "MISSING_TASK"}
                 continue
+
+            # Track current task for get_job_parameters tool
+            set_current_task_key(task_key)
 
             nb_path = task.get("resolved_path", task.get("notebook_path", ""))
             if task.get("resolution_status") == "NOT_FOUND":

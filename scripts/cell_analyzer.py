@@ -65,6 +65,52 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"display\s*\(", "action": "Use display() from aidp_compat"},
 ]
 
+# Additional risk patterns — flagged in cell_plan["risks"] for Opus to handle
+RISK_PATTERNS = [
+    {
+        "name": "delete_dml",
+        "pattern": r"DELETE\s+FROM",
+        "severity": "HIGH",
+        "fix": "Non-Delta tables don't support DELETE — rewrite as: df=spark.table(tbl).filter(~cond); df.write.mode('overwrite').saveAsTable(tbl)",
+    },
+    {
+        "name": "pip_install",
+        "pattern": r"^\s*%pip\s+install",
+        "severity": "MEDIUM",
+        "fix": "Comment out and verify library availability: run_on_cluster('import <lib>; print(\"available\")'). Replace with print('AIDP: library installed at cluster level')",
+    },
+    {
+        "name": "boto3_aws",
+        "pattern": r"import\s+boto3|boto3\.client|boto3\.resource",
+        "severity": "HIGH",
+        "fix": "No AWS SDK on AIDP — replace boto3.client('s3') with aidp_compat.read_s3_object/write_s3_object, boto3.client('glue') with aidp_compat.get_glue_table_s3_location",
+    },
+    {
+        "name": "glue_lookup",
+        "pattern": r"get_glue_table_s3_location|glue.*get_table|GetTable.*glue",
+        "severity": "MEDIUM",
+        "fix": "Use: from aidp_compat import get_glue_table_s3_location (drop-in shim using DESCRIBE FORMATTED)",
+    },
+    {
+        "name": "spark_catalog",
+        "pattern": r"spark_catalog\.",
+        "severity": "HIGH",
+        "fix": "Replace spark_catalog.schema.table with schema.table (spark_catalog catalog does not exist on AIDP)",
+    },
+    {
+        "name": "databricks_api",
+        "pattern": r"JobRunAPI|api/2\.0/jobs|azuredatabricks\.net",
+        "severity": "MEDIUM",
+        "fix": "Databricks-specific API — replace with: print('AIDP: Skipped Databricks job trigger — not applicable on OCI')",
+    },
+    {
+        "name": "internal_endpoint",
+        "pattern": r"navi-ppl\.in|ds-internal-gateway",
+        "severity": "HIGH",
+        "fix": "AWS-internal endpoint, not reachable from OCI. If side-effect only: print('AIDP: Skipped'). If fetches data: use explore_path/describe_table to find equivalent data in OCI",
+    },
+]
+
 
 # ─── Stale Lazy Eval Detection ────────────────────────────────────────────────
 #
@@ -322,12 +368,18 @@ def analyze_cell_static(cell_index: int, cell_source: str,
             elif db_pat["action"] not in plan["changes_needed"]:
                 plan["changes_needed"].append(db_pat["action"])
 
-    # Detect dependencies from prior cells
-    # Look for variable names used but not defined in this cell
-    # (Simple heuristic: names that appear in prior cell plans)
-    for prior in prior_plans:
-        # This is a placeholder - real dependency tracking would use AST
-        pass
+    # Detect additional risk patterns (AIDP-specific: DELETE DML, boto3, spark_catalog, etc.)
+    if "risks" not in plan:
+        plan["risks"] = []
+    for risk_pat in RISK_PATTERNS:
+        if re.search(risk_pat["pattern"], source, re.IGNORECASE | re.MULTILINE):
+            plan["risks"].append({
+                "type": risk_pat["name"],
+                "severity": risk_pat["severity"],
+                "fix": risk_pat["fix"],
+            })
+            if risk_pat["fix"] not in plan["changes_needed"]:
+                plan["changes_needed"].append(f"[{risk_pat['name']}] {risk_pat['fix']}")
 
     return plan
 

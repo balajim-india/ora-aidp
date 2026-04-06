@@ -331,6 +331,39 @@ def safe_unpersist(df):
         pass
 
 
+def safe_read_file(filepath: str, retries: int = 3, delay: float = 1.0,
+                   mode: str = "r", encoding: str = "utf-8") -> Any:
+    """Read a file with retry for AIDP /Volumes FUSE cache inconsistency.
+
+    Reading the same /Volumes path twice in rapid succession can trigger
+    FileNotFoundError on the second read due to FUSE cache invalidation.
+    This helper retries with a short delay to work around this.
+
+    Args:
+        filepath: File to read
+        retries: Number of retry attempts
+        delay: Seconds between retries
+        mode: File open mode ('r', 'rb', etc.)
+        encoding: Text encoding (ignored for binary mode)
+
+    Returns:
+        File contents (str for text mode, bytes for binary mode)
+    """
+    kwargs = {} if "b" in mode else {"encoding": encoding}
+    for attempt in range(retries):
+        try:
+            with open(filepath, mode, **kwargs) as f:
+                return f.read()
+        except (FileNotFoundError, OSError) as e:
+            if attempt < retries - 1:
+                time.sleep(delay)
+            else:
+                raise FileNotFoundError(
+                    f"Failed to read after {retries} attempts ({delay}s each): {filepath}. "
+                    f"Last error: {e}. This may be a FUSE mount cache invalidation issue."
+                ) from e
+
+
 def _remove_path(path: str):
     """Remove a path (file or directory) using Spark's Hadoop filesystem if available,
     otherwise use os operations."""
