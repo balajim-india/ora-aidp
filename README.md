@@ -54,30 +54,104 @@ Every executed cell is recorded in a job-wide `_cell_history` list with notebook
 
 `fixup_cell(start_index, why)` lets Opus rewind to any earlier cell, replay the sequence through the full execute+verify+fix loop (with the root-cause diagnosis injected at every fix attempt), and return with clean kernel state. Useful when cell N fails because of a bug in cell K upstream — including in a different child notebook.
 
-## Quick Start
+## Getting Started
+
+### Prerequisites
 
 ```bash
-# Prerequisites
 export ANTHROPIC_API_KEY=sk-ant-...
-# OCI profile "NAVI" configured in ~/.oci/config
+# OCI credentials configured in ~/.oci/config under a named profile (e.g. "NAVI")
+```
 
-# Run a job migration (logs to stdout; pipe to file for long runs)
+### 1. Check data availability
+
+Before migrating, verify that the source notebooks' storage paths and Spark tables exist on the target AIDP cluster:
+
+```bash
+python3 scripts/check_data_availability.py \
+  --root "Users/user@company.com/path/to/job" \
+  --cluster <cluster-id> \
+  --lake-ocid  <aidp-lake-ocid> \
+  --workspace-id <workspace-uuid> \
+  --oci-profile MY_PROFILE \
+  --bucket-mapping reports/s3_to_oci_bucket_mapping.csv
+```
+
+### 2. Build a DAG manifest
+
+Scan `%run` dependencies and produce an execution-ordered manifest:
+
+```bash
+python3 scripts/build_dag.py \
+  --root "Users/user@company.com/path/to/job" \
+  --job-name "MyJob" \
+  --cluster <cluster-id> \
+  --lake-ocid  <aidp-lake-ocid> \
+  --workspace-id <workspace-uuid> \
+  --oci-profile MY_PROFILE \
+  --output reports/my_manifest.json
+```
+
+### 3. Run the migration
+
+```bash
 python3 scripts/job_migrate.py \
-  --manifest reports/sigmoid_job_manifest.json \
-  --jobs Sigmoid_Optimizer_Realtime \
+  --manifest reports/my_manifest.json \
+  --jobs MyJob \
+  --cluster <cluster-id> \
+  --aidp-base   "https://aidp.<region>.oci.oraclecloud.com/20240831" \
+  --datalake-ocid <aidp-lake-ocid> \
+  --workspace-id  <workspace-uuid> \
+  --oci-profile MY_PROFILE \
+  --output-base "/Workspace/<username>/aidp-migration-output" \
   >> /tmp/migration.log 2>&1 &
 
-# Build a DAG manifest for a new job
-python3 scripts/build_dag.py \
-  --root "Users/user@navi.com/path/to/job" \
-  --job-name "MyJob" \
-  --output reports/my_manifest.json
-
-# Check data availability before starting
-python3 scripts/check_data_availability.py \
-  --root "Users/user@navi.com/path/to/job" \
-  --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
+tail -f /tmp/migration.log
 ```
+
+All defaults are set to the original Navi AIDP environment — omit flags you don't need to override.
+
+## CLI Reference
+
+### `job_migrate.py` — main orchestrator
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--manifest` | `reports/job_manifest.json` | Execution-ordered job manifest produced by `build_dag.py` |
+| `--jobs` | *(all)* | Comma-separated list of job names to run |
+| `--cluster` | `2ff36c98-...` | AIDP cluster ID |
+| `--aidp-base` | `https://aidp.ap-mumbai-1...` | AIDP REST endpoint base URL |
+| `--datalake-ocid` | *(Navi OCID)* | AIDP data lake OCID |
+| `--workspace-id` | *(Navi UUID)* | AIDP workspace UUID |
+| `--oci-profile` | `NAVI` | OCI config profile name (`~/.oci/config`) |
+| `--output-base` | `/Workspace/sid-rao-oracle/aidp-migration-tool-output` | Workspace path for migrated notebooks and reports |
+| `--bucket-mapping` | `reports/s3_to_oci_bucket_mapping.csv` | S3→OCI bucket mapping CSV |
+| `--parallel` | `20` | Max concurrent stateless API operations |
+
+### `build_dag.py` — DAG manifest builder
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--root` | *(required)* | Workspace path, e.g. `Users/user@co.com/path/to/job` |
+| `--job-name` | *(dirname of root)* | Job name for manifest |
+| `--cluster` | `2ff36c98-...` | AIDP cluster ID |
+| `--lake-ocid` | *(Navi OCID)* | AIDP data lake OCID |
+| `--workspace-id` | *(Navi UUID)* | AIDP workspace UUID |
+| `--oci-profile` | `NAVI` | OCI config profile name |
+| `--entry` | *(all)* | Entry-point notebooks, comma-separated |
+| `--output` | stdout | Output file for manifest JSON |
+| `--graph-only` | false | Print dependency graph and exit |
+
+### `check_data_availability.py` — pre-migration data check
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--root` | *(required)* | Workspace path |
+| `--cluster` | `2ff36c98-...` | AIDP cluster ID |
+| `--lake-ocid` | *(Navi OCID)* | AIDP data lake OCID |
+| `--workspace-id` | *(Navi UUID)* | AIDP workspace UUID |
+| `--oci-profile` | `NAVI` | OCI config profile name |
+| `--bucket-mapping` | `reports/s3_to_oci_bucket_mapping.csv` | S3→OCI bucket mapping CSV |
 
 ## Key Files
 

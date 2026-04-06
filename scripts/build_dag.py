@@ -230,16 +230,26 @@ def build_manifest_entry(job_name, workspace_root, layers, deps, parameters=None
 
 
 async def main():
+    from aidp_executor import DEFAULT_LAKE_OCID, DEFAULT_WORKSPACE_ID, DEFAULT_OCI_PROFILE
     parser = argparse.ArgumentParser(description="Build DAG from notebook dependencies")
     parser.add_argument("--root", required=True, help="Workspace root path (e.g. Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime)")
     parser.add_argument("--entry", help="Entry point notebook(s), comma-separated. If omitted, includes all.")
     parser.add_argument("--job-name", help="Job name for manifest entry")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
+                        help="AIDP cluster ID (default: %(default)s)")
     parser.add_argument("--graph-only", action="store_true", help="Just print the dependency graph")
     parser.add_argument("--output", help="Output file for manifest entry (default: stdout)")
+    # AIDP environment — override these for non-Navi deployments
+    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
+                        help="AIDP data lake OCID (default: %(default)s)")
+    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID,
+                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
+                        help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()
 
-    session = AIDPSession(cluster_id=args.cluster)
+    session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
+                          cluster_id=args.cluster, oci_profile=args.oci_profile)
     await session.connect()
 
     print(f"Discovering notebooks in /Workspace/{args.root}/ ...")

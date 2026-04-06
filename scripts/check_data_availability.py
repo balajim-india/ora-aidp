@@ -191,16 +191,26 @@ print(json.dumps(results))
 
 
 async def main():
+    from aidp_executor import DEFAULT_LAKE_OCID, DEFAULT_WORKSPACE_ID, DEFAULT_OCI_PROFILE
     parser = argparse.ArgumentParser(description="Check data availability for notebooks")
     parser.add_argument("--root", required=True, help="Workspace root path")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
+                        help="AIDP cluster ID (default: %(default)s)")
     parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"))
+    # AIDP environment — override these for non-Navi deployments
+    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
+                        help="AIDP data lake OCID (default: %(default)s)")
+    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID,
+                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
+                        help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()
 
     # Load bucket mapping
     load_bucket_mapping(args.bucket_mapping)
 
-    session = AIDPSession(cluster_id=args.cluster)
+    session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
+                          cluster_id=args.cluster, oci_profile=args.oci_profile)
     await session.connect()
 
     print(f"Scanning /Workspace/{args.root}/ for data references...")

@@ -676,6 +676,11 @@ tprint(src)
         log.log(f"    [child:{child_name}] No fixes needed, keeping existing file")
         return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
+    # Safety: never write back to original workspace notebooks — only to migrated copies
+    if not child_path.startswith(MIGRATED_BASE):
+        log.log(f"    [child:{child_name}] WARNING: child_path not under MIGRATED_BASE, skipping save-back to protect original: {child_path}")
+        return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
     # Read the original notebook, replace only the fixed cells, save back
     # This preserves formatting for unfixed cells
     try:
@@ -1838,12 +1843,45 @@ with builtins.open('{job_report_path}', 'wb') as f:
 async def main():
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
+                        help="AIDP cluster ID (default: %(default)s)")
     parser.add_argument("--jobs", help="Comma-separated job names to process (default: all)")
     parser.add_argument("--manifest", default=os.path.join(PROJECT_DIR, "reports", "job_manifest.json"))
     parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"),
                         help="Path to S3-to-OCI bucket mapping CSV (columns: s3_bucket,oci_bucket,oci_namespace)")
+    # AIDP environment — override these for non-Navi deployments
+    parser.add_argument("--aidp-base", default=AIDP_BASE,
+                        help="AIDP REST endpoint base URL (default: %(default)s)")
+    parser.add_argument("--datalake-ocid", default=DATALAKE_OCID,
+                        help="AIDP data lake OCID (default: %(default)s)")
+    parser.add_argument("--workspace-id", default=WORKSPACE_ID,
+                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--oci-profile", default=OCI_PROFILE,
+                        help="OCI config profile name in ~/.oci/config (default: %(default)s)")
+    parser.add_argument("--output-base", default=OUTPUT_BASE,
+                        help="Workspace path for migrated notebooks and reports (default: %(default)s)")
     args = parser.parse_args()
+
+    # Apply environment config — must happen before any code uses these globals
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER
+    AIDP_BASE       = args.aidp_base
+    DATALAKE_OCID   = args.datalake_ocid
+    WORKSPACE_ID    = args.workspace_id
+    OCI_PROFILE     = args.oci_profile
+    OUTPUT_BASE     = args.output_base
+    DOWNLOAD_META_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
+                         f"/actions/downloadFileMeta")
+    _SIGNER = None  # reset so signer() picks up new OCI_PROFILE
+    # Propagate into agent_migrate (separate module with its own copies)
+    import agent_migrate as _am
+    _am.AIDP_BASE     = AIDP_BASE
+    _am.DATALAKE_OCID = DATALAKE_OCID
+    _am.WORKSPACE_ID  = WORKSPACE_ID
+    _am.OCI_PROFILE   = OCI_PROFILE
+    _am.DOWNLOAD_META_URL = DOWNLOAD_META_URL
+    _am.UPLOAD_FOLDER_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
+                              f"/objects")
+    _am.SIGNER = None  # reset cached signer
 
     # Load bucket mapping
     from context_tools import load_bucket_mapping

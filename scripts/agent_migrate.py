@@ -1672,11 +1672,33 @@ async def run_batch(notebooks: List[str], cluster_id: str, parallel: int):
 async def main():
     parser = argparse.ArgumentParser(description="Agent Migration Pipeline")
     parser.add_argument("--parallel", type=int, default=20)
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
+                        help="AIDP cluster ID (default: %(default)s)")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int, default=None)
     parser.add_argument("--notebook", help="Single notebook path")
+    # AIDP environment — override these for non-Navi deployments
+    parser.add_argument("--aidp-base", default=AIDP_BASE,
+                        help="AIDP REST endpoint base URL (default: %(default)s)")
+    parser.add_argument("--datalake-ocid", default=DATALAKE_OCID,
+                        help="AIDP data lake OCID (default: %(default)s)")
+    parser.add_argument("--workspace-id", default=WORKSPACE_ID,
+                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--oci-profile", default=OCI_PROFILE,
+                        help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()
+
+    # Apply environment config — must happen before any code uses these globals
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, DOWNLOAD_META_URL, UPLOAD_FOLDER_URL, SIGNER
+    AIDP_BASE       = args.aidp_base
+    DATALAKE_OCID   = args.datalake_ocid
+    WORKSPACE_ID    = args.workspace_id
+    OCI_PROFILE     = args.oci_profile
+    DOWNLOAD_META_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
+                         f"/actions/downloadFileMeta")
+    UPLOAD_FOLDER_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
+                         f"/objects")
+    SIGNER = None  # reset so signer() picks up new OCI_PROFILE
 
     if args.notebook:
         session = AIDPSession(cluster_id=args.cluster)
