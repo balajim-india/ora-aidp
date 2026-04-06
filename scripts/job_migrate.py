@@ -328,12 +328,36 @@ Rules:
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.1):
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.2):
 - Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
 - Replace pandas df.to_csv() with safe_pandas_to_csv()
 - These handle AIDP /Volumes FUSE write-then-read consistency automatically
+
+CRITICAL - STALE SPARK LAZY EVAL (cell_plan fuse_risks type=stale_lazy_eval):
+Spark lazy evaluation problem — if the cell plan flags a stale_lazy_eval risk, you MUST inject
+safe_materialize() before the write. The pattern:
+  Cell A:  df = spark.read.parquet("oci://bucket/path/")   <- captures file list lazily
+  Cell B:  other.write.mode("overwrite").parquet("oci://bucket/path/")  <- overwrites source
+  Cell C:  df.write.mode("overwrite")...  <- STALE plan — df still has file list from Cell A -> BOOM
+
+Spark records the file list at read() time but reads actual bytes at write() time.
+If anything overwrites the source between those two points, the plan is stale.
+
+Fix — inject safe_materialize() before any write on the flagged DataFrame:
+  from aidp_compat import safe_materialize, safe_unpersist
+  df = safe_materialize(df)              # forces actual read NOW, breaks stale plan
+  df.write.mode("overwrite").format("parquet").saveAsTable("schema.table")
+  safe_unpersist(df)                     # release memory
+
+For large DataFrames (>cluster memory), use checkpoint instead:
+  df = safe_materialize(df, large=True, checkpoint_dir="/Volumes/default/default/checkpoints/")
+  df.write.mode("overwrite").format("parquet").saveAsTable("schema.table")
+
+Use cache()+count() (safe_materialize default) for medium DataFrames that fit in memory.
+Use checkpoint (large=True) for large DataFrames or complex multi-stage lineages.
+Always call safe_unpersist(df) after the write to release cluster memory.
 
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs

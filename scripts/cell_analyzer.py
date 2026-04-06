@@ -16,7 +16,8 @@ Each cell gets:
 import json
 import re
 import os
-from typing import List, Dict, Optional, Any
+from collections import defaultdict
+from typing import List, Dict, Optional, Any, Tuple
 
 # FUSE risk patterns to detect
 FUSE_PATTERNS = [
@@ -63,6 +64,176 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"requests\.post.*slack|send_slack|slack_webhook", "action": "Skip (Slack notification)"},
     {"pattern": r"display\s*\(", "action": "Use display() from aidp_compat"},
 ]
+
+
+# ─── Stale Lazy Eval Detection ────────────────────────────────────────────────
+#
+# Spark lazy evaluation problem:
+#   Cell A: df = spark.read.parquet("oci://bucket/path/")   <- captures file list lazily
+#   Cell B: other.write.mode("overwrite").parquet("oci://bucket/path/")  <- overwrites source
+#   Cell C: df.write.mode("overwrite")...  <- BOOM: df still has stale file list from Cell A
+#
+# Spark's execution plan is lazily evaluated — it records the file list at read() time
+# but only reads actual bytes at write() time. Any overwrite between those two points
+# produces a stale plan, causing AnalysisException or silent wrong-data writes.
+#
+# Fix: inject safe_materialize(df) before the write in Cell C.
+
+# Detect: var = spark.read.FORMAT("path") or spark.read.option(...).FORMAT("path")
+_SPARK_READ_RE = re.compile(
+    r'(\w+)\s*=\s*(?:[\w.]+\.)?spark\s*\.read'
+    r'(?:\s*\.\s*\w+\s*\([^)]*\))*'        # chained options/format calls
+    r'\s*\.\s*(?:parquet|csv|orc|json|text|load)\s*\(\s*["\']([^"\']+)["\']',
+    re.DOTALL,
+)
+
+# Detect: var = spark.table("schema.table")
+_SPARK_TABLE_RE = re.compile(
+    r'(\w+)\s*=\s*(?:[\w.]+\.)?spark\s*\.table\s*\(\s*["\']([^"\']+)["\']'
+)
+
+# Detect overwrite paths: .write[.opt...].mode("overwrite")[.opt...].FORMAT("path")
+# Handles both orderings: .write.mode("overwrite").parquet("p") and
+#                          .write.format("parquet").mode("overwrite").save("p")
+_WRITE_OVERWRITE_PATH_RE = re.compile(
+    r'\.write'
+    r'(?:\s*\.\s*\w+\s*\([^)]*\))*'        # chained before mode
+    r'\s*\.\s*mode\s*\(\s*["\']overwrite["\']\s*\)'
+    r'(?:\s*\.\s*\w+\s*\([^)]*\))*'        # chained after mode
+    r'\s*\.\s*(?:parquet|csv|orc|json|save)\s*\(\s*["\']([^"\']+)["\']',
+    re.DOTALL,
+)
+
+# Detect overwrite tables: .write[.opt...].mode("overwrite")[.opt...].saveAsTable("t")
+_WRITE_OVERWRITE_TABLE_RE = re.compile(
+    r'\.write'
+    r'(?:\s*\.\s*\w+\s*\([^)]*\))*'
+    r'\s*\.\s*mode\s*\(\s*["\']overwrite["\']\s*\)'
+    r'(?:\s*\.\s*\w+\s*\([^)]*\))*'
+    r'\s*\.\s*saveAsTable\s*\(\s*["\']([^"\']+)["\']',
+    re.DOTALL,
+)
+
+
+def _normalize_path(path: str) -> str:
+    """Normalize a storage path for comparison (strip trailing slash)."""
+    return path.rstrip("/").strip()
+
+
+def _extract_df_reads(cell_source: str) -> List[Tuple[str, str]]:
+    """Extract (df_variable_name, source_path) from spark.read.* calls in a cell.
+
+    Returns list of (var_name, normalized_path) pairs.
+    """
+    results = []
+    for m in _SPARK_READ_RE.finditer(cell_source):
+        var, path = m.group(1), _normalize_path(m.group(2))
+        if var and path:
+            results.append((var, path))
+    for m in _SPARK_TABLE_RE.finditer(cell_source):
+        var, table = m.group(1), m.group(2).strip()
+        if var and table:
+            results.append((var, table))
+    return results
+
+
+def _extract_overwrite_targets(cell_source: str) -> List[str]:
+    """Extract paths/tables that are written with mode='overwrite' in a cell."""
+    targets = []
+    for m in _WRITE_OVERWRITE_PATH_RE.finditer(cell_source):
+        targets.append(_normalize_path(m.group(1)))
+    for m in _WRITE_OVERWRITE_TABLE_RE.finditer(cell_source):
+        targets.append(m.group(1).strip())
+    return targets
+
+
+def detect_stale_lazy_eval_risks(all_sources: List[str]) -> Dict[int, List[dict]]:
+    """Detect cross-cell stale Spark lazy evaluation risks across all notebook cells.
+
+    Scans all cells in order to find the three-cell pattern:
+      Cell A (read_cell):       df = spark.read.parquet("oci://bucket/path/")
+      Cell B (overwrite_cell):  other.write.mode("overwrite").parquet("oci://bucket/path/")
+      Cell C (consume_cell):    df.write...  <- stale plan, will fail or write wrong data
+
+    Returns:
+        dict mapping consume_cell_index -> list of stale_lazy_eval risk dicts.
+        Each risk dict describes the DataFrame, source path, and which cells are involved.
+    """
+    # Phase 1: per-cell reads and writes
+    cell_reads: Dict[int, List[Tuple[str, str]]] = {}   # cell_idx -> [(var, path)]
+    cell_writes: Dict[int, List[str]] = {}               # cell_idx -> [path]
+
+    for i, source in enumerate(all_sources):
+        if source.strip():
+            reads = _extract_df_reads(source)
+            if reads:
+                cell_reads[i] = reads
+            writes = _extract_overwrite_targets(source)
+            if writes:
+                cell_writes[i] = writes
+
+    # Phase 2: build path -> [(cell_idx, df_var)] index for all reads
+    path_to_readers: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    for cell_idx, reads in cell_reads.items():
+        for df_var, path in reads:
+            path_to_readers[path].append((cell_idx, df_var))
+
+    # Phase 3: for each overwrite, find earlier reads from the same path,
+    # then find later cells that use that DataFrame variable in a write.
+    risks: Dict[int, List[dict]] = defaultdict(list)
+
+    for write_cell_idx, write_paths in cell_writes.items():
+        for write_path in write_paths:
+            for (read_cell_idx, df_var) in path_to_readers.get(write_path, []):
+                if read_cell_idx >= write_cell_idx:
+                    continue  # read is after the overwrite — not a stale plan issue
+
+                # Find cells after the overwrite that use df_var in a write operation.
+                # Stop scanning if df_var is reassigned from a new source (breaks stale plan).
+                df_var_re = re.compile(rf'\b{re.escape(df_var)}\b')
+                reassign_re = re.compile(
+                    rf'^[ \t]*{re.escape(df_var)}\s*='
+                    rf'(?!\s*{re.escape(df_var)}\b)',  # exclude df = df.xxx transforms
+                    re.MULTILINE,
+                )
+                for consume_cell_idx, source in enumerate(all_sources):
+                    if consume_cell_idx <= write_cell_idx:
+                        continue
+                    # If df_var is reassigned from a different source in this cell,
+                    # the stale plan is broken — stop looking further.
+                    if reassign_re.search(source):
+                        break
+                    if not df_var_re.search(source):
+                        continue
+                    # Only flag if this cell also does a write (otherwise it's a read-only use)
+                    if not re.search(r'\.write\b', source):
+                        continue
+                    # Avoid duplicate risks for the same (df_var, path) pair
+                    already = any(
+                        r["dataframe"] == df_var and r["read_path"] == write_path
+                        for r in risks[consume_cell_idx]
+                    )
+                    if already:
+                        continue
+
+                    risks[consume_cell_idx].append({
+                        "type": "stale_lazy_eval",
+                        "severity": "HIGH",
+                        "dataframe": df_var,
+                        "read_path": write_path,
+                        "read_cell": read_cell_idx,
+                        "overwritten_by_cell": write_cell_idx,
+                        "fix": (
+                            f"Materialize '{df_var}' before write — source path was "
+                            f"overwritten in cell {write_cell_idx}. "
+                            f"Inject: from aidp_compat import safe_materialize, safe_unpersist; "
+                            f"{df_var} = safe_materialize({df_var}); "
+                            f"<your write here>; "
+                            f"safe_unpersist({df_var})"
+                        ),
+                    })
+
+    return dict(risks)
 
 
 def analyze_cell_static(cell_index: int, cell_source: str,
@@ -234,6 +405,23 @@ async def analyze_notebook_cells(
 
         plan = analyze_cell_static(i, source, all_sources, plans)
         plans.append(plan)
+
+    # Phase 1b: Cross-cell stale lazy eval detection
+    # Must run after all plans are built so we have all_sources in scope.
+    stale_risks = detect_stale_lazy_eval_risks(all_sources)
+    if stale_risks:
+        _log(f"Stale lazy eval scan: {sum(len(v) for v in stale_risks.values())} risk(s) across {len(stale_risks)} cell(s)")
+    for cell_idx, risks in stale_risks.items():
+        if cell_idx < len(plans):
+            for risk in risks:
+                plans[cell_idx]["fuse_risks"].append(risk)
+                fix_msg = (
+                    f"[stale_lazy_eval] '{risk['dataframe']}' read in cell {risk['read_cell']}, "
+                    f"source overwritten in cell {risk['overwritten_by_cell']} — "
+                    f"inject safe_materialize({risk['dataframe']}) before write"
+                )
+                if fix_msg not in plans[cell_idx]["changes_needed"]:
+                    plans[cell_idx]["changes_needed"].append(fix_msg)
 
     # Phase 2: Verify storage paths on cluster (batch)
     all_paths = set()

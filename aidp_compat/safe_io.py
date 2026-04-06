@@ -259,6 +259,78 @@ def safe_pandas_to_csv(df_pandas, filepath: str, delay: float = FUSE_WRITE_DELAY
     return filepath
 
 
+def safe_materialize(df, large: bool = False, checkpoint_dir: Optional[str] = None):
+    """Force Spark lazy evaluation plan materialization before a write operation.
+
+    Solves the classic stale lazy eval problem:
+        df = spark.read.parquet("oci://bucket/path/")   # captures file list lazily
+        other_df.write.mode("overwrite").parquet("oci://bucket/path/")  # overwrites source
+        df.write.mode("overwrite")...                   # BOOM — df still has stale file list
+
+    Spark's execution plan is lazily evaluated: it captures the file list at read() time
+    but only reads actual data at write() time. If the source files are overwritten between
+    those two points, the plan is stale and the job will fail with AnalysisException or
+    silently write wrong data.
+
+    Usage:
+        from aidp_compat import safe_materialize
+
+        # Before writing a DataFrame whose source may have been overwritten upstream:
+        df = safe_materialize(df)
+        df.write.mode("overwrite").format("parquet").saveAsTable("schema.table")
+
+        # For large DataFrames (>memory), use checkpoint to spill to disk:
+        df = safe_materialize(df, large=True, checkpoint_dir="/Volumes/default/default/checkpoints/")
+        df.write.mode("overwrite").format("parquet").saveAsTable("schema.table")
+
+    Args:
+        df: Spark DataFrame with a potentially stale execution plan
+        large: If True, uses checkpoint() instead of cache() — writes to disk,
+               breaks lineage entirely, safe for DataFrames that don't fit in memory
+        checkpoint_dir: Required when large=True. Path for checkpoint storage
+                        (e.g. "/Volumes/default/default/dbfs/checkpoints/")
+
+    Returns:
+        Materialized DataFrame (use the returned reference, not the original)
+    """
+    if large:
+        if not checkpoint_dir:
+            raise ValueError(
+                "checkpoint_dir is required when large=True. "
+                "Use a /Volumes path, e.g. '/Volumes/default/default/checkpoints/'"
+            )
+        from pyspark.sql import SparkSession
+        spark = SparkSession.getActiveSession()
+        if spark is None:
+            raise RuntimeError(
+                "No active SparkSession — cannot set checkpoint directory. "
+                "Call safe_materialize() from within a running Spark job."
+            )
+        spark.sparkContext.setCheckpointDir(checkpoint_dir)
+        return df.checkpoint()
+    else:
+        df = df.cache()
+        df.count()  # Forces actual read NOW — materializes into memory/disk
+        return df
+
+
+def safe_unpersist(df):
+    """Unpersist a cached DataFrame after its write is complete.
+
+    Call after safe_materialize() + write() to release cluster memory:
+        df = safe_materialize(df)
+        df.write.mode("overwrite").format("parquet").saveAsTable("schema.table")
+        safe_unpersist(df)
+
+    Args:
+        df: DataFrame previously passed to safe_materialize()
+    """
+    try:
+        df.unpersist()
+    except Exception:
+        pass
+
+
 def _remove_path(path: str):
     """Remove a path (file or directory) using Spark's Hadoop filesystem if available,
     otherwise use os operations."""

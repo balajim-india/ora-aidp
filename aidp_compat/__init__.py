@@ -28,12 +28,13 @@ from aidp_compat.safe_io import (
     safe_pickle_dump, safe_pickle_load,
     safe_write_parquet, safe_save_as_table,
     safe_read_modify_write_parquet, safe_pandas_to_csv,
+    safe_materialize, safe_unpersist,
 )
 
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 __all__ = [
     "dbutils",
     "DBUtils",
@@ -48,4 +49,6 @@ __all__ = [
     "safe_save_as_table",
     "safe_read_modify_write_parquet",
     "safe_pandas_to_csv",
+    "safe_materialize",
+    "safe_unpersist",
 ]
