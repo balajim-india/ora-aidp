@@ -1857,6 +1857,7 @@ with builtins.open('{job_report_path}', 'wb') as f:
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
@@ -1882,7 +1883,6 @@ async def main():
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK
     AIDP_BASE       = args.aidp_base
     DATALAKE_OCID   = args.datalake_ocid
     WORKSPACE_ID    = args.workspace_id
