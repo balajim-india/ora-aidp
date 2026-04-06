@@ -10,10 +10,12 @@ AIDP Databricks Migration Toolkit — automated migration of Databricks notebook
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
 
-# Run a job (uses reports/sigmoid_job_manifest.json or --manifest)
-python3 scripts/job_migrate.py \
-  --manifest reports/sigmoid_job_manifest.json \
-  --jobs Sigmoid_Optimizer_Realtime
+# Run a job (caffeinate prevents macOS sleep, -u unbuffers output, logs to /tmp/sigmoid.log)
+./run_migration.sh --jobs Sigmoid_Optimizer_Realtime
+
+# Resume from a specific task (after interruption)
+./run_migration.sh --jobs Sigmoid_Optimizer_Realtime \
+  --start-task Campaign_Ratio_Estimation_scratched_V2_Early
 
 # Build a DAG manifest for a new job
 python3 scripts/build_dag.py \
@@ -27,7 +29,7 @@ python3 scripts/check_data_availability.py \
   --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
 
 # Tail a running migration
-tail -f /tmp/sigmoid_run.log
+tail -f /tmp/sigmoid.log
 ```
 
 ---
@@ -173,7 +175,7 @@ All prompts include the `=== JOB EXECUTION HISTORY ===` block (prepended by `cal
 
 ```bash
 # Watch live output
-tail -f /tmp/sigmoid_run.log
+tail -f /tmp/sigmoid.log
 
 # Check if process is alive
 ps aux | grep job_migrate
