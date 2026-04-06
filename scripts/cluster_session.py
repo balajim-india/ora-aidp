@@ -128,11 +128,13 @@ class ClusterSession:
         self._running = False
         self._recycle_count = 0
         self._last_recycle = 0
+        self._kwargs: dict = {}              # saved kwargs for fresh session creation
         self._initialized = True
 
     async def connect(self, cluster_id: str, **kwargs):
         """Initialize the session and pool. Call once at startup."""
         self._cluster_id = cluster_id
+        self._kwargs = kwargs               # save for fresh session recreation
         self._session = AIDPSession(cluster_id=cluster_id, **kwargs)
         await self._session.connect()
         self._running = True
@@ -304,45 +306,82 @@ with builtins.open('{remote_path}', 'r') as f:
                 await self._do_recycle_async()
 
     async def _do_recycle_async(self):
-        """Reconnect the WebSocket to the existing session. Preserves kernel state.
+        """Reconnect WS to existing session (preserves kernel state), or create fresh session.
 
-        Acquires asyncio.Lock — blocks execute() calls during reconnect.
-        Does NOT delete the session or create a new one — the REPL state
-        (variables, imports) is preserved in the kernel.
-        Only falls back to a fresh session if the kernel is truly dead.
+        After reconnecting, runs a quick execution test to verify the kernel is actually
+        free to accept new requests. A kernel can be WS-alive but execution-hung (e.g.
+        it's still processing a previous long-running request). In that case, deletes the
+        session and creates a completely new one.
         """
         async with self._lock:
             self._recycle_count += 1
             sid = self._session.session_id if self._session else "none"
             print(f"[cluster] Reconnecting WS #{self._recycle_count} (session {sid})...")
 
-            # Try to reconnect WebSocket to the same kernel (preserves REPL state)
+            # Step 1: Try to reconnect WebSocket to the same kernel
+            ws_reconnected = False
             for attempt in range(2):
                 try:
                     await self._session.reconnect_ws()
                     self._last_recycle = time.time()
                     print(f"[cluster] WS reconnected! Session: {self._session.session_id}")
-                    return
+                    ws_reconnected = True
+                    break
                 except Exception as e:
                     print(f"[cluster] WS reconnect attempt {attempt + 1} failed: {e}")
                     if attempt == 0:
                         await asyncio.sleep(5)
 
-            # Kernel is truly dead — create fresh session (state will be lost)
-            print(f"[cluster] Kernel dead — creating fresh session (state lost)...")
-            for attempt in range(2):
-                try:
-                    self._session = AIDPSession(cluster_id=self._cluster_id,
-                                                session_name="aidp_executor_session")
-                    await self._session.connect()
-                    self._last_recycle = time.time()
-                    print(f"[cluster] Fresh session: {self._session.session_id}")
-                    return
-                except Exception as e:
-                    print(f"[cluster] Fresh session attempt {attempt + 1} failed: {e}")
-                    if attempt == 0:
-                        await asyncio.sleep(5)
-            print(f"[cluster] All recovery attempts failed — session may be unavailable")
+            if not ws_reconnected:
+                # WS reconnect failed entirely — kernel truly dead
+                await self._do_fresh_session("WS reconnect failed")
+                return
+
+            # Step 2: Verify kernel is free to execute — not just WS-alive.
+            # A kernel responds to kernel_info_request (WS-level) even while busy
+            # executing a previous request, so reconnect_ws() can "succeed" while
+            # the kernel is actually hung. Run a real execute to confirm it's free.
+            print(f"[cluster] Verifying kernel can execute...")
+            test = await self._session._execute_locked(
+                "print('alive')", timeout=20, first_byte_timeout=15)
+            if test.get("status") == "ok":
+                print(f"[cluster] Kernel execution verified.")
+                return
+
+            # Kernel is WS-alive but execution-hung — delete it and start fresh
+            ename = ""
+            for o in test.get("outputs", []):
+                ename = o.get("ename", "")
+                break
+            print(f"[cluster] Kernel hung after reconnect ({ename}) — creating fresh session...")
+            await self._do_fresh_session("kernel execution-hung after WS reconnect")
+
+    async def _do_fresh_session(self, reason: str = ""):
+        """Delete the current session and create a brand-new kernel.
+
+        IMPORTANT: Caller must hold self._lock.
+        All kernel state (variables, imports, DataFrames) is lost.
+        """
+        old_sid = self._session.session_id if self._session else "none"
+        print(f"[cluster] Fresh session (reason: {reason}, deleting {old_sid})...")
+        try:
+            await self._session.close()
+        except Exception as e:
+            print(f"[cluster] Error closing old session: {e}")
+
+        for attempt in range(3):
+            try:
+                self._session = AIDPSession(cluster_id=self._cluster_id,
+                                            **self._kwargs)
+                await self._session.connect()
+                self._last_recycle = time.time()
+                print(f"[cluster] Fresh session ready: {self._session.session_id}")
+                return
+            except Exception as e:
+                print(f"[cluster] Fresh session attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(5)
+        print(f"[cluster] All fresh session attempts failed — cluster may be unavailable")
 
     @property
     def session_id(self):
