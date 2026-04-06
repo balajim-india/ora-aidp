@@ -1670,6 +1670,7 @@ async def run_batch(notebooks: List[str], cluster_id: str, parallel: int):
 
 
 async def main():
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, DOWNLOAD_META_URL, UPLOAD_FOLDER_URL, SIGNER
     parser = argparse.ArgumentParser(description="Agent Migration Pipeline")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
@@ -1689,7 +1690,6 @@ async def main():
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, DOWNLOAD_META_URL, UPLOAD_FOLDER_URL, SIGNER
     AIDP_BASE       = args.aidp_base
     DATALAKE_OCID   = args.datalake_ocid
     WORKSPACE_ID    = args.workspace_id
