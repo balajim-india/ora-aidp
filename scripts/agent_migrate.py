@@ -343,7 +343,7 @@ CRITICAL - CODE QUALITY:
 - No try/except that silently swallows errors without logging
 - Every fix must be complete and production-ready
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.0):
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.1):
 - For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
 - For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)

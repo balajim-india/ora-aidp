@@ -88,18 +88,25 @@ def download_notebook(path: str) -> Optional[bytes]:
     for attempt_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
         try:
             headers = {"Content-Type": "application/json", "path": attempt_path, "type": "NOTEBOOK"}
-            resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="")
+            resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="",
+                                      timeout=30)
             if resp.status_code != 200:
                 continue
             par_url = resp.json().get("parUrl")
             if not par_url:
                 continue
-            resp = http_requests.get(par_url)
+            resp = http_requests.get(par_url, timeout=30)
             if resp.status_code == 200 and len(resp.content) > 10:
                 return resp.content
         except Exception:
             continue
     return None
+
+
+async def download_notebook_async(path: str) -> Optional[bytes]:
+    """Non-blocking wrapper: runs download_notebook in a thread pool."""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, download_notebook, path)
 
 
 # ─── Claude API ───────────────────────────────────────────────────────
@@ -321,7 +328,7 @@ Rules:
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.0):
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.1):
 - Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
@@ -410,9 +417,9 @@ if os.path.exists(path):
     with open(path) as f:
         nb = json.load(f)
     code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
-    tprint(json.dumps({{'count': len(code_cells), 'indices': code_cells}}))
+    print(json.dumps({{'count': len(code_cells), 'indices': code_cells}}))
 else:
-    tprint(json.dumps({{'error': 'not_found'}}))
+    print(json.dumps({{'error': 'not_found'}}))
 """, timeout=30)
     count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
 
@@ -427,7 +434,7 @@ else:
         nb_rel = child_path.replace("/Workspace/", "")
         if MIGRATED_BASE.startswith("/Workspace"):
             nb_rel = child_path.replace(MIGRATED_BASE + "/", "")
-        content = download_notebook(nb_rel)
+        content = await download_notebook_async(nb_rel)
         if content:
             try:
                 nb = json.loads(content)
@@ -451,7 +458,7 @@ import json
 with open('{safe_path}') as f:
     nb = json.load(f)
 src = ''.join(nb['cells'][{idx}].get('source', []))
-tprint(src)
+print(src)
 """, timeout=30)
             cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
             if cell_src.strip():
@@ -729,7 +736,7 @@ for cell in nb.get('cells', []):
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with builtins.open(path, 'w') as f:
     json.dump(nb, f, indent=1)
-tprint(f'Saved {{code_idx}} cells')
+print(f'Saved {{code_idx}} cells')
 """, timeout=60)
         log.log(f"    [child:{child_name}] Saved {cells_fixed} fixed cells back to: {child_path}")
     except Exception as e:

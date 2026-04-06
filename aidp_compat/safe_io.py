@@ -48,7 +48,13 @@ def safe_pickle_dump(obj: Any, filepath: str, delay: float = FUSE_WRITE_DELAY) -
             f.flush()
             os.fsync(f.fileno())
 
-        # Rename (atomic on same filesystem)
+        # Delete existing file first — FUSE /Volumes can't atomically replace
+        if os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
+        # Rename into place
         shutil.move(tmp_path, filepath)
     except Exception:
         # Cleanup temp on failure
@@ -80,13 +86,13 @@ def safe_pickle_load(filepath: str, retries: int = 3, delay: float = FUSE_WRITE_
         try:
             with open(filepath, "rb") as f:
                 return pickle.load(f)
-        except (FileNotFoundError, EOFError) as e:
+        except (FileNotFoundError, EOFError, PermissionError, OSError) as e:
             if attempt < retries - 1:
                 time.sleep(delay)
             else:
                 raise FileNotFoundError(
-                    f"File not found after {retries} attempts ({delay}s each): {filepath}. "
-                    f"This may be a FUSE mount consistency issue."
+                    f"Failed to load after {retries} attempts ({delay}s each): {filepath}. "
+                    f"Last error: {e}. This may be a FUSE mount consistency issue."
                 ) from e
 
 

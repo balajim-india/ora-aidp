@@ -33,7 +33,7 @@ from aidp_compat.safe_io import (
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __all__ = [
     "dbutils",
     "DBUtils",
