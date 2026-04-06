@@ -281,7 +281,7 @@ with builtins.open('{remote_path}', 'r') as f:
                 try:
                     async with self._lock:
                         result = await self._session._execute_locked(
-                            "print('pong')", timeout=10, first_byte_timeout=8)
+                            "print('pong')", timeout=30, first_byte_timeout=25)
                     if result.get("status") != "ok":
                         print(f"[cluster] Health ping failed ({result.get('status')}), recycling...")
                         needs_recycle = True
@@ -301,60 +301,45 @@ with builtins.open('{remote_path}', 'r') as f:
                 await self._do_recycle_async()
 
     async def _do_recycle_async(self):
-        """Tear down and recreate the main executor session.
+        """Reconnect the WebSocket to the existing session. Preserves kernel state.
 
-        Acquires asyncio.Lock — blocks execute() calls during recycle.
-        Pool sessions are independent and not recycled here.
+        Acquires asyncio.Lock — blocks execute() calls during reconnect.
+        Does NOT delete the session or create a new one — the REPL state
+        (variables, imports) is preserved in the kernel.
+        Only falls back to a fresh session if the kernel is truly dead.
         """
         async with self._lock:
             self._recycle_count += 1
-            old_id = self._session.session_id if self._session else "none"
-            print(f"[cluster] Recycling session #{self._recycle_count} (was {old_id})...")
+            sid = self._session.session_id if self._session else "none"
+            print(f"[cluster] Reconnecting WS #{self._recycle_count} (session {sid})...")
 
-            # Tear down old session
-            if self._session:
-                self._session._running = False
-                self._session._ws_alive = False
-                if self._session.ws:
-                    try:
-                        self._session.ws.close()
-                    except Exception:
-                        pass
-                # REST delete in executor (blocking HTTP)
-                if self._session.session_id and self._session.signer:
-                    old_session = self._session
-                    loop = asyncio.get_event_loop()
-                    await loop.run_in_executor(None, self._delete_session_rest, old_session)
+            # Try to reconnect WebSocket to the same kernel (preserves REPL state)
+            for attempt in range(2):
+                try:
+                    await self._session.reconnect_ws()
+                    self._last_recycle = time.time()
+                    print(f"[cluster] WS reconnected! Session: {self._session.session_id}")
+                    return
+                except Exception as e:
+                    print(f"[cluster] WS reconnect attempt {attempt + 1} failed: {e}")
+                    if attempt == 0:
+                        await asyncio.sleep(5)
 
-            await asyncio.sleep(2)
-
-            # Create new session
+            # Kernel is truly dead — create fresh session (state will be lost)
+            print(f"[cluster] Kernel dead — creating fresh session (state lost)...")
             for attempt in range(2):
                 try:
                     self._session = AIDPSession(cluster_id=self._cluster_id,
                                                 session_name="aidp_executor_session")
                     await self._session.connect()
                     self._last_recycle = time.time()
-                    print(f"[cluster] Recycled! New session: {self._session.session_id}")
+                    print(f"[cluster] Fresh session: {self._session.session_id}")
                     return
                 except Exception as e:
-                    print(f"[cluster] Recycle attempt {attempt + 1} failed: {e}")
+                    print(f"[cluster] Fresh session attempt {attempt + 1} failed: {e}")
                     if attempt == 0:
                         await asyncio.sleep(5)
-            print(f"[cluster] All recycle attempts failed — session may be unavailable")
-
-    @staticmethod
-    def _delete_session_rest(session: AIDPSession):
-        """Synchronous REST DELETE for old session. Runs in executor thread."""
-        import requests
-        try:
-            url = (
-                f"{session.aidp_endpoint}/20240831/dataLakes/{session.lake_ocid}"
-                f"/workspaces/{session.workspace_id}/notebook/api/sessions/{session.session_id}"
-            )
-            requests.delete(url, auth=session.signer, timeout=10)
-        except Exception:
-            pass
+            print(f"[cluster] All recovery attempts failed — session may be unavailable")
 
     @property
     def session_id(self):

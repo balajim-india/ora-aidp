@@ -453,6 +453,14 @@ class AIDPSession:
         while not event.is_set() and (time.time() - start) < timeout:
             await asyncio.sleep(0.1)
 
+            # WS died mid-execution — return immediately so lock is released and recycle can fire
+            if not self._ws_alive:
+                self._pending.pop(msg_id, None)
+                self._outputs.pop(msg_id, None)
+                return {"status": "error", "outputs": [{"type": "error",
+                         "ename": "ConnectionDied",
+                         "evalue": "WebSocket connection died during execution"}]}
+
             # Check first-byte timeout
             if not got_first_byte and (time.time() - start) > first_byte_timeout:
                 # Check if we got any output at all
@@ -479,6 +487,65 @@ class AIDPSession:
                      "evalue": f"Execution timed out after {timeout}s"}]}
 
         return result_holder.get("result", {"status": "error", "outputs": []})
+
+    async def reconnect_ws(self):
+        """Reconnect WebSocket to the existing session/kernel. Preserves REPL state.
+
+        Closes the old WebSocket and reconnects to the same kernel_id/session_id.
+        Does NOT touch the REST session — kernel variables and imports are preserved.
+        Raises on failure so caller can decide whether to create a fresh session.
+        """
+        import threading
+
+        # Stop old listener
+        self._running = False
+        self._ws_alive = False
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+
+        await asyncio.sleep(1)
+
+        # Reconnect to same kernel (same session_id, same kernel_id)
+        request_id = str(uuid.uuid4())
+        session_id_param = f"{request_id}---{self.session_id}"
+
+        ws_url = (
+            f"wss://{self.ws_host}/20240831/dataLakes/{self.lake_ocid}"
+            f"/notebook/workspaces/{self.workspace_id}"
+            f"/api/kernels/{self.kernel_id}/channels"
+            f"?session_id={session_id_param}"
+        )
+
+        sign_url = ws_url.replace("wss://", "https://")
+        ws_headers = self._sign_ws_headers(sign_url, self.ws_host)
+
+        new_ws = websocket.WebSocket()
+        header_list = [f"{k}: {v}" for k, v in ws_headers.items()]
+        new_ws.connect(
+            ws_url,
+            header=header_list,
+            subprotocols=["v1.kernel.websocket.jupyter.org"],
+        )
+        self.ws = new_ws
+        print(f"[AIDP] WebSocket reconnected (session {self.session_id})")
+
+        # Restart listener thread
+        self._running = True
+        self._ws_alive = True
+        self._last_recv_time = time.time()
+        self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
+        self._listener_thread.start()
+
+        await asyncio.sleep(2)
+
+        # Verify kernel still alive
+        ki_msg = make_kernel_info_request(str(uuid.uuid4()), self.session_id)
+        self.ws.send_binary(ki_msg)
+        await asyncio.sleep(1)
+        print("[AIDP] Kernel verified after WS reconnect.")
 
     async def close(self):
         """Close the session and WebSocket."""

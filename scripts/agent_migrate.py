@@ -153,6 +153,59 @@ def claude():
     return CLIENT
 
 
+# ─── fixup_cell Feature State ─────────────────────────────────────────────────
+
+_cell_history: list = []          # job-wide flat list, cleared per job
+_current_cell_notes: list = []    # notes for the current cell being processed
+_replay_cell_fn = None            # registered from job_migrate.py (avoids circular import)
+
+
+def register_replay_fn(fn):
+    global _replay_cell_fn
+    _replay_cell_fn = fn
+
+
+async def _summarize_cell_code(code: str) -> str:
+    """Quick Sonnet call — 1-sentence description of what the code does."""
+    import asyncio
+    loop = asyncio.get_event_loop()
+    try:
+        resp = await loop.run_in_executor(None, lambda: claude().messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=80,
+            timeout=30,
+            messages=[{"role": "user", "content":
+                f"In one sentence, what does this Python/PySpark code do?\n\n```python\n{code[:1000]}\n```\n\nReply with just the sentence, no preamble."}]
+        ))
+        return resp.content[0].text.strip()
+    except Exception:
+        return code.strip()[:120].replace("\n", " ")
+
+
+def _format_history_context() -> str:
+    """Format last 100 history entries as context for Opus."""
+    if not _cell_history:
+        return ""
+    n = len(_cell_history)
+    entries = _cell_history[-100:]
+    lines = [
+        f"=== JOB EXECUTION HISTORY (last {len(entries)} of {n} cells) ===",
+        "Context: Cells execute sequentially across notebooks. Child notebooks inlined via %run "
+        "execute in the parent's kernel namespace. Use get_cell_history/get_history_entry to inspect, "
+        "fixup_cell(start_index, why) to rewind and replay, make_note to annotate this cell.",
+        "",
+    ]
+    for e in entries:
+        child_tag = "[child] " if e.get("is_child") else ""
+        nb = os.path.basename(e["notebook_path"])
+        note_tag = f" | note: {e['last_note'][:60]}" if e.get("last_note") else ""
+        lines.append(
+            f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
+            f"{e['summary'][:100]}{note_tag}"
+        )
+    return "\n".join(lines)
+
+
 ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Oracle AIDP runs open-source Apache Spark 3.5.0 (Scala 2.12.18, Java 17 GraalVM, Python 3.11). It does NOT include any Databricks proprietary runtime, libraries, or services.
 
 ## AIDP Environment (confirmed by testing):
@@ -296,6 +349,14 @@ CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.0):
 - For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
 - For pandas CSV write: use safe_pandas_to_csv()
 - These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+
+EXECUTION CONTEXT: Fixing a cell in a sequential kernel. The job execution history (last 100 cells)
+is shown above. If the root cause is in an earlier cell or child notebook, use get_cell_history
+to identify it, then fixup_cell(start_index, why) to rewind and replay. Verify the replay sequence
+is idempotent before calling fixup_cell (no double file writes, no duplicate external calls).
+Use make_note to annotate concerns about this cell.
+WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream, prefer fixup_cell
+over continuing to accumulate workarounds for this cell.
 
 CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
@@ -471,11 +532,95 @@ OCI_PATH_TOOLS = [
             },
             "required": ["path"]
         }
+    },
+    {
+        "name": "make_note",
+        "description": (
+            "Append a note about the current cell to the fix log and to cell history memory. "
+            "Use this to record migration concerns, root cause observations, or important context "
+            "you want to remember for this cell (e.g. 'This cell divides by X which will be 0 if "
+            "upstream data is empty — fix by adding a null-check guard'). "
+            "Notes are truncated to 500 characters. Multiple notes can be made; the last one is "
+            "stored in the cell history entry. All notes are appended to the cell source's fix log comment."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "Your note about this cell — migration concerns, root causes, or important observations. Max 500 chars."
+                }
+            },
+            "required": ["note"]
+        }
+    },
+    {
+        "name": "get_cell_history",
+        "description": (
+            "Get a slice of the job-wide cell execution history. Each entry shows the index, "
+            "notebook, cell number, a summary of what the cell does, its status (ok/error), "
+            "and a short output preview. Use this to scan backwards and find which index "
+            "caused the root-cause issue before calling fixup_cell."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "from_index": {"type": "integer", "description": "Start index (inclusive). Use negative for tail: -20 = last 20."},
+                "to_index":   {"type": "integer", "description": "End index (exclusive). Omit for end of history."}
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "get_history_entry",
+        "description": "Get full details of a single history entry including its complete code. Use after get_cell_history identifies a suspicious entry.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "index": {"type": "integer", "description": "The history entry index."}
+            },
+            "required": ["index"]
+        }
+    },
+    {
+        "name": "fixup_cell",
+        "description": (
+            "Rewind to a specific history index and replay all cells from that point to the current position. "
+            "Each replayed cell goes through the full execute+verify+Opus-fix loop with your 'why' diagnosis "
+            "injected as context at every fix attempt. Use after get_cell_history identifies the root cause index.\n\n"
+            "IMPORTANT — IDEMPOTENCY REQUIREMENT: Replaying re-executes every cell from start_index forward. "
+            "This is only safe if those cells are idempotent (re-running them does not cause double writes, "
+            "duplicate Spark jobs, or corrupted state). Before calling fixup_cell, verify that the replay "
+            "sequence does not include cells that write to files, tables, or external systems in a non-idempotent "
+            "way. If the sequence has non-idempotent side effects, use get_history_entry to identify the cells "
+            "and consider whether fixup_cell is the right approach, or whether you should fix the current cell "
+            "directly instead.\n\n"
+            "Optionally provide fixed_code for the target cell to replace its code before replay begins. "
+            "For child notebook cells (is_child=True), fixed_code also patches the notebook file on-cluster."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "start_index": {
+                    "type": "integer",
+                    "description": "The history index to start replay from (inclusive). All entries from here to end of history are replayed."
+                },
+                "why": {
+                    "type": "string",
+                    "description": "Your diagnosis of the root cause. Injected into the fix context for every replayed cell."
+                },
+                "fixed_code": {
+                    "type": "string",
+                    "description": "Optional: your fixed version of the target cell's code. If provided, replaces the target cell's code before replay. Also patches the child notebook file if is_child=True."
+                }
+            },
+            "required": ["start_index", "why"]
+        }
     }
 ]
 
 
-async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> str:
+async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_fn=None) -> str:
     """Execute a tool call and return the result string.
     If session is provided, can run cluster-based tools (async)."""
     from context_tools import explore_oci_path, suggest_oci_path, search_catalog
@@ -653,6 +798,124 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None) -> s
         except Exception as e:
             return f"Error summarizing notebook: {str(e)[:200]}"
 
+    elif tool_name == "make_note":
+        raw_note = tool_input.get("note", "").strip()[:500]
+        _current_cell_notes.append(raw_note)
+        if log_fn:
+            log_fn(f"[note] {raw_note[:120]}")
+        return f"Note recorded ({len(raw_note)} chars). Total notes this cell: {len(_current_cell_notes)}."
+
+    elif tool_name == "get_cell_history":
+        from_idx = tool_input.get("from_index", 0)
+        to_idx   = tool_input.get("to_index", None)
+        n = len(_cell_history)
+        if from_idx < 0:
+            from_idx = max(0, n + from_idx)
+        slice_ = _cell_history[from_idx:to_idx]
+        lines = [f"Cell history (indices {from_idx}-{from_idx+len(slice_)-1} of {n} total):"]
+        for e in slice_:
+            child_tag = "[child] " if e.get("is_child") else ""
+            nb = os.path.basename(e["notebook_path"])
+            lines.append(
+                f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
+                f"{e['summary'][:120]} | out: {e['output_preview'][:80]}"
+            )
+        return "\n".join(lines)
+
+    elif tool_name == "get_history_entry":
+        idx = int(tool_input.get("index", 0))
+        if idx < 0 or idx >= len(_cell_history):
+            return f"ERROR: index {idx} out of range (history has {len(_cell_history)} entries)"
+        e = _cell_history[idx]
+        return (
+            f"History entry [{idx}]\n"
+            f"Notebook: {e['notebook_path']}\n"
+            f"Cell: {e['cell_idx']} | is_child: {e.get('is_child', False)} | status: {e['status']}\n"
+            f"Summary: {e['summary']}\n"
+            f"Output preview: {e['output_preview']}\n"
+            f"Code:\n```python\n{e['final_code']}\n```"
+        )
+
+    elif tool_name == "fixup_cell":
+        start_idx = int(tool_input.get("start_index", 0))
+        why       = tool_input.get("why", "")
+        fixed     = tool_input.get("fixed_code", None)
+
+        n = len(_cell_history)
+        if start_idx < 0 or start_idx >= n:
+            return f"ERROR: start_index {start_idx} out of range (history has {n} entries). Use get_cell_history first."
+        if not _replay_cell_fn:
+            return "ERROR: replay function not registered."
+
+        target = _cell_history[start_idx]
+        old_entries = [dict(e) for e in _cell_history[start_idx:]]
+        replay_entries = list(old_entries)
+
+        if log_fn:
+            child_tag = "[child] " if target.get("is_child") else ""
+            log_fn(f"[fixup_cell] Rewinding to index {start_idx}: "
+                   f"{child_tag}{os.path.basename(target['notebook_path'])} cell {target['cell_idx']}: "
+                   f"{target['summary'][:100]}")
+            log_fn(f"[fixup_cell] Why: {why[:200]}")
+            log_fn(f"[fixup_cell] Pruning {len(old_entries)} history entries, replaying through execute+verify+fix loop")
+
+        # Prune history from start_index onward — replay will rebuild it
+        del _cell_history[start_idx:]
+
+        # Inject fixed_code into the target entry before replay
+        if fixed:
+            replay_entries[0] = {**replay_entries[0], "final_code": fixed}
+            if target.get("is_child"):
+                nb_path  = target["notebook_path"]
+                cell_idx = target["cell_idx"]
+                patch_code = f"""import json
+with open({repr(nb_path)}) as _f:
+    _nb = json.load(_f)
+_code_cells = [i for i, c in enumerate(_nb['cells'])
+               if c.get('cell_type') == 'code'
+               and ''.join(c.get('source', [])).strip()]
+_real_idx = _code_cells[{cell_idx}]
+_nb['cells'][_real_idx]['source'] = {repr(fixed.splitlines(keepends=True))}
+with open({repr(nb_path)}, 'w') as _f:
+    json.dump(_nb, _f, indent=1)
+print('patched')
+"""
+                if session:
+                    patch_res = await session.execute(patch_code, timeout=30)
+                    if "patched" not in _extract_output(patch_res):
+                        return f"ERROR: Failed to patch child notebook {nb_path} cell {cell_idx}"
+                    if log_fn:
+                        log_fn(f"[fixup_cell] Patched child notebook: {nb_path} cell {cell_idx}")
+
+        # Replay each entry through execute+verify+fix loop
+        errors, change_lines = [], []
+        for i, entry in enumerate(replay_entries):
+            result = await _replay_cell_fn(entry, why, session, log_fn)
+            old_e = old_entries[i]
+            new_status = result["status"]
+            changed = (old_e.get("final_code", "") != result["final_code"] or
+                       old_e.get("status", "") != new_status)
+            change_tag = " [CHANGED]" if changed else ""
+            nb = os.path.basename(entry["notebook_path"])
+            change_lines.append(
+                f"[{start_idx+i}] {nb} cell {entry['cell_idx']}: "
+                f"{old_e.get('status','?').upper()} -> {new_status.upper()}{change_tag}"
+            )
+            if result["status"] != "ok":
+                errors.append(f"idx {start_idx+i} cell {entry['cell_idx']}: {result.get('output','')[:100]}")
+
+        new_n = len(_cell_history)
+        changes_summary = "\n".join(change_lines[-15:])
+        if errors:
+            return (f"PARTIAL: Rewound to index {start_idx}, replayed {len(replay_entries)} cells. "
+                    f"History now has {new_n} entries.\n"
+                    f"Issues: {'; '.join(errors[:3])}\n"
+                    f"Changed cells:\n{changes_summary}")
+        return (f"OK: Rewound to index {start_idx}, replayed {len(replay_entries)} cells — all passed. "
+                f"History now has {new_n} entries.\n"
+                f"Changed cells:\n{changes_summary}\n"
+                f"Now submit your fix for the current cell.")
+
     return f"Unknown tool: {tool_name}"
 
 
@@ -748,6 +1011,11 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         else:
             print(f"  [tools] {msg}")
 
+    # Prepend job execution history so Opus has context before reasoning
+    history_ctx = _format_history_context()
+    if history_ctx:
+        user_content = history_ctx + "\n\n" + user_content
+
     messages = [{"role": "user", "content": user_content}]
     total_usage = {"input": 0, "output": 0}
 
@@ -824,7 +1092,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
 
                 import time as _time
                 t0 = _time.time()
-                result_str = await _handle_tool_call(block.name, block.input, session=session)
+                result_str = await _handle_tool_call(block.name, block.input, session=session, log_fn=log_fn)
                 elapsed = _time.time() - t0
 
                 result_preview = result_str[:150].replace("\n", " ") if result_str else "(empty)"

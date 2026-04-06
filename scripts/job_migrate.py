@@ -115,8 +115,86 @@ from agent_migrate import (
     ANALYSIS_PROMPT, MIGRATION_PROMPT, FIX_PROMPT,
     call_opus, call_fix, call_opus_with_tools,
     read_notebook as parse_notebook, _extract_code_from_response,
+    _cell_history, _current_cell_notes, register_replay_fn, _summarize_cell_code,
 )
 from context_tools import get_bucket_mapping_context
+
+
+# ─── Cell History Replay ──────────────────────────────────────────────
+
+async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dict:
+    """Re-run one history entry through the full execute+verify+fix loop.
+
+    Injects `why` into fix context so Opus understands the rewind reason.
+    Appends result to _cell_history (same as original cell loop).
+    Returns: {"status": "ok"|"error", "final_code": str, "output": str}
+    """
+    from agent_migrate import _cell_history as _ch, _summarize_cell_code as _summarize
+    current_code = entry["final_code"].split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+    MAX_REPLAY_RETRIES = 5
+    output = ""
+    final_status = "error"
+
+    for attempt in range(MAX_REPLAY_RETRIES):
+        try:
+            result = await session.execute(current_code, timeout=14400)
+        except Exception as e:
+            result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(e)[:200]}]}
+
+        status = result.get("status", "error")
+        output = format_outputs(result.get("outputs", []))
+
+        error_patterns = ["Traceback", "Exception:", "NameError", "TypeError",
+                          "FileNotFoundError", "ZeroDivisionError"]
+        has_error = (status != "ok") or any(
+            p in (output or "") for p in error_patterns
+        )
+
+        if not has_error:
+            if log_fn:
+                log_fn(f"  [replay] cell {entry['cell_idx']}: OK (attempt {attempt+1})")
+            final_status = "ok"
+            break
+
+        if log_fn:
+            log_fn(f"  [replay] cell {entry['cell_idx']}: FAIL attempt {attempt+1}: {(output or '')[:120].replace(chr(10), ' ')}")
+
+        if attempt < MAX_REPLAY_RETRIES - 1:
+            rewind_ctx = (
+                f"REWIND CONTEXT: This cell is being replayed as part of a fixup_cell rewind.\n"
+                f"Root cause identified upstream: {why}\n"
+                f"Fix this cell with awareness of the upstream issue. "
+                f"Do not revert fixes already applied to this cell."
+            )
+            try:
+                current_code = await call_fix(
+                    current_code, output or "error",
+                    [], attempt + 1,
+                    extra_context=rewind_ctx, session=session, log_fn=log_fn
+                )
+            except Exception:
+                break
+
+    # Append to _cell_history
+    summary = entry.get("summary", current_code.strip()[:100].replace("\n", " "))
+    if entry.get("is_child") and not summary:
+        summary = await _summarize(current_code)
+    _ch.append({
+        "index":          len(_ch),
+        "notebook_path":  entry["notebook_path"],
+        "cell_idx":       entry["cell_idx"],
+        "summary":        summary[:200],
+        "final_code":     current_code[:3000],
+        "output_preview": output[:300] if output else "",
+        "status":         final_status,
+        "is_child":       entry.get("is_child", False),
+        "last_note":      entry.get("last_note", ""),
+    })
+
+    return {"status": final_status, "final_code": current_code, "output": output}
+
+
+register_replay_fn(_replay_cell_entry)
 
 
 # ─── Session Pool ────────────────────────────────────────────────────
@@ -254,7 +332,21 @@ CRITICAL - CODE QUALITY:
 - No try/except that silently swallows errors without logging
 
 You MUST call the submit_code tool to return your migrated Python code. Do NOT return code as text.
-The code field must contain ONLY valid executable Python. No markdown, no prose."""
+The code field must contain ONLY valid executable Python. No markdown, no prose.
+
+EXECUTION CONTEXT — READ BEFORE USING TOOLS:
+- You are executing cells one at a time in a shared Spark kernel session.
+- The kernel state is cumulative: all variables, imports, and DataFrames from previous cells are available.
+- Child notebooks (%run / dbutils.notebook.run) are inlined: their cells execute in this same kernel namespace in sequence before the parent continues.
+- The JOB EXECUTION HISTORY shown above lists every cell executed so far in this job (parent and child cells). Use it to understand the context of the current cell.
+
+CELL HISTORY TOOLS (use when you suspect a root cause is upstream):
+- make_note(note): record a migration concern or observation about this cell (max 500 chars). Call proactively when you notice patterns that may cause downstream failures.
+- get_cell_history(from_index, to_index): scan history with summaries to find the upstream root cause. Supports negative from_index (e.g. -20 = last 20 entries).
+- get_history_entry(index): get full code and output for a specific history entry.
+- fixup_cell(start_index, why, fixed_code): rewind to a history index and replay all cells from there to current through the full execute+verify+fix loop. IDEMPOTENCY WARNING: replay re-executes every cell in the sequence — only use when cells are idempotent (no double file writes, no duplicate external calls).
+
+WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
 
 
 # ─── Per-Notebook Logger ──────────────────────────────────────────────
@@ -435,6 +527,7 @@ tprint(src)
         # Execute + fix loop (up to 10 attempts)
         MAX_CHILD_RETRIES = 10
         cell_ok = False
+        _current_cell_notes.clear()
         for attempt in range(MAX_CHILD_RETRIES):
             # Strip any existing fix log comment before execution (don't execute comments)
             exec_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
@@ -502,6 +595,19 @@ tprint(src)
                     continue  # retry with same code rather than giving up
             else:
                 log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAILED after {MAX_CHILD_RETRIES} attempts")
+                cell_summary_str = await _summarize_cell_code(current_code)
+                _cell_history.append({
+                    "index":          len(_cell_history),
+                    "notebook_path":  child_path,
+                    "cell_idx":       ci,
+                    "summary":        cell_summary_str[:200],
+                    "final_code":     current_code[:3000],
+                    "output_preview": output[:300] if output else "",
+                    "status":         "error",
+                    "is_child":       True,
+                    "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+                })
+                _current_cell_notes.clear()
                 return {"status": "error", "error": f"Child cell {ci} failed: {output[:200]}",
                         "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
@@ -530,9 +636,37 @@ tprint(src)
                 save_code += "\n\n# === AIDP MIGRATION FIX LOG ===\n"
                 for fl in fix_log:
                     save_code += f"# {fl}\n"
+                # Append notes to fix log
+                if _current_cell_notes:
+                    for n in _current_cell_notes:
+                        save_code += f"# NOTE: {n}\n"
                 migrated_child_cells.append(save_code)
+                final_child_code = save_code
             else:
-                migrated_child_cells.append(child_source)
+                if _current_cell_notes:
+                    note_save = current_code.rstrip() + "\n# === AIDP MIGRATION FIX LOG ===\n"
+                    for n in _current_cell_notes:
+                        note_save += f"# NOTE: {n}\n"
+                    migrated_child_cells.append(note_save)
+                    final_child_code = note_save
+                else:
+                    migrated_child_cells.append(child_source)
+                    final_child_code = current_code
+
+            # Append to job-wide cell history
+            cell_summary_str = await _summarize_cell_code(current_code)
+            _cell_history.append({
+                "index":          len(_cell_history),
+                "notebook_path":  child_path,
+                "cell_idx":       ci,
+                "summary":        cell_summary_str[:200],
+                "final_code":     final_child_code[:3000],
+                "output_preview": output[:300] if output else "",
+                "status":         "ok",
+                "is_child":       True,
+                "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+            })
+            _current_cell_notes.clear()
         else:
             return {"status": "error", "error": f"Child cell {ci} did not pass",
                     "cells_ok": cells_ok, "cells_fixed": cells_fixed}
@@ -809,6 +943,7 @@ async def process_notebook(
             current_code = migrated_code
             cell_passed = False
             orig_output = original_outputs[i] if i < len(original_outputs) else None
+            _current_cell_notes.clear()
 
             for attempt in range(MAX_CELL_RETRIES):
                 # ── Execute ──
@@ -908,7 +1043,13 @@ These ARE issues (reply ISSUE with FIX suggestion):
 - Python exceptions (NameError, TypeError, FileNotFoundError, etc.)
 - Tracebacks indicating code failure
 - "Table not found" or "Path does not exist" errors (use tools to find correct path)
-- Completely empty output when the original had substantial data output AND you verified the data should exist"""
+- Completely empty output when the original had substantial data output AND you verified the data should exist
+
+EXECUTION CONTEXT: You are evaluating cell output in a sequential kernel. All previous cells have run.
+The job execution history (last 100 cells) is shown above. If the error traces back to an upstream cell,
+call get_cell_history to scan and fixup_cell to rewind — but verify idempotency first (replay re-executes
+all cells from start_index forward). Use make_note to record migration concerns.
+WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream, prefer fixup_cell."""
                         eval_resp, eval_usage = await call_opus_with_tools(
                             eval_prompt,
                             f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{output}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
@@ -983,6 +1124,31 @@ These ARE issues (reply ISSUE with FIX suggestion):
                     code_preview = current_code.strip()[:80].replace('\n', ' ')
                     cell_context.add_cell(i, total_cells, code_preview, output_preview, "OK",
                         fixes=[f"attempt {attempt}"] if attempt > 0 else None)
+
+                    # Append notes to fix log and record in history
+                    if _current_cell_notes:
+                        note_block = "\n".join(f"# NOTE: {n}" for n in _current_cell_notes)
+                        if "# === AIDP MIGRATION FIX LOG ===" in current_code:
+                            current_code = current_code.rstrip() + "\n" + note_block
+                        else:
+                            current_code = current_code.rstrip() + "\n# === AIDP MIGRATION FIX LOG ===\n" + note_block
+                        migrated_cells[-1]["source"] = [current_code]
+
+                    # Append to job-wide cell history
+                    cell_summary = (cell_plan.get("description", "") or
+                                    current_code.strip()[:100].replace("\n", " "))[:200]
+                    _cell_history.append({
+                        "index":          len(_cell_history),
+                        "notebook_path":  f"{MIGRATED_BASE}/{notebook_path}",
+                        "cell_idx":       i,
+                        "summary":        cell_summary,
+                        "final_code":     current_code[:3000],
+                        "output_preview": (output or "")[:300],
+                        "status":         "ok",
+                        "is_child":       False,
+                        "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+                    })
+                    _current_cell_notes.clear()
                     break
 
                 # ── Verification failed - fix with Opus ──
@@ -1041,6 +1207,21 @@ These ARE issues (reply ISSUE with FIX suggestion):
                     cell_results.append({"cell": i, "status": "error", "attempts": MAX_CELL_RETRIES, "code": current_code[:1000], "output": (output or "")[:2000]})
                     cells_failed += 1
                     job_should_stop = True  # fail the job after 10 retries on a single cell
+                    # Record failure in history
+                    cell_summary = (cell_plan.get("description", "") or
+                                    current_code.strip()[:100].replace("\n", " "))[:200]
+                    _cell_history.append({
+                        "index":          len(_cell_history),
+                        "notebook_path":  f"{MIGRATED_BASE}/{notebook_path}",
+                        "cell_idx":       i,
+                        "summary":        cell_summary,
+                        "final_code":     current_code[:3000],
+                        "output_preview": (output or "")[:300],
+                        "status":         "error",
+                        "is_child":       False,
+                        "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+                    })
+                    _current_cell_notes.clear()
 
             if job_should_stop:
                 remaining = total_cells - i - 1
@@ -1417,10 +1598,19 @@ else:
 
         try:
             from context_tools import _unwrap_aidp_text
-            check_result = await session.execute(check_code, timeout=30)
-            check_output = _unwrap_aidp_text(format_outputs(check_result.get("outputs", [])))
+            # Use run_stateless (pool session) — avoids lock contention with health ping
+            # and is more reliable at startup than the main session.
+            check_result = await session.run_stateless(check_code, timeout=60)
+            raw = format_outputs(check_result.get("outputs", []))
+            check_output = _unwrap_aidp_text(raw)
+            # If unwrap returned the AIDP JSON wrapper itself, extract first chunk value
+            if check_output.startswith('[{"type"'):
+                outputs = check_result.get("outputs", [])
+                if outputs:
+                    check_output = _unwrap_aidp_text(outputs[0].get("text", ""))
             exists_map = json.loads(check_output)
-        except Exception:
+        except Exception as _bce:
+            tprint(f"{indent}[dep] Batch-check failed: {_bce!r}")
             exists_map = {}
 
         # Split into already-done and need-migration
@@ -1435,18 +1625,11 @@ else:
                 needs_migration.append((dp, None))
 
         skipped = len(unique_sub_deps) - len(needs_migration)
-        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration (parallel, max 5)...")
+        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration (serial)...")
 
-        if needs_migration:
-            results = await asyncio.gather(
-                *[_migrate_one_dep(dp, dpar) for dp, dpar in needs_migration],
-                return_exceptions=True
-            )
-            for r in results:
-                if isinstance(r, Exception):
-                    tprint(f"{indent}[dep] Parallel dep failed: {r}")
-                    continue
-                dep_path, dep_normalized, migrated_dep = r
+        for dp, dpar in needs_migration:
+            try:
+                dep_path, dep_normalized, migrated_dep = await _migrate_one_dep(dp, dpar)
                 if migrated_dep:
                     dep_path_map[dep_path] = migrated_dep
                     dep_path_map[dep_normalized] = migrated_dep
@@ -1454,6 +1637,8 @@ else:
                         dep_path_map[dep_path[:-6]] = migrated_dep
                     if not dep_path.startswith("/Workspace/"):
                         dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+            except Exception as e:
+                tprint(f"{indent}[dep] Dep migration failed: {e}")
     else:
         # Serial for deeper levels or single deps
         for dep_path, dep_params in unique_sub_deps:
@@ -1509,6 +1694,9 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     task_results = {}
     consecutive_nb_failures = 0
     task_counter = 0  # for numbered directory prefixes
+
+    # Clear job-wide cell history at start of each job
+    _cell_history.clear()
 
     for layer_idx, layer in enumerate(layers):
         tprint(f"\n  Layer {layer_idx}: {layer}")
