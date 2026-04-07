@@ -336,6 +336,36 @@ CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.4):  # keep in sync with aidp_compat/
 - Replace pandas df.to_csv() with safe_pandas_to_csv()
 - These handle AIDP /Volumes FUSE write-then-read consistency automatically
 
+CRITICAL - FUSE DOUBLE-READ FileNotFoundError (cell_plan fuse_risks type=fuse_double_read or volumes_file_read):
+Reading the same /Volumes file more than once causes intermittent FileNotFoundError even though
+the file exists. FUSE evicts the kernel inode cache between reads — the second open() fails.
+Confirmed: dicretizer_quality23.txt in Sigmoid_Optimizer_Realtime (Gaurav Jain, 06-Apr-2026).
+
+Pattern:
+  Cell A: with open("/Volumes/.../file.txt", "r") as f: data = f.read()    ← FUSE caches inode
+  Cell B: with open("/Volumes/.../file.txt", "r") as f: data = f.read()    ← cache evicted → BOOM
+  Also occurs inside a class when two methods both open() the same path.
+
+Rules:
+1. If cell_plan flags fuse_double_read or volumes_file_read risk, replace ALL open(path, "r")
+   and open(path, "rb") calls on /Volumes paths with safe_read_file():
+   from aidp_compat import safe_read_file
+   content = safe_read_file(path)           # text (default)
+   content = safe_read_file(path, mode="rb")  # binary
+
+2. For classes that read the same file in multiple methods, add safe_read_file() to every
+   method that opens the file — not just the second one.
+
+3. If reading JSON:
+   import json
+   content = json.loads(safe_read_file(path))
+
+4. If reading CSV with pandas (pd.read_csv), pandas has its own retry — use safe_read_file
+   only for bare open() calls. pd.read_csv is generally safe on /Volumes for single reads.
+
+5. Variable paths are equally risky — apply safe_read_file even when path is a variable:
+   content = safe_read_file(config_path)   # not open(config_path, "r")
+
 CRITICAL - TENSORFLOW SAVEDMODEL ON /VOLUMES (cell_plan fuse_risks type=tensorflow_savedmodel_*):
 TF SavedModel files on /Volumes intermittently fail with:
   Input/output error [Op:RestoreV2]
@@ -450,7 +480,6 @@ CODE FIXES (direct replacements, no data loss):
   own dbutils or calls entry_point without dbutils, replace with:
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
-- FUSE double-read FileNotFoundError on /Volumes: from aidp_compat import safe_read_file; content = safe_read_file(path)
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
 
 WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
