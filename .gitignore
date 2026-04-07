@@ -51,3 +51,9 @@ migration-dependencies/
 
 # Tools output
 tools/
+
+# Virtual environment
+.venv/
+
+# Claude Code
+.claude/

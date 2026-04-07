@@ -6,6 +6,9 @@ Given a root notebook or directory on AIDP, discovers all %run and
 dbutils.notebook.run dependencies, builds a DAG, and outputs a
 job manifest entry that job_migrate.py can consume.
 
+Recursively follows external %run targets (notebooks outside --root)
+to discover the full dependency tree, including nested deps.
+
 Usage:
     python3 build_dag.py --root "Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime" \
         --entry "4_Budget_Calculation_Automated.ipynb" \
@@ -22,13 +25,14 @@ import json
 import os
 import re
 import sys
-from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+
+MAX_RECURSION_DEPTH = 10
 
 
 def unwrap(outputs):
@@ -53,9 +57,14 @@ def unwrap(outputs):
     return text
 
 
+async def run(session, code, timeout=60):
+    """Thin wrapper: AIDPSession exposes _execute_locked, not execute."""
+    return await session._execute_locked(code, timeout=timeout)
+
+
 async def discover_notebooks(session, workspace_root):
     """List all .ipynb files under a workspace directory."""
-    result = await session.execute(f"""
+    result = await run(session, f"""
 import os, json
 base = "/Workspace/{workspace_root}"
 nbs = []
@@ -75,7 +84,7 @@ print(json.dumps(nbs))
 
 async def extract_dependencies(session, workspace_root):
     """Extract %run and notebook.run dependencies from all notebooks."""
-    result = await session.execute(f"""
+    result = await run(session,f"""
 import json, os, re
 
 base = "/Workspace/{workspace_root}"
@@ -102,6 +111,13 @@ for root, dirs, files in os.walk(base):
                 # %run
                 for m in re.findall(r'%run\\s+([^\\n#]+)', src):
                     target = m.strip()
+                    if target.startswith('"') or target.startswith("'"):
+                        q = target[0]
+                        end = target.find(q, 1)
+                        target = target[1:end] if end > 0 else target[1:].rstrip(q)
+                    else:
+                        target = target.split()[0]
+                        target = re.sub(r'\\$\\w+', '', target).strip()
                     if target.startswith("./"):
                         d = os.path.dirname(rel)
                         target = os.path.join(d, target[2:]) if d else target[2:]
@@ -137,6 +153,136 @@ print(json.dumps(deps))
     except:
         print(f"ERROR extracting deps: {output[:500]}")
         return {}
+
+
+async def scan_external_notebook(session, notebook_path):
+    """Read a single notebook on the cluster and extract its %run / notebook.run targets.
+
+    Returns (exists: bool, runs: list[str]) where runs are raw target paths.
+    """
+    if not notebook_path.endswith(".ipynb"):
+        notebook_path += ".ipynb"
+    # Normalize: /Users/x -> /Workspace/Users/x, /Workspace/Users/x -> as-is
+    if notebook_path.startswith("/Workspace/"):
+        full_path = notebook_path
+    elif notebook_path.startswith("/"):
+        full_path = f"/Workspace{notebook_path}"
+    else:
+        full_path = f"/Workspace/{notebook_path}"
+
+    result = await run(session,f"""
+import json, os, re
+
+path = {json.dumps(full_path)}
+if not os.path.exists(path):
+    print(json.dumps({{"exists": False, "runs": []}}))
+else:
+    try:
+        with open(path) as fh:
+            nb = json.load(fh)
+        runs = []
+        for cell in nb.get("cells", []):
+            src = "".join(cell.get("source", []))
+            # %run
+            for m in re.findall(r'%run\\s+([^\\n#]+)', src):
+                target = m.strip()
+                if target.startswith('"') or target.startswith("'"):
+                    q = target[0]
+                    end = target.find(q, 1)
+                    target = target[1:end] if end > 0 else target[1:].rstrip(q)
+                else:
+                    target = target.split()[0]
+                    target = re.sub(r'\\$\\w+', '', target).strip()
+                if not target.endswith(".ipynb"):
+                    target += ".ipynb"
+                runs.append(target)
+            # dbutils.notebook.run
+            for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+                target = m.strip()
+                if not target.endswith(".ipynb"):
+                    target += ".ipynb"
+                runs.append(target)
+            # oidlUtils.notebook.run
+            for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+                target = m.strip()
+                if not target.endswith(".ipynb"):
+                    target += ".ipynb"
+                runs.append(target)
+        print(json.dumps({{"exists": True, "runs": list(set(runs))}}))
+    except Exception as e:
+        print(json.dumps({{"exists": True, "runs": [], "error": str(e)[:100]}}))
+""", timeout=30)
+    output = unwrap(result.get("outputs", []))
+    try:
+        data = json.loads(output)
+        return data.get("exists", False), data.get("runs", [])
+    except:
+        print(f"  WARNING: Could not scan {notebook_path}: {output[:200]}")
+        return False, []
+
+
+async def resolve_run_deps_recursive(session, workspace_root, deps):
+    """Recursively discover all %run dependencies, including external notebooks.
+
+    For each notebook in deps, classifies its %run targets as internal (under --root)
+    or external. External targets are scanned on the cluster to discover their own
+    nested deps, recursively up to MAX_RECURSION_DEPTH.
+
+    Returns {notebook_rel_path: [run_dep_entry, ...]} where each run_dep_entry is:
+        {"path": str, "location": "internal"|"external", "exists": bool|None,
+         "nested_deps": [run_dep_entry, ...]}
+    """
+    all_internal = set(deps.keys())
+    # Cache: external path -> (exists, nested_deps list)
+    _ext_cache = {}
+
+    async def _resolve_external(path, depth):
+        """Recursively resolve a single external notebook path."""
+        if path in _ext_cache:
+            return _ext_cache[path]
+
+        if depth >= MAX_RECURSION_DEPTH:
+            entry = {"path": path, "location": "external", "exists": None,
+                     "nested_deps": [], "note": "max recursion depth reached"}
+            _ext_cache[path] = entry
+            return entry
+
+        # Mark THIS path as in-progress before scanning children.
+        # Only a true cycle (child -> ... -> this path) will hit this placeholder.
+        _ext_cache[path] = {"path": path, "location": "external", "exists": None,
+                            "nested_deps": [], "note": "circular dependency"}
+
+        exists, child_runs = await scan_external_notebook(session, path)
+        nested = []
+        if exists and child_runs:
+            for child_path in child_runs:
+                if child_path in all_internal:
+                    nested.append({"path": child_path, "location": "internal",
+                                   "exists": True, "nested_deps": []})
+                else:
+                    child_entry = await _resolve_external(child_path, depth + 1)
+                    nested.append(child_entry)
+
+        entry = {"path": path, "location": "external", "exists": exists,
+                 "nested_deps": nested}
+        _ext_cache[path] = entry
+        return entry
+
+    result = {}
+    for nb, info in deps.items():
+        run_deps = []
+        for target in info.get("runs", []):
+            if target in all_internal:
+                run_deps.append({"path": target, "location": "internal",
+                                 "exists": True, "nested_deps": []})
+            else:
+                indent = "  " if len(deps) > 1 else ""
+                print(f"{indent}[{os.path.basename(nb)}] Scanning external dep: {target}")
+                entry = await _resolve_external(target, 0)
+                run_deps.append(entry)
+        result[nb] = run_deps
+
+    return result
 
 
 def build_layers(deps, entry_points=None):
@@ -191,7 +337,8 @@ def build_layers(deps, entry_points=None):
     return layers
 
 
-def build_manifest_entry(job_name, workspace_root, layers, deps, parameters=None):
+def build_manifest_entry(job_name, workspace_root, layers, deps, run_deps_map=None,
+                         parameters=None):
     """Build a job manifest entry compatible with job_migrate.py."""
     tasks = []
     for i, layer in enumerate(layers):
@@ -209,7 +356,7 @@ def build_manifest_entry(job_name, workspace_root, layers, deps, parameters=None
                 if dep_key in existing_keys:
                     depends_on.append(dep_key)
 
-            tasks.append({
+            task_entry = {
                 "task_key": task_key,
                 "notebook_path": f"/Workspace/{workspace_root}/{nb}",
                 "depends_on": depends_on,
@@ -218,15 +365,49 @@ def build_manifest_entry(job_name, workspace_root, layers, deps, parameters=None
                 "resolution_status": "direct",
                 "cells": info.get("cells", 0),
                 "code_cells": info.get("code_cells", 0),
-            })
+            }
 
-    return {
+            if run_deps_map and nb in run_deps_map:
+                task_entry["run_deps"] = run_deps_map[nb]
+
+            tasks.append(task_entry)
+
+    # Map notebook filenames to task_keys for execution_layers
+    nb_to_key = {}
+    for t in tasks:
+        # resolved_path = workspace_root/nb, extract nb part
+        nb_rel = t["resolved_path"][len(workspace_root) + 1:]
+        nb_to_key[nb_rel] = t["task_key"]
+
+    return {"jobs": [{
         "job_name": job_name,
         "job_id": 0,
         "tasks": tasks,
         "parameters": parameters or {},
-        "layers": [sorted(layer) for layer in layers],
-    }
+        "execution_layers": [sorted(nb_to_key.get(nb, nb) for nb in layer) for layer in layers],
+    }]}
+
+
+def collect_missing_external(run_deps_map):
+    """Walk the run_deps_map and collect all external deps where exists=False.
+
+    Returns deduplicated list of {"path": str, "referenced_by": [str, ...]} dicts.
+    """
+    # path -> set of referrers
+    missing_map = {}
+
+    def _walk(entries, parent_nb):
+        for entry in entries:
+            if entry.get("location") == "external" and entry.get("exists") is False:
+                p = entry["path"]
+                if p not in missing_map:
+                    missing_map[p] = set()
+                missing_map[p].add(parent_nb)
+            _walk(entry.get("nested_deps", []), entry.get("path", parent_nb))
+
+    for nb, entries in run_deps_map.items():
+        _walk(entries, nb)
+    return [{"path": p, "referenced_by": sorted(refs)} for p, refs in missing_map.items()]
 
 
 async def main():
@@ -260,6 +441,10 @@ async def main():
     deps = await extract_dependencies(session, args.root)
     print(f"Analyzed {len(deps)} notebooks")
 
+    # Recursively resolve all %run deps (internal + external + nested)
+    print("Resolving external dependencies (recursive)...")
+    run_deps_map = await resolve_run_deps_recursive(session, args.root, deps)
+
     await session.close()
 
     # Print dependency graph
@@ -267,19 +452,47 @@ async def main():
         print(f"\n{'='*60}")
         print(f"Dependency Graph: {args.root}")
         print(f"{'='*60}")
+
+        def _print_dep_tree(entries, indent=14):
+            for entry in entries:
+                loc = entry.get("location", "?")
+                exists = entry.get("exists")
+                path = entry["path"]
+                if loc == "internal":
+                    marker = "+"
+                elif exists is True:
+                    marker = "E"  # external but exists
+                elif exists is False:
+                    marker = "!"  # external and MISSING
+                else:
+                    marker = "?"
+                prefix = " " * indent
+                print(f"{prefix}[{marker}] -> {path}")
+                nested = entry.get("nested_deps", [])
+                if nested:
+                    _print_dep_tree(nested, indent + 4)
+
         for nb in sorted(deps.keys()):
             info = deps[nb]
-            runs = info.get("runs", [])
             cells = info.get("code_cells", 0)
             prefix = f"[{cells} cells]"
-            if runs:
+            dep_entries = run_deps_map.get(nb, [])
+            if dep_entries:
                 print(f"  {prefix:12s} {nb}")
-                for r in runs:
-                    exists = r in deps
-                    marker = "+" if exists else "?"
-                    print(f"              [{marker}] -> {r}")
+                _print_dep_tree(dep_entries)
             else:
                 print(f"  {prefix:12s} {nb} (leaf)")
+
+        # Print missing external deps summary
+        missing = collect_missing_external(run_deps_map)
+        if missing:
+            print(f"\n{'='*60}")
+            print(f"MISSING EXTERNAL NOTEBOOKS ({len(missing)})")
+            print(f"{'='*60}")
+            for m in missing:
+                print(f"  ! {m['path']}")
+                for ref in m['referenced_by']:
+                    print(f"    referenced by: {ref}")
 
         if args.graph_only:
             return
@@ -304,10 +517,18 @@ async def main():
 
     # Build manifest
     job_name = args.job_name or os.path.basename(args.root)
-    entry = build_manifest_entry(job_name, args.root, layers, deps)
+    entry = build_manifest_entry(job_name, args.root, layers, deps, run_deps_map)
+
+    # Print missing external deps warning
+    missing = collect_missing_external(run_deps_map)
+    if missing:
+        print(f"\nWARNING: {len(missing)} external notebook(s) NOT FOUND on cluster:")
+        for m in missing:
+            print(f"  ! {m['path']}  (referenced by {m['referenced_by']})")
+        print("These will cause runtime failures during migration.")
 
     print(f"\nJob: {job_name}")
-    print(f"Tasks: {len(entry['tasks'])}")
+    print(f"Tasks: {len(entry['jobs'][0]['tasks'])}")
     print(f"Layers: {len(layers)}")
 
     if args.output:
