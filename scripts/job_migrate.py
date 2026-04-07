@@ -303,7 +303,7 @@ Context:
 - All Navi JARs are on classpath (Hudi, Spade, FeatureLibrary, UPI, SMS Parser, Decrypt UDF)
 
 CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run):
-- %run cells are handled BEFORE reaching you - you will NOT see %run cells.
+- If the cell calls %run, the target notebook MUST already be migrated.
 - If the cell calls dbutils.notebook.run(), the target notebook MUST already be migrated.
   The MIGRATED DEPENDENCY PATHS section below lists the migrated paths.
   Use the EXACT migrated path provided. Do NOT invent paths or guess.
@@ -313,8 +313,8 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run):
 - NEVER generate code that calls dbutils.notebook.run() on a non-migrated original Databricks path.
 
 CRITICAL - SLACK / NOTIFICATIONS:
-- Do NOT migrate Slack webhook calls, email notifications, or any external alerting code.
-- Replace Slack/notification cells with a comment: # SKIP: Slack notification disabled for AIDP migration
+- Mark Cell as Raw when cell contains Slack webhook calls, email notifications, or any external alerting code.
+- Change Cell to Raw When it has Slack/notification cells and add a comment: # SKIP: Slack notification disabled for AIDP migration
 - This includes: requests.post to Slack webhooks, send_slack_message, slack_alert, etc.
 
 CRITICAL - DBFS PATH TRANSLATION (/dbfs/ and dbfs:/):
@@ -352,7 +352,6 @@ CRITICAL - OCI STORAGE PATH RULES:
 - Use run_on_cluster to test if data is readable before finalizing path choices
 
 Rules:
-- Convert %sql to sql('''...''')
 - Convert %pip to subprocess.check_call
 - Convert %sh to subprocess.run
 - Replace aidp_dbutils imports with: from aidp_compat import dbutils, display, displayHTML, sql, translate_path
@@ -459,7 +458,10 @@ optuna (HIGH):
     finalize_optuna_study(study)   # copies DB from /tmp to /Volumes/ after optimize()
 
 mlflow (MEDIUM):
-  mlflow.set_tracking_uri with Databricks/azuredatabricks URL → mlflow.set_tracking_uri("file:///tmp/mlruns")
+  Wherever MLflow is used. Add Cell with below code on AIDP.
+  #Oracle - MLFlow related changes to set tracking uri.
+    import mlflow
+    mlflow.set_tracking_uri("https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in")
   mlflow.set_experiment("/Users/x@navi.com/...") → mlflow.set_experiment("flat_experiment_name")
   Avoid /Volumes/ as artifact store — use /tmp/mlartifacts or omit artifact_location
   If MLflow tracking fails after 2 attempts, comment it out with:
@@ -481,15 +483,7 @@ sqlite3 (HIGH): sqlite3.connect("/Volumes/...") → connect to /tmp/db.sqlite; c
 xgboost/lightgbm/catboost (MEDIUM): add time.sleep(3) before model_file= load, or save to /tmp/ + copy
 
 CRITICAL - SCALA MAGIC CELLS (%%scala):
-When a cell uses %%scala magic, DO NOT skip it. AIDP kernel is Python-only — port to Python:
-1. Scala UDF registrations (spark.udf.register): port the Scala lambda to a Python UDF:
-   spark.udf.register("fn_name", lambda x: ..., StringType())
-   Or for complex logic: def py_fn(x): ...; spark.udf.register("fn_name", py_fn, StringType())
-2. Scala DataFrame transformations: rewrite as equivalent PySpark operations
-3. Use run_on_cluster to test the Python UDF before submitting
-4. Only skip (comment out) if the Scala code uses an irreplaceable JVM-specific library (e.g. entity_decrypt):
-   # AIDP: entity_decrypt disabled — requires AWS Secrets Manager key, no OCI equivalent
-5. Do NOT add high_risk_skip — attempt the port first
+Scala magic cells should be migrated as is, AIDP support Scala. Just make sure language is selected as Scala for cell.
 
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
