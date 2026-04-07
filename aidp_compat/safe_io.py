@@ -364,6 +364,73 @@ def safe_read_file(filepath: str, retries: int = 3, delay: float = 1.0,
                 ) from e
 
 
+def load_saved_model_from_volumes(volumes_path: str, custom_objects=None):
+    """Load a TensorFlow/Keras SavedModel from /Volumes with FUSE consistency handling.
+
+    Loading a TF SavedModel directly from /Volumes intermittently fails with:
+        Input/output error [Op:RestoreV2]
+    because TensorFlow's C++ RestoreV2 op reads multiple files atomically
+    (variables.index + variables.data-00000-of-00001) and FUSE may not have
+    propagated all shards from OCI Object Storage to the kernel cache yet.
+
+    This helper copies the entire model directory to a local /tmp path first,
+    then loads from local disk — no FUSE involved in the actual model load.
+
+    Usage:
+        from aidp_compat import load_saved_model_from_volumes
+
+        # Replace:
+        model = tf.keras.models.load_model("/Volumes/default/default/dbfs/.../model.savedmodel")
+
+        # With:
+        model = load_saved_model_from_volumes("/Volumes/default/default/dbfs/.../model.savedmodel")
+
+        # With custom objects:
+        model = load_saved_model_from_volumes(path, custom_objects={"MyLayer": MyLayer})
+
+    Args:
+        volumes_path: Path to the SavedModel directory on /Volumes
+        custom_objects: Optional dict of custom objects for tf.keras.models.load_model()
+
+    Returns:
+        Loaded Keras model
+
+    Raises:
+        ImportError: If TensorFlow is not installed
+        FileNotFoundError: If the model path does not exist on /Volumes
+        OSError: If the model copy or load fails after retries
+    """
+    try:
+        import tensorflow as tf
+    except ImportError as e:
+        raise ImportError(
+            "TensorFlow is not installed. Install via cluster libraries: tensorflow>=2.12.0"
+        ) from e
+
+    if not os.path.exists(volumes_path):
+        raise FileNotFoundError(
+            f"SavedModel not found at {volumes_path}. "
+            f"If it was just written, add time.sleep(5) before loading to allow FUSE flush."
+        )
+
+    tmp_dir = tempfile.mkdtemp(prefix="aidp_tf_model_")
+    local_model_path = os.path.join(tmp_dir, "model")
+    try:
+        # Wait for FUSE to flush all variable shards before copying
+        time.sleep(FUSE_WRITE_DELAY)
+
+        shutil.copytree(volumes_path, local_model_path)
+
+        kwargs = {}
+        if custom_objects is not None:
+            kwargs["custom_objects"] = custom_objects
+
+        return tf.keras.models.load_model(local_model_path, **kwargs)
+    finally:
+        # Clean up temp dir (model is loaded into memory, temp files no longer needed)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _remove_path(path: str):
     """Remove a path (file or directory) using Spark's Hadoop filesystem if available,
     otherwise use os operations."""

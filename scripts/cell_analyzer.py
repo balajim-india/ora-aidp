@@ -49,6 +49,47 @@ FUSE_PATTERNS = [
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
         "fix": "Add time.sleep(3) between write and read, or use safe_pickle_dump/load",
     },
+    {
+        # TensorFlow SavedModel save — the model.save() call itself is fine but any
+        # subsequent load_model() in the same or a later cell will hit FUSE shard lag.
+        "name": "tensorflow_savedmodel_save",
+        "pattern": r"(?:model\.save|tf\.saved_model\.save)\s*\(\s*['\"]?\/Volumes",
+        "followup": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
+        "fix": (
+            "TF SavedModel save→load on /Volumes causes RestoreV2 Input/output error "
+            "(FUSE hasn't flushed all variable shards). "
+            "Add time.sleep(5) after save, then use "
+            "load_saved_model_from_volumes() from aidp_compat instead of load_model()"
+        ),
+    },
+    {
+        # Any load_model() / tf.saved_model.load() reading from /Volumes — even when
+        # the save happened in a prior cell or a prior job run the FUSE cache may be
+        # cold, causing intermittent RestoreV2 I/O errors.
+        "name": "tensorflow_savedmodel_load_volumes",
+        "pattern": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(\s*['\"]?\/Volumes",
+        "fix": (
+            "Loading a TF SavedModel directly from /Volumes risks RestoreV2 Input/output "
+            "error (FUSE cache lag on variable shards). "
+            "Use load_saved_model_from_volumes() from aidp_compat — copies to /tmp first, "
+            "then loads locally."
+        ),
+    },
+    {
+        # Two open(..., "r") or open(..., "rb") calls in the same cell.
+        # FUSE can evict the inode cache between the first and second read,
+        # causing FileNotFoundError on the second open even though the file exists.
+        # Confirmed: dicretizer_quality23.txt in Sigmoid_Optimizer_Realtime job.
+        "name": "volumes_double_read",
+        "pattern": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
+        "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
+        "fix": (
+            "FUSE double-read FileNotFoundError: wrap BOTH open() reads with "
+            "safe_read_file(path) from aidp_compat — retries with delay on "
+            "FUSE cache eviction between reads. "
+            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
+        ),
+    },
 ]
 
 # Databricks patterns to translate
@@ -126,6 +167,36 @@ RISK_PATTERNS = [
             "value, then wrap with translate_path() for runtime translation: "
             "from aidp_compat import translate_path; path = translate_path(db_path). "
             "Call make_note if path source is unclear."
+        ),
+    },
+    {
+        # Any open() read from a /Volumes path — even a single read can be the
+        # second access of a cross-cell pair, causing FUSE cache eviction FileNotFoundError.
+        # Catches hard-coded /Volumes paths; the cross-cell detector catches variable paths.
+        "name": "volumes_file_read",
+        "pattern": r"open\s*\(\s*['\"]\/Volumes[^'\"]*['\"],?\s*['\"]r[b]?['\"]",
+        "severity": "MEDIUM",
+        "fix": (
+            "Reading from /Volumes with open() risks FUSE cache eviction FileNotFoundError "
+            "if the same path is read more than once (across cells or within a class). "
+            "Use safe_read_file(path) from aidp_compat — retries with delay on eviction: "
+            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
+        ),
+    },
+    {
+        # Catches TF SavedModel I/O where the path is a variable (not a /Volumes literal).
+        # e.g. model.save(model_path) where model_path was set to a /Volumes path earlier.
+        # The FUSE_PATTERNS above cover hard-coded /Volumes strings; this catches the
+        # broader pattern so Opus is prompted to check any TF model I/O.
+        "name": "tensorflow_model_io",
+        "pattern": r"(?:model\.save|tf\.saved_model\.save|tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
+        "severity": "HIGH",
+        "fix": (
+            "TensorFlow SavedModel I/O on /Volumes risks RestoreV2 Input/output error "
+            "(FUSE cache lag on variable shards — intermittent, hard to reproduce). "
+            "For save: add time.sleep(5) after model.save(path). "
+            "For load: replace load_model(path) with load_saved_model_from_volumes(path) "
+            "from aidp_compat — copies model to /tmp before loading."
         ),
     },
 ]
@@ -297,6 +368,106 @@ def detect_stale_lazy_eval_risks(all_sources: List[str]) -> Dict[int, List[dict]
                             f"safe_unpersist({df_var})"
                         ),
                     })
+
+    return dict(risks)
+
+
+# ─── FUSE Double-Read Detection ───────────────────────────────────────────────
+#
+# FUSE cache eviction between two reads of the same file path:
+#   Cell A: open("/Volumes/.../file.txt", "r")  → succeeds, FUSE caches inode
+#   <kernel evicts FUSE inode cache>
+#   Cell B: open("/Volumes/.../file.txt", "r")  → FileNotFoundError (path exists!)
+#
+# Also occurs within a class when the same file is read in two methods.
+# Fix: use safe_read_file(path) from aidp_compat — retries with delay on eviction.
+# Confirmed: dicretizer_quality23.txt in Sigmoid_Optimizer_Realtime notebook.
+
+# Match: open("path", "r") or open("path", "rb") — capture the path literal
+_FILE_READ_LITERAL_RE = re.compile(
+    r'open\s*\(\s*["\']([^"\']+)["\'],?\s*["\']r[b]?["\']',
+)
+
+# Match: open(var, "r") — capture the variable name
+_FILE_READ_VAR_RE = re.compile(
+    r'open\s*\(\s*(\w+)\s*,\s*["\']r[b]?["\']',
+)
+
+
+def _extract_file_reads(cell_source: str) -> List[Tuple[str, str]]:
+    """Extract (identifier, kind) pairs for file reads in a cell.
+
+    kind is 'literal' for hard-coded paths, 'var' for variable names.
+    Returns list of (value, kind) pairs — value is the path string or variable name.
+    """
+    results = []
+    for m in _FILE_READ_LITERAL_RE.finditer(cell_source):
+        path = _normalize_path(m.group(1))
+        if path:
+            results.append((path, "literal"))
+    for m in _FILE_READ_VAR_RE.finditer(cell_source):
+        var = m.group(1)
+        # Skip variables that are obviously not paths (single chars, common loop vars)
+        if var and len(var) > 1 and var not in ("f", "fp", "fh", "fd"):
+            results.append((var, "var"))
+    return results
+
+
+def detect_double_read_risks(all_sources: List[str]) -> Dict[int, List[dict]]:
+    """Detect cross-cell FUSE double-read FileNotFoundError risks.
+
+    Pattern:
+        Cell A: open("/Volumes/.../file.txt", "r")  → FUSE caches inode
+        Cell B: open("/Volumes/.../file.txt", "r")  → FUSE cache evicted → FileNotFoundError
+
+    File exists on disk — the error is caused by the FUSE kernel cache being evicted
+    between the two reads. Adding a delay before the second open fixes it. The robust
+    fix is safe_read_file() from aidp_compat which retries automatically.
+
+    Only flags the SECOND (and later) reads of the same path — the first read is safe.
+    Both literal paths and variable names are tracked.
+
+    Returns:
+        dict mapping cell_index -> list of double_read risk dicts.
+    """
+    # Track first-seen cell index for each path/variable
+    first_seen: Dict[str, int] = {}   # identifier -> cell_idx of first read
+    risks: Dict[int, List[dict]] = defaultdict(list)
+
+    for cell_idx, source in enumerate(all_sources):
+        if not source.strip():
+            continue
+        reads = _extract_file_reads(source)
+        for identifier, kind in reads:
+            if identifier in first_seen:
+                first_cell = first_seen[identifier]
+                if first_cell == cell_idx:
+                    # Same cell — already flagged by volumes_double_read FUSE_PATTERN
+                    continue
+                # Cross-cell second read — flag this cell
+                already = any(
+                    r["identifier"] == identifier
+                    for r in risks[cell_idx]
+                )
+                if not already:
+                    risks[cell_idx].append({
+                        "type": "fuse_double_read",
+                        "severity": "HIGH",
+                        "identifier": identifier,
+                        "kind": kind,
+                        "first_read_cell": first_cell,
+                        "fix": (
+                            f"FUSE double-read risk: "
+                            f"{'path' if kind == 'literal' else 'variable'} "
+                            f"'{identifier}' first read in cell {first_cell}, "
+                            f"re-read here — FUSE inode cache may be evicted between reads. "
+                            f"Replace open({identifier}, 'r') with: "
+                            f"from aidp_compat import safe_read_file; "
+                            f"content = safe_read_file({identifier})"
+                        ),
+                    })
+            else:
+                first_seen[identifier] = cell_idx
 
     return dict(risks)
 
@@ -490,6 +661,24 @@ async def analyze_notebook_cells(
                     f"[stale_lazy_eval] '{risk['dataframe']}' read in cell {risk['read_cell']}, "
                     f"source overwritten in cell {risk['overwritten_by_cell']} — "
                     f"inject safe_materialize({risk['dataframe']}) before write"
+                )
+                if fix_msg not in plans[cell_idx]["changes_needed"]:
+                    plans[cell_idx]["changes_needed"].append(fix_msg)
+
+    # Phase 1c: Cross-cell FUSE double-read detection
+    # Tracks every open(..., "r") across all cells — flags second reads of the same
+    # path/variable as fuse_double_read risks (FUSE inode cache eviction between reads).
+    double_read_risks = detect_double_read_risks(all_sources)
+    if double_read_risks:
+        _log(f"Double-read scan: {sum(len(v) for v in double_read_risks.values())} risk(s) across {len(double_read_risks)} cell(s)")
+    for cell_idx, risks in double_read_risks.items():
+        if cell_idx < len(plans):
+            for risk in risks:
+                plans[cell_idx]["fuse_risks"].append(risk)
+                fix_msg = (
+                    f"[fuse_double_read] '{risk['identifier']}' first read in cell "
+                    f"{risk['first_read_cell']}, re-read here — "
+                    f"replace open({risk['identifier']}, 'r') with safe_read_file({risk['identifier']})"
                 )
                 if fix_msg not in plans[cell_idx]["changes_needed"]:
                     plans[cell_idx]["changes_needed"].append(fix_msg)

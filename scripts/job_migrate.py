@@ -351,13 +351,66 @@ Rules:
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.4):  # keep in sync with aidp_compat/__version__
 - Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
 - Replace pandas df.to_csv() with safe_pandas_to_csv()
 - Replace df.write.json(path) followed by spark.read.json(path) (or any write→read on same /Volumes path) with safe_write_parquet/safe_pandas helpers — JSON has the SAME FUSE consistency risk as parquet, not less
 - These handle AIDP /Volumes FUSE write-then-read consistency automatically — applies to ALL formats: parquet, JSON, CSV, pickle
+
+CRITICAL - FUSE DOUBLE-READ FileNotFoundError (cell_plan fuse_risks type=fuse_double_read or volumes_file_read):
+Reading the same /Volumes file more than once causes intermittent FileNotFoundError even though
+the file exists. FUSE evicts the kernel inode cache between reads — the second open() fails.
+Confirmed: dicretizer_quality23.txt in Sigmoid_Optimizer_Realtime (Gaurav Jain, 06-Apr-2026).
+
+Pattern:
+  Cell A: with open("/Volumes/.../file.txt", "r") as f: data = f.read()    ← FUSE caches inode
+  Cell B: with open("/Volumes/.../file.txt", "r") as f: data = f.read()    ← cache evicted → BOOM
+  Also occurs inside a class when two methods both open() the same path.
+
+Rules:
+1. If cell_plan flags fuse_double_read or volumes_file_read risk, replace ALL open(path, "r")
+   and open(path, "rb") calls on /Volumes paths with safe_read_file():
+   from aidp_compat import safe_read_file
+   content = safe_read_file(path)           # text (default)
+   content = safe_read_file(path, mode="rb")  # binary
+
+2. For classes that read the same file in multiple methods, add safe_read_file() to every
+   method that opens the file — not just the second one.
+
+3. If reading JSON:
+   import json
+   content = json.loads(safe_read_file(path))
+
+4. If reading CSV with pandas (pd.read_csv), pandas has its own retry — use safe_read_file
+   only for bare open() calls. pd.read_csv is generally safe on /Volumes for single reads.
+
+5. Variable paths are equally risky — apply safe_read_file even when path is a variable:
+   content = safe_read_file(config_path)   # not open(config_path, "r")
+
+CRITICAL - TENSORFLOW SAVEDMODEL ON /VOLUMES (cell_plan fuse_risks type=tensorflow_savedmodel_*):
+TF SavedModel files on /Volumes intermittently fail with:
+  Input/output error [Op:RestoreV2]
+Root cause: TF's C++ RestoreV2 reads variables.index + variables.data-* shards atomically.
+FUSE may not have propagated all shards yet — intermittent, hard to reproduce in testing.
+
+Rules:
+1. After ANY model.save() or tf.saved_model.save() to /Volumes, inject time.sleep(5):
+   model.save("/Volumes/.../model.savedmodel")
+   time.sleep(5)  # AIDP: wait for FUSE to flush all variable shards
+
+2. Replace ALL tf.keras.models.load_model("/Volumes/...") with load_saved_model_from_volumes():
+   from aidp_compat import load_saved_model_from_volumes
+   model = load_saved_model_from_volumes("/Volumes/.../model.savedmodel")
+   model = load_saved_model_from_volumes(path, custom_objects={"MyLayer": MyLayer})
+
+3. Same rule when the path is a variable (e.g. model_path = f"/Volumes/.../{date}/model"):
+   model.save(model_path); time.sleep(5)
+   model = load_saved_model_from_volumes(model_path)
+
+4. If the model was saved in a prior cell/job, still use load_saved_model_from_volumes() —
+   FUSE cache may be cold even for previously-written files.
 
 CRITICAL - STALE SPARK LAZY EVAL (cell_plan fuse_risks type=stale_lazy_eval):
 Spark lazy evaluation problem — if the cell plan flags a stale_lazy_eval risk, you MUST inject
@@ -450,7 +503,6 @@ CODE FIXES (direct replacements, no data loss):
   own dbutils or calls entry_point without dbutils, replace with:
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
-- FUSE double-read FileNotFoundError on /Volumes: from aidp_compat import safe_read_file; content = safe_read_file(path)
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
 
 WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
