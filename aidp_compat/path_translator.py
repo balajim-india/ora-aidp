@@ -132,16 +132,36 @@ class PathTranslator:
         return original
 
     def _translate_dbfs(self, path: str) -> str:
-        """Translate DBFS path."""
+        """Translate DBFS path to AIDP /Volumes mount.
+
+        In Databricks, /dbfs/ and dbfs:/ are filesystem views of DBFS (backed by S3).
+        In AIDP, the equivalent Volume is mounted at:
+            /Volumes/{catalog}/{schema}/dbfs/
+        where catalog and schema default to 'default'.
+
+        So:
+            /dbfs/FileStore/x  →  /Volumes/default/default/dbfs/FileStore/x
+            dbfs:/FileStore/x  →  /Volumes/default/default/dbfs/FileStore/x
+
+        Override via AIDP_DBFS_PREFIX env var or 'dbfs_root' in the path config file.
+        """
         # Check if it's a mount point reference
         if path.startswith("/mnt/"):
             return self._translate_mount(path)
 
-        # Map to DBFS root (OCI bucket)
+        # Explicit dbfs_root takes priority (from config file or env var)
         if self._dbfs_root:
             return f"{self._dbfs_root.rstrip('/')}{path}"
 
-        return path
+        # Default AIDP convention: /Volumes/{catalog}/{schema}/dbfs
+        # catalog/schema default to 'default'; override via env vars
+        catalog = os.environ.get("AIDP_DBFS_CATALOG", "default")
+        schema = os.environ.get("AIDP_DBFS_SCHEMA", "default")
+        aidp_prefix = os.environ.get(
+            "AIDP_DBFS_PREFIX",
+            f"/Volumes/{catalog}/{schema}/dbfs"
+        )
+        return f"{aidp_prefix.rstrip('/')}{path}"
 
     def _translate_mount(self, path: str) -> str:
         """Translate mount point path."""

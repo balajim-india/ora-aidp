@@ -309,6 +309,28 @@ CRITICAL - SLACK / NOTIFICATIONS:
 - Replace Slack/notification cells with a comment: # SKIP: Slack notification disabled for AIDP migration
 - This includes: requests.post to Slack webhooks, send_slack_message, slack_alert, etc.
 
+CRITICAL - DBFS PATH TRANSLATION (/dbfs/ and dbfs:/):
+In Databricks, /dbfs/ and dbfs:/ are filesystem views of DBFS (backed by S3 mounts).
+In AIDP, the equivalent Volume is mounted at /Volumes/{catalog}/{schema}/dbfs/
+(catalog and schema both default to 'default' in Navi's AIDP environment).
+
+Translation rules — apply to ALL path strings in the cell, including f-strings and variables:
+  /dbfs/FileStore/x  →  /Volumes/default/default/dbfs/FileStore/x
+  dbfs:/FileStore/x  →  /Volumes/default/default/dbfs/FileStore/x
+
+Two scenarios:
+1. HARDCODED path in notebook (most common):
+   BEFORE: base_path = "/dbfs/FileStore/bsrisk"
+   AFTER:  base_path = "/Volumes/default/default/dbfs/FileStore/bsrisk"
+   Or use: from aidp_compat import translate_path; base_path = translate_path("/dbfs/FileStore/bsrisk")
+
+2. PATH LOADED FROM DB/CONFIG (cell_plan risks: dbfs_path_from_config):
+   Wrap runtime values with translate_path() — handles /dbfs/, dbfs:/, s3://, /mnt/ all at once:
+   from aidp_compat import translate_path
+   raw = spark.sql("SELECT path FROM config.paths WHERE name='model'").collect()[0][0]
+   path = translate_path(raw)
+   AND call make_note("dbfs_path_from_config: path from DB — verify translation at runtime")
+
 CRITICAL - OCI STORAGE PATH RULES:
 - S3 paths (s3://bucket/...) must be translated to OCI (oci://oci-bucket@namespace/...)
 - The S3-to-OCI bucket mapping is provided in the context below
