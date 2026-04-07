@@ -2000,6 +2000,16 @@ else:
         return None
 
 
+def _collect_missing_run_deps(deps_list: list) -> list:
+    """Recursively collect external run_dep paths where exists=False."""
+    result = []
+    for rd in deps_list:
+        if rd.get("location") == "external" and rd.get("exists") is False:
+            result.append(rd["path"])
+        result.extend(_collect_missing_run_deps(rd.get("nested_deps", [])))
+    return result
+
+
 # ─── Job Processing ──────────────────────────────────────────────────
 
 async def process_job(job: dict, session: AIDPSession) -> dict:
@@ -2076,14 +2086,7 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                 continue
 
             # Check if any external %run deps are missing (from manifest run_deps)
-            def _collect_missing(deps_list):
-                result = []
-                for rd in deps_list:
-                    if rd.get("location") == "external" and rd.get("exists") is False:
-                        result.append(rd["path"])
-                    result.extend(_collect_missing(rd.get("nested_deps", [])))
-                return result
-            missing_deps = _collect_missing(task.get("run_deps", []))
+            missing_deps = _collect_missing_run_deps(task.get("run_deps", []))
             if missing_deps:
                 tprint(f"  SKIP {task_key}: {len(missing_deps)} external dep(s) missing: {missing_deps}")
                 task_results[task_key] = {"path": nb_path, "task": task_key, "status": "SKIP_MISSING_DEPS",
