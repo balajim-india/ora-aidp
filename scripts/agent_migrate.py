@@ -315,8 +315,6 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
   ```
   from aidp_compat import dbutils, display, displayHTML, sql, translate_path
   ```
-- Convert %sql to sql('''...''')
-- Convert %run /path to dbutils.notebook.run(translate_path("/path.ipynb"), timeout=0)
 - Convert %pip install to: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
@@ -328,8 +326,8 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 
-FIX_PROMPT = """You are fixing a PySpark cell that failed on OCI AIDP (Spark 3.5.0).
-Keep the fix minimal. Return ONLY the fixed Python code, no markdown.
+FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
+Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
 Key AIDP facts:
 - aidp_compat is installed as a cluster library (just import it directly)
