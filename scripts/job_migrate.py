@@ -68,6 +68,14 @@ MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
 CONSECUTIVE_NB_FAIL_THRESHOLD = 2  # stop entire job
 
+# Detect AIDP compute cluster paused/down.
+# When the Dataflow compute cluster is not running, AIDP prints this in the kernel output
+# rather than raising an exception. The Python kernel (WS) stays alive — only Spark is down.
+# Fix: disconnect + reconnect the WS (triggers AIDP to resume the compute cluster).
+_CLUSTER_DOWN_RE = re.compile(
+    r"Compute cluster [a-z0-9.\-:]+ is not running", re.IGNORECASE
+)
+
 # ─── OCI / Download ──────────────────────────────────────────────────
 
 _SIGNER = None
@@ -436,6 +444,53 @@ Use cache()+count() (safe_materialize default) for medium DataFrames that fit in
 Use checkpoint (large=True) for large DataFrames or complex multi-stage lineages.
 Always call safe_unpersist(df) after the write to release cluster memory.
 
+CRITICAL - PACKAGE FUSE RISKS (cell_plan fuse_risks type=risky_package):
+If cell_plan["fuse_risks"] contains risky_package entries, apply these fixes proactively:
+
+joblib (HIGH):
+  joblib.dump(obj, "/Volumes/...") → from aidp_compat import safe_joblib_dump; safe_joblib_dump(obj, "/Volumes/...")
+  joblib.load("/Volumes/...") → from aidp_compat import safe_joblib_load; safe_joblib_load("/Volumes/...")
+
+optuna (HIGH):
+  optuna.create_study(storage="sqlite:////Volumes/...") →
+    from aidp_compat import safe_optuna_create_study, finalize_optuna_study
+    study = safe_optuna_create_study(name, storage_path="/Volumes/.../study.db")
+    study.optimize(objective, n_trials=N)
+    finalize_optuna_study(study)   # copies DB from /tmp to /Volumes/ after optimize()
+
+mlflow (MEDIUM):
+  mlflow.set_tracking_uri with Databricks/azuredatabricks URL → mlflow.set_tracking_uri("file:///tmp/mlruns")
+  mlflow.set_experiment("/Users/x@navi.com/...") → mlflow.set_experiment("flat_experiment_name")
+  Avoid /Volumes/ as artifact store — use /tmp/mlartifacts or omit artifact_location
+  If MLflow tracking fails after 2 attempts, comment it out with:
+    # TODO: MLflow — disabled for AIDP migration; re-enable after configuring AIDP MLflow tracking server
+    print("AIDP: MLflow tracking skipped")
+
+torch/transformers (HIGH):
+  torch.save(obj, "/Volumes/...") → write to /tmp/ then copy:
+    import tempfile, shutil, time
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pt") as tmp: tmp_path = tmp.name
+    torch.save(obj, tmp_path); shutil.copy2(tmp_path, "/Volumes/..."); time.sleep(3); os.unlink(tmp_path)
+  torch.load("/Volumes/...") → add time.sleep(3) before load
+  .save_pretrained("/Volumes/...") → save to /tmp/ then shutil.copytree() to /Volumes/
+
+h5py (HIGH): h5py.File("/Volumes/...") → use /tmp/ path, close file, then shutil.copy2() to /Volumes/
+
+sqlite3 (HIGH): sqlite3.connect("/Volumes/...") → connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
+
+xgboost/lightgbm/catboost (MEDIUM): add time.sleep(3) before model_file= load, or save to /tmp/ + copy
+
+CRITICAL - SCALA MAGIC CELLS (%%scala):
+When a cell uses %%scala magic, DO NOT skip it. AIDP kernel is Python-only — port to Python:
+1. Scala UDF registrations (spark.udf.register): port the Scala lambda to a Python UDF:
+   spark.udf.register("fn_name", lambda x: ..., StringType())
+   Or for complex logic: def py_fn(x): ...; spark.udf.register("fn_name", py_fn, StringType())
+2. Scala DataFrame transformations: rewrite as equivalent PySpark operations
+3. Use run_on_cluster to test the Python UDF before submitting
+4. Only skip (comment out) if the Scala code uses an irreplaceable JVM-specific library (e.g. entity_decrypt):
+   # AIDP: entity_decrypt disabled — requires AWS Secrets Manager key, no OCI equivalent
+5. Do NOT add high_risk_skip — attempt the port first
+
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
 - No fallback/hack workarounds - fix the root cause
@@ -504,6 +559,11 @@ CODE FIXES (direct replacements, no data loss):
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
+- df.write.mode('overwrite').saveAsTable(tbl) immediately followed by spark.table(tbl):
+  Prefer (a) reuse the DataFrame variable directly, or (b) spark.catalog.refreshTable(tbl) between write and read:
+    df.write.mode("overwrite").saveAsTable(tbl)
+    spark.catalog.refreshTable(tbl)  # AIDP: ensure catalog sees updated table before read
+    result = spark.table(tbl)
 
 WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
 
@@ -751,6 +811,15 @@ print(src)
 
             status = result.get("status", "error")
             output = format_outputs(result.get("outputs", []))
+
+            # Cluster-down detection: reconnect WS + re-execute (same as main loop)
+            if _CLUSTER_DOWN_RE.search(output or ""):
+                log.log(f"    [child:{child_name}] Cell {ci}: AIDP compute cluster down — reconnecting WS...")
+                await session.force_reconnect()
+                log.log(f"    [child:{child_name}] Cell {ci}: retrying after reconnect...")
+                result = await session.execute(exec_code, timeout=14400)
+                status = result.get("status", "error")
+                output = format_outputs(result.get("outputs", []))
 
             # Quick check: did it work?
             has_error = False
@@ -1201,6 +1270,34 @@ async def process_notebook(
                 status = result.get("status", "error")
                 raw_outputs = result.get("outputs", [])
                 output = format_outputs(raw_outputs)
+
+                # ── Cluster-down detection: reconnect WS + re-execute ──
+                # When the AIDP Dataflow compute cluster is paused, the Python kernel
+                # stays alive but Spark is unavailable. AIDP prints "Compute cluster X
+                # is not running" in the cell output (status=ok, but Spark dead).
+                # Fix: disconnect + reconnect the WS transport. This triggers AIDP to
+                # resume the compute cluster. Then replay bootstrap + recent cells to
+                # restore kernel state, and re-execute the current cell.
+                if _CLUSTER_DOWN_RE.search(output or ""):
+                    log.log(f"Cell {i}/{total_cells}: AIDP compute cluster down — reconnecting WS...")
+                    await session.force_reconnect()
+                    log.log(f"Cell {i}/{total_cells}: WS reconnected — replaying bootstrap...")
+                    try:
+                        await session.execute(bootstrap, timeout=60)
+                        if parameters:
+                            await session.execute(params_code, timeout=60)
+                        for prev_code in executed_code[-5:]:
+                            try:
+                                await session.execute(prev_code, timeout=120)
+                            except Exception:
+                                pass
+                    except Exception as replay_err:
+                        log.log(f"Cell {i}/{total_cells}: bootstrap replay failed: {replay_err}")
+                    log.log(f"Cell {i}/{total_cells}: retrying cell after reconnect...")
+                    result = await session.execute(current_code, timeout=14400)
+                    raw_outputs = result.get("outputs", [])
+                    output = format_outputs(raw_outputs)
+                    status = result.get("status", "error")
 
                 # Debug: log raw result if output is empty on error
                 if status != "ok" and not output:

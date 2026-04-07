@@ -426,6 +426,19 @@ with builtins.open('{remote_path}', 'r') as f:
                     await asyncio.sleep(5)
         print(f"[cluster] All fresh session attempts failed — cluster may be unavailable")
 
+    async def force_reconnect(self):
+        """Immediately reconnect the WebSocket transport on demand.
+
+        Call this when cell output contains "Compute cluster ... is not running".
+        Reconnecting the WS to the existing kernel may trigger AIDP to resume the
+        underlying Dataflow compute cluster. If reconnect fails (cluster truly dead),
+        falls through to _do_fresh_session which creates a new kernel.
+
+        Safe to call from outside the lock — _do_recycle_async acquires the lock.
+        """
+        print("[cluster] force_reconnect() called — triggering WS reconnect...")
+        await self._do_recycle_async()
+
     @property
     def session_id(self):
         return self._session.session_id if self._session else None

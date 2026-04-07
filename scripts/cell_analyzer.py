@@ -16,8 +16,23 @@ Each cell gets:
 import json
 import re
 import os
+import sys
 from collections import defaultdict
 from typing import List, Dict, Optional, Any, Tuple
+
+# Import FUSE risky package database from fuse_scanner (same directory)
+try:
+    _scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    from fuse_scanner import FUSE_RISKY_PACKAGES, extract_imports, _build_import_index
+    _FUSE_IMPORT_INDEX = _build_import_index()
+except Exception:
+    FUSE_RISKY_PACKAGES = {}
+    _FUSE_IMPORT_INDEX = {}
+
+    def extract_imports(src: str) -> list:
+        return []
 
 # FUSE risk patterns to detect
 FUSE_PATTERNS = [
@@ -197,6 +212,34 @@ RISK_PATTERNS = [
             "For save: add time.sleep(5) after model.save(path). "
             "For load: replace load_model(path) with load_saved_model_from_volumes(path) "
             "from aidp_compat — copies model to /tmp before loading."
+        ),
+    },
+    {
+        # %%scala magic cells share the same SparkSession on Databricks but AIDP is
+        # Python-only. Opus should port the Scala logic to Python (UDFs, DataFrame ops)
+        # rather than skipping — only skip if JVM-specific library has no Python equiv.
+        "name": "scala_magic",
+        "pattern": r"^%%scala",
+        "severity": "HIGH",
+        "fix": (
+            "%%scala cell — AIDP kernel is Python-only. Port to Python: "
+            "(1) Scala UDF registrations → spark.udf.register('name', python_fn, ReturnType()); "
+            "(2) DataFrame ops → PySpark equivalents. "
+            "Use run_on_cluster to verify. Only comment out if JVM-only library (e.g. entity_decrypt) — "
+            "add: # AIDP: <feature> disabled — Scala-only library, no Python equivalent"
+        ),
+    },
+    {
+        # Cross-language UDF registration — e.g. Scala UDF registered and called from Python.
+        # AIDP Python kernel cannot access Scala-registered UDFs.
+        "name": "cross_lang_udf",
+        "pattern": r"\.udf\.register\s*\(.*(?:StringType|IntegerType|ArrayType|DoubleType|LongType|BooleanType)",
+        "severity": "HIGH",
+        "fix": (
+            "Cross-language UDF registration — verify it uses Python lambda or function "
+            "(safe on AIDP). If originally a Scala UDF, re-register as Python UDF: "
+            "spark.udf.register('name', python_fn, StringType()). "
+            "Use run_on_cluster to test the Python UDF returns expected results."
         ),
     },
 ]
@@ -537,7 +580,10 @@ def analyze_cell_static(cell_index: int, cell_source: str,
             if match.split(".")[0] not in ("os", "sys", "json", "re", "spark", "dbutils", "np", "pd", "self", "optuna"):
                 plan["table_refs"].append(match)
 
-    # Detect FUSE risks
+    # Populate dependencies (imports used in this cell)
+    plan["dependencies"] = extract_imports(source)
+
+    # Detect FUSE risks from explicit write/read patterns
     for fuse in FUSE_PATTERNS:
         if re.search(fuse["pattern"], source):
             risk = {"name": fuse["name"], "fix": fuse["fix"]}
@@ -548,6 +594,28 @@ def analyze_cell_static(cell_index: int, cell_source: str,
             else:
                 risk["severity"] = "MEDIUM"
             plan["fuse_risks"].append(risk)
+
+    # Detect FUSE risks from risky package imports
+    seen_risky_pkgs: set[str] = set()
+    for imp in plan["dependencies"]:
+        pkg_key = _FUSE_IMPORT_INDEX.get(imp)
+        if not pkg_key or pkg_key in seen_risky_pkgs:
+            continue
+        seen_risky_pkgs.add(pkg_key)
+        pkg_info = FUSE_RISKY_PACKAGES[pkg_key]
+        # Only flag if at least one risky call pattern is present in this cell
+        matched = any(re.search(pat, source) for pat in pkg_info.get("patterns", []))
+        if matched:
+            plan["fuse_risks"].append({
+                "type": "risky_package",
+                "name": f"risky_package_{pkg_key}",
+                "package": pkg_key,
+                "severity": pkg_info["risk"],
+                "fix": pkg_info["mitigation"],
+            })
+            change = f"[{pkg_key} FUSE] {pkg_info['mitigation']}"
+            if change not in plan["changes_needed"]:
+                plan["changes_needed"].append(change)
 
     # Detect Databricks patterns
     for db_pat in DATABRICKS_PATTERNS:

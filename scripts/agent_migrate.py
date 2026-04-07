@@ -393,7 +393,10 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Replace with: df = spark.table("tbl").filter(~condition); df.write.mode("overwrite").saveAsTable("tbl")
 - NoCredentialsError from boto3 / botocore:
   No AWS credentials on AIDP. Use describe_table/explore_path to find the data in the AIDP catalog
-  or OCI Object Storage, then read from there. Or use aidp_compat.read_s3_object / get_glue_table_s3_location."""
+  or OCI Object Storage, then read from there. Or use aidp_compat.read_s3_object / get_glue_table_s3_location.
+- AttributeError: 'MlflowClient' object has no attribute 'get_latest_versions':
+  MLflow 3.x removed get_latest_versions(). Replace with:
+  client.search_model_versions(f"name='{model_name}'", max_results=1, order_by=["version_number DESC"])[0]"""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -751,6 +754,9 @@ async def _handle_scan_sensitive_info(notebook_path: str, session, log_fn=None) 
         ("slack_webhook", r'hooks\.slack\.com/services/[A-Za-z0-9/]+'),
         ("navi_internal", r'navi-ppl\.in|ds-internal-gateway'),
         ("databricks_api", r'azuredatabricks\.net|api/2\.0/jobs'),
+        # MLflow tracking URI with embedded credentials (user:password@host)
+        # e.g. mlflow.set_tracking_uri("https://admin:secret@mlflow-oci.prod.navi-sa.in")
+        ("mlflow_embedded_creds", r'mlflow\.set_tracking_uri\s*\([^)]*://[^:]+:[^@]+@'),
     ]
 
     # Read notebook via cluster — cap at 150 cells to stay within AIDP output limits
@@ -910,7 +916,17 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         if session:
             try:
                 result = await session.execute(code, timeout=120)
-                return _extract_output(result)
+                output = _extract_output(result)
+                # Detect AIDP compute cluster down — surface clearly so Opus doesn't
+                # try to "fix" the cell code. The main execution loop handles reconnect.
+                import re as _re
+                if _re.search(r"Compute cluster [a-z0-9.\-:]+ is not running", output or "", _re.IGNORECASE):
+                    return (
+                        "[INFRA] AIDP compute cluster is paused — this is NOT a code error. "
+                        "The main cell execution loop will reconnect automatically. "
+                        "Do not modify the cell code. Skip this tool call and proceed with submit_code."
+                    )
+                return output
             except Exception as e:
                 return f"Execution error: {str(e)[:300]}"
         else:
