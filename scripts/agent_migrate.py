@@ -343,7 +343,8 @@ CRITICAL - OCI Path Resolution:
 - The S3 bucket name maps to an OCI bucket name, and each OCI bucket has a specific namespace
 - Use the suggest_oci_path tool to find the correct OCI path for any S3/DBFS path
 - Use the explore_path tool to verify a path exists BEFORE writing code that reads from it
-- Use run_on_cluster to test data availability, check schemas, or debug
+- Use run_on_cluster to test data availability, check schemas, debug, or validate that a variable
+  is defined (run_on_cluster runs in the MAIN kernel and shares all variables from prior cells)
 - IMPORTANT: Many OCI buckets are in DIFFERENT namespaces (cross-tenancy). The namespace in the OCI path
   must match where the data actually lives, which may NOT be the AIDP workspace namespace (bmhoofc0wv5e).
 - If a path doesn't exist, use tools to find where the data actually is before rewriting code.
@@ -420,6 +421,7 @@ OCI_PATH_TOOLS = [
     {
         "name": "explore_path",
         "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -428,12 +430,14 @@ OCI_PATH_TOOLS = [
                     "description": "The storage path to explore. Examples: 'oci://bucket@namespace/prefix/', 'oci://bucket@namespace/path/*.parquet', 's3://bucket/prefix/'"
                 }
             },
-            "required": ["path"]
+            "required": ["path"],
+            "additionalProperties": False
         }
     },
     {
         "name": "suggest_oci_path",
         "description": "Given an S3, DBFS, or OCI path, look up the correct OCI path from the S3-to-OCI bucket mapping. Use this when you see an S3 path (s3://...) or a DBFS path (dbfs:/...) or an OCI path with the wrong namespace and need to find the correct OCI equivalent. Returns suggested oci:// paths with the right bucket name and namespace.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -442,12 +446,14 @@ OCI_PATH_TOOLS = [
                     "description": "The path to look up. Can be s3://, dbfs:/, /mnt/, or oci:// with potentially wrong namespace."
                 }
             },
-            "required": ["path"]
+            "required": ["path"],
+            "additionalProperties": False
         }
     },
     {
         "name": "search_catalog",
         "description": "Search the AIDP Spark catalog for tables matching a query string. Use this to find if a table exists as a registered Spark table instead of reading from raw paths.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -456,12 +462,14 @@ OCI_PATH_TOOLS = [
                     "description": "The table name or partial name to search for. Example: 'interactions', 'loan_dues', 'allocation'"
                 }
             },
-            "required": ["query"]
+            "required": ["query"],
+            "additionalProperties": False
         }
     },
     {
         "name": "run_on_cluster",
         "description": "Execute arbitrary Python/PySpark code on the AIDP cluster and return the output. Use this to: check table schemas (spark.sql('DESCRIBE table').show()), test data availability (spark.read.parquet('path').count()), inspect DataFrames, list files, or debug issues. The cluster has spark, sc, and aidp_compat available. Code must use print() to produce output. Keep code short and focused - this is for exploration, not for producing the final cell code.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -470,12 +478,14 @@ OCI_PATH_TOOLS = [
                     "description": "Python/PySpark code to execute. Must use print() for output. Example: \"print(spark.sql('SHOW TABLES IN collection').collect()[:10])\""
                 }
             },
-            "required": ["code"]
+            "required": ["code"],
+            "additionalProperties": False
         }
     },
     {
         "name": "describe_table",
         "description": "Get the schema (columns, types) of a Spark table or view. Use this to understand what columns are available in a table before writing code that references specific column names.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -484,26 +494,30 @@ OCI_PATH_TOOLS = [
                     "description": "Fully qualified table name. Example: 'collection.loan_dues_all', 'default.my_table'"
                 }
             },
-            "required": ["table_name"]
+            "required": ["table_name"],
+            "additionalProperties": False
         }
     },
     {
         "name": "list_schemas_and_tables",
         "description": "List available Spark schemas (databases) and optionally tables within a specific schema. Use this to discover what data is registered in the AIDP Spark catalog.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
                 "schema": {
-                    "type": "string",
-                    "description": "Optional: specific schema to list tables from. If omitted, lists all schemas."
+                    "type": ["string", "null"],
+                    "description": "Specific schema to list tables from. Pass null to list all schemas."
                 }
             },
-            "required": []
+            "required": ["schema"],
+            "additionalProperties": False
         }
     },
     {
         "name": "submit_code",
         "description": "Submit your final migrated or fixed Python code. You MUST call this tool to return your answer. Put the complete executable Python code in the 'code' field. Do NOT include markdown fences, explanations, or prose - ONLY valid Python code that can be exec()'d.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -512,12 +526,14 @@ OCI_PATH_TOOLS = [
                     "description": "The complete Python code. Must be valid, executable Python. No markdown, no prose, no explanations."
                 }
             },
-            "required": ["code"]
+            "required": ["code"],
+            "additionalProperties": False
         }
     },
     {
         "name": "read_notebook_source",
         "description": "Read the source code of a notebook from the AIDP workspace. Use this to understand dependent notebooks referenced via %run or dbutils.notebook.run - check function definitions, imports, variable assignments etc.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -526,12 +542,14 @@ OCI_PATH_TOOLS = [
                     "description": "Path to the notebook in the AIDP workspace. Example: 'Users/karthik.balaji@navi.com/Utils/Data_Utils.ipynb'"
                 }
             },
-            "required": ["path"]
+            "required": ["path"],
+            "additionalProperties": False
         }
     },
     {
         "name": "inspect_package_source",
         "description": "Look up the source code of a function, class, or method from an installed Python package on the AIDP cluster. Use this to understand how a dependency works - e.g., how aidp_dbutils._DBUtils.run() is implemented, or what pyspark.sql.functions.sum does vs builtins.sum.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -544,16 +562,18 @@ OCI_PATH_TOOLS = [
                     "description": "Function or class name. Example: 'safe_pickle_dump', 'sum', '_DBUtils'"
                 },
                 "method": {
-                    "type": "string",
-                    "description": "Optional: method name if inspecting a class method. Example: 'run'"
+                    "type": ["string", "null"],
+                    "description": "Method name if inspecting a class method. Pass null if not applicable. Example: 'run'"
                 }
             },
-            "required": ["module", "name"]
+            "required": ["module", "name", "method"],
+            "additionalProperties": False
         }
     },
     {
         "name": "summarize_notebook",
         "description": "Get a concise summary of a notebook's purpose, key functions, imports, and variables it defines. Uses a fast model (Sonnet) for summarization. Results are cached - calling this twice with the same path returns the cached summary instantly.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -562,7 +582,8 @@ OCI_PATH_TOOLS = [
                     "description": "Path to the notebook. Example: 'Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime/Optimiser_Utils/0_Config.ipynb'"
                 }
             },
-            "required": ["path"]
+            "required": ["path"],
+            "additionalProperties": False
         }
     },
     {
@@ -575,6 +596,7 @@ OCI_PATH_TOOLS = [
             "Notes are truncated to 500 characters. Multiple notes can be made; the last one is "
             "stored in the cell history entry. All notes are appended to the cell source's fix log comment."
         ),
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -583,7 +605,8 @@ OCI_PATH_TOOLS = [
                     "description": "Your note about this cell — migration concerns, root causes, or important observations. Max 500 chars."
                 }
             },
-            "required": ["note"]
+            "required": ["note"],
+            "additionalProperties": False
         }
     },
     {
@@ -594,24 +617,34 @@ OCI_PATH_TOOLS = [
             "and a short output preview. Use this to scan backwards and find which index "
             "caused the root-cause issue before calling fixup_cell."
         ),
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
-                "from_index": {"type": "integer", "description": "Start index (inclusive). Use negative for tail: -20 = last 20."},
-                "to_index":   {"type": "integer", "description": "End index (exclusive). Omit for end of history."}
+                "from_index": {
+                    "type": ["integer", "null"],
+                    "description": "Start index (inclusive). Use negative for tail: -20 = last 20. Pass null to start from beginning."
+                },
+                "to_index": {
+                    "type": ["integer", "null"],
+                    "description": "End index (exclusive). Pass null for end of history."
+                }
             },
-            "required": []
+            "required": ["from_index", "to_index"],
+            "additionalProperties": False
         }
     },
     {
         "name": "get_history_entry",
         "description": "Get full details of a single history entry including its complete code. Use after get_cell_history identifies a suspicious entry.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
                 "index": {"type": "integer", "description": "The history entry index."}
             },
-            "required": ["index"]
+            "required": ["index"],
+            "additionalProperties": False
         }
     },
     {
@@ -630,6 +663,7 @@ OCI_PATH_TOOLS = [
             "Optionally provide fixed_code for the target cell to replace its code before replay begins. "
             "For child notebook cells (is_child=True), fixed_code also patches the notebook file on-cluster."
         ),
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -642,16 +676,18 @@ OCI_PATH_TOOLS = [
                     "description": "Your diagnosis of the root cause. Injected into the fix context for every replayed cell."
                 },
                 "fixed_code": {
-                    "type": "string",
-                    "description": "Optional: your fixed version of the target cell's code. If provided, replaces the target cell's code before replay. Also patches the child notebook file if is_child=True."
+                    "type": ["string", "null"],
+                    "description": "Your fixed version of the target cell's code. Pass null if not providing a fix upfront. If provided, replaces the target cell's code before replay. Also patches the child notebook file if is_child=True."
                 }
             },
-            "required": ["start_index", "why"]
+            "required": ["start_index", "why", "fixed_code"],
+            "additionalProperties": False
         }
     },
     {
         "name": "scan_sensitive_info",
         "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal Navi endpoints (navi-ppl.in, ds-internal-gateway), and Databricks REST API calls. Returns list of matches with cell index, pattern type, and matched line. Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -660,26 +696,30 @@ OCI_PATH_TOOLS = [
                     "description": "Absolute path to the notebook file on the cluster (e.g. /Workspace/Users/.../notebook.ipynb)"
                 }
             },
-            "required": ["notebook_path"]
+            "required": ["notebook_path"],
+            "additionalProperties": False
         }
     },
     {
         "name": "get_job_parameters",
         "description": "Get job-level parameters for the current task from the job manifest. Use when dbutils.widgets.get(name) raises ValueError — the parameter value may be defined at the job level, not in the notebook itself.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
                 "task_key": {
-                    "type": "string",
-                    "description": "Task key to look up parameters for. Leave empty to use the current task."
+                    "type": ["string", "null"],
+                    "description": "Task key to look up parameters for. Pass null to use the current task."
                 }
             },
-            "required": []
+            "required": ["task_key"],
+            "additionalProperties": False
         }
     },
     {
         "name": "get_tool_output",
         "description": "Retrieve the full untruncated output of a previous tool call that was truncated to save context space. The filename is shown in the truncation notice (e.g. 'tool_003_run_on_cluster.txt'). Use this when you need details that were cut off.",
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
@@ -688,7 +728,8 @@ OCI_PATH_TOOLS = [
                     "description": "Filename from the truncation notice, e.g. 'tool_003_run_on_cluster.txt'"
                 }
             },
-            "required": ["filename"]
+            "required": ["filename"],
+            "additionalProperties": False
         }
     },
 ]
@@ -978,8 +1019,8 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         return f"Note recorded ({len(raw_note)} chars). Total notes this cell: {len(_current_cell_notes)}."
 
     elif tool_name == "get_cell_history":
-        from_idx = tool_input.get("from_index", 0)
-        to_idx   = tool_input.get("to_index", None)
+        from_idx = tool_input.get("from_index") or 0
+        to_idx   = tool_input.get("to_index") or None
         n = len(_cell_history)
         if from_idx < 0:
             from_idx = max(0, n + from_idx)

@@ -334,7 +334,8 @@ CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
 - Replace pandas df.to_csv() with safe_pandas_to_csv()
-- These handle AIDP /Volumes FUSE write-then-read consistency automatically
+- Replace df.write.json(path) followed by spark.read.json(path) (or any write→read on same /Volumes path) with safe_write_parquet/safe_pandas helpers — JSON has the SAME FUSE consistency risk as parquet, not less
+- These handle AIDP /Volumes FUSE write-then-read consistency automatically — applies to ALL formats: parquet, JSON, CSV, pickle
 
 CRITICAL - STALE SPARK LAZY EVAL (cell_plan fuse_risks type=stale_lazy_eval):
 Spark lazy evaluation problem — if the cell plan flags a stale_lazy_eval risk, you MUST inject
@@ -436,11 +437,18 @@ WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and th
 # Spark performance config cell prepended to every migrated notebook
 AIDP_SPARK_CONFIG_CELL = """\
 # AIDP performance configuration — applied automatically by migration tool
-spark.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
-spark.conf.set("spark.driver.maxResultSize", "0")
-spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "100")  # LOW: prevents driver OOM on 64GB cluster when converting large DFs via toPandas()
-spark.conf.set("spark.sql.constraintPropagation.enabled", "false")
-spark.conf.set("spark.sql.execution.arrow.pyspark.fallback.enabled", "true")
+# Some configs are cluster-level static (e.g. maxResultSize) — wrap all in try/except
+for _k, _v in [
+    ("spark.sql.execution.arrow.pyspark.enabled", "true"),
+    # spark.driver.maxResultSize is static — set at cluster level, not at runtime
+    ("spark.sql.execution.arrow.maxRecordsPerBatch", "100"),  # LOW: prevents driver OOM on 64GB cluster when converting large DFs via toPandas()
+    ("spark.sql.constraintPropagation.enabled", "false"),
+    ("spark.sql.execution.arrow.pyspark.fallback.enabled", "true"),
+]:
+    try:
+        spark.conf.set(_k, _v)
+    except Exception:
+        pass  # static config — set at cluster level
 """
 
 
@@ -557,8 +565,23 @@ print(src)
     migrated_child_cells = []
     child_cell_outputs = []  # parallel list of outputs for each cell
 
+    _CORRUPTION_MARKERS = [
+        "Command ID failed with java.lang.RuntimeException",
+        "java.lang.Exception:",
+        "java.lang.RuntimeException",
+    ]
+
     for ci, child_source in enumerate(child_cells):
         stripped = child_source.strip()
+
+        # Detect corrupted cells (error traceback injected as cell source from a prior bad run).
+        # Auto-fix to `pass` immediately — saves 9+ Opus rounds per cell.
+        if any(m in stripped for m in _CORRUPTION_MARKERS):
+            log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: CORRUPTION DETECTED — replacing with pass")
+            child_cells[ci] = "pass"
+            child_source = "pass"
+            stripped = "pass"
+            cells_fixed += 1
 
         # Detect %run or dbutils.notebook.run - both need inlining
         run_path_to_inline = None
@@ -590,6 +613,24 @@ print(src)
             # Also check if the path itself is already a migrated path
             if not resolved and run_path_to_inline.startswith("/Workspace/sid-rao-oracle/"):
                 resolved = run_path_to_inline
+            # Fall back: check if a migrated version exists under MIGRATED_BASE.
+            # This handles transitive deps (e.g. run.ipynb inside 0_Config.ipynb) that
+            # are not in dep_path_map because they weren't direct deps of the task notebook.
+            # Prefer the migrated version over the original to avoid reading corrupted originals.
+            if not resolved:
+                nb_norm = normalize_nb_path(run_path_to_inline)
+                migrated_candidate = f"{MIGRATED_BASE}/{nb_norm}"
+                if migrated_candidate != run_path_to_inline:
+                    safe_cand = migrated_candidate.replace("'", "\\'")
+                    exists_result = await session.run_stateless(
+                        f"import os; print('yes' if os.path.exists('{safe_cand}') else 'no')",
+                        timeout=15,
+                    )
+                    from context_tools import _unwrap_aidp_text
+                    exists_out = _unwrap_aidp_text(format_outputs(exists_result.get("outputs", []))).strip()
+                    if exists_out == "yes":
+                        resolved = migrated_candidate
+                        log.log(f"    [child:{child_name}] Resolved transitive dep to migrated path: {os.path.basename(migrated_candidate)}")
             target = resolved or run_path_to_inline
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: run -> inlining nested: {os.path.basename(target)}")
             nested = await _inline_child_notebook(

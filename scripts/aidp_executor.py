@@ -253,6 +253,26 @@ class AIDPSession:
         session_data = resp.json()
 
         self.session_id = session_data["id"]
+
+        # Kernel may be null if the cluster is still warming up after a restart.
+        # Poll the session until the kernel is ready (up to 3 minutes).
+        if session_data.get("kernel") is None:
+            import time as _time
+            get_url = session_url + f"/{self.session_id}"
+            print(f"[AIDP] Kernel not ready yet, polling session {self.session_id}...")
+            for _attempt in range(36):  # 36 × 5s = 3 min
+                _time.sleep(5)
+                _r = requests.get(get_url, auth=self.signer,
+                                  headers={"Accept": "application/json"})
+                if _r.ok:
+                    session_data = _r.json()
+                    if session_data.get("kernel") is not None:
+                        print(f"[AIDP] Kernel ready after {(_attempt+1)*5}s.")
+                        break
+                print(f"[AIDP] Still waiting for kernel... ({(_attempt+1)*5}s)")
+            else:
+                raise RuntimeError("[AIDP] Kernel did not become ready within 3 minutes.")
+
         self.kernel_id = session_data["kernel"]["id"]
         print(f"[AIDP] Session: {self.session_id}")
         print(f"[AIDP] Kernel:  {self.kernel_id}")
@@ -403,11 +423,19 @@ class AIDPSession:
                     "traceback": msg["content"].get("traceback", []),
                 })
 
+        elif msg_type == "status":
+            execution_state = msg["content"].get("execution_state", "")
+            if execution_state == "busy" and parent_id in self._pending:
+                print(f"[WS] kernel busy — msg_id={parent_id[:8]}")
+            elif execution_state == "idle" and parent_id in self._pending:
+                print(f"[WS] kernel idle — msg_id={parent_id[:8]}")
+
         elif msg_type == "execute_reply":
             if parent_id in self._pending:
                 pending = self._pending.pop(parent_id)
                 status = msg["content"].get("status", "error")
                 outputs = self._outputs.pop(parent_id, [])
+                print(f"[WS] execute_reply msg_id={parent_id[:8]} status={status}")
                 pending["result"]["result"] = {
                     "status": status,
                     "outputs": outputs,
@@ -441,10 +469,14 @@ class AIDPSession:
         self._pending[msg_id] = {"event": event, "result": result_holder}
 
         # Send execute request
+        code_preview = code[:80].replace("\n", "\\n")
         try:
             msg = make_execute_request(msg_id, self.session_id, code)
+            print(f"[WS] send execute_request msg_id={msg_id[:8]} code={code_preview!r}")
             self.ws.send_binary(msg)
+            print(f"[WS] send OK msg_id={msg_id[:8]}")
         except (websocket.WebSocketConnectionClosedException, BrokenPipeError, OSError) as e:
+            print(f"[WS] send FAILED msg_id={msg_id[:8]} error={e}")
             self._pending.pop(msg_id, None)
             self._outputs.pop(msg_id, None)
             self._ws_alive = False
@@ -455,17 +487,30 @@ class AIDPSession:
         # Wait for reply
         start = time.time()
         got_first_byte = False
+        _last_heartbeat = start
 
         while not event.is_set() and (time.time() - start) < timeout:
             await asyncio.sleep(0.1)
 
             # WS died mid-execution — return immediately so lock is released and recycle can fire
             if not self._ws_alive:
+                elapsed = time.time() - start
+                print(f"[WS] connection died mid-execution msg_id={msg_id[:8]} elapsed={elapsed:.1f}s")
                 self._pending.pop(msg_id, None)
                 self._outputs.pop(msg_id, None)
                 return {"status": "error", "outputs": [{"type": "error",
                          "ename": "ConnectionDied",
                          "evalue": "WebSocket connection died during execution"}]}
+
+            # Periodic heartbeat — log every 30s so we know we're still waiting
+            now = time.time()
+            if now - _last_heartbeat >= 30:
+                elapsed = now - start
+                n_outputs = len(self._outputs.get(msg_id, []))
+                print(f"[WS] still waiting msg_id={msg_id[:8]} elapsed={elapsed:.0f}s "
+                      f"got_first_byte={got_first_byte} outputs_so_far={n_outputs} "
+                      f"ws_alive={self._ws_alive}")
+                _last_heartbeat = now
 
             # First-byte timeout (health pings and stateless pool only — NOT main cell execution).
             # A large Spark query may produce no output for hours; _ws_alive handles genuine death.
@@ -474,6 +519,8 @@ class AIDPSession:
                     if msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
                         got_first_byte = True
                     else:
+                        elapsed = time.time() - start
+                        print(f"[WS] first_byte_timeout msg_id={msg_id[:8]} elapsed={elapsed:.1f}s")
                         self._pending.pop(msg_id, None)
                         self._outputs.pop(msg_id, None)
                         self._ws_alive = False
@@ -484,8 +531,12 @@ class AIDPSession:
             # Track first byte
             if not got_first_byte and msg_id in self._outputs and len(self._outputs[msg_id]) > 0:
                 got_first_byte = True
+                elapsed = time.time() - start
+                print(f"[WS] first output received msg_id={msg_id[:8]} elapsed={elapsed:.1f}s")
 
         if not event.is_set():
+            elapsed = time.time() - start
+            print(f"[WS] timeout msg_id={msg_id[:8]} elapsed={elapsed:.0f}s timeout={timeout}s")
             self._pending.pop(msg_id, None)
             self._outputs.pop(msg_id, None)
             return {"status": "error", "outputs": [{"type": "error",

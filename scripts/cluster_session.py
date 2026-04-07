@@ -327,10 +327,19 @@ with builtins.open('{remote_path}', 'r') as f:
                 print(f"[cluster] Session dead, recycling...")
                 needs_recycle = True
 
-            # Scheduled 5-min recycle
+            # Scheduled 5-min recycle — only when WS is unhealthy.
+            # If the ping just passed, the WS is alive; forcibly disconnecting a healthy
+            # WS connection and reconnecting risks a 500 from AIDP and wastes kernel state.
+            # Only recycle when the ping failed (needs_recycle=True above) or when the WS
+            # is already dead. On a healthy WS, just reset the timer.
             if not needs_recycle and (now - self._last_recycle) >= RECYCLE_INTERVAL:
-                print(f"[cluster] Scheduled 5-min recycle...")
-                needs_recycle = True
+                if self._session and not self._session._ws_alive:
+                    print(f"[cluster] Scheduled 5-min recycle (WS dead)...")
+                    needs_recycle = True
+                else:
+                    # WS is alive and ping passed — skip the reconnect, just reset timer
+                    self._last_recycle = time.time()
+                    print(f"[cluster] Skipping scheduled recycle — WS alive after ping")
 
             if needs_recycle:
                 await self._do_recycle_async()
@@ -348,9 +357,12 @@ with builtins.open('{remote_path}', 'r') as f:
             sid = self._session.session_id if self._session else "none"
             print(f"[cluster] Reconnecting WS #{self._recycle_count} (session {sid})...")
 
-            # Step 1: Try to reconnect WebSocket to the same kernel
+            # Step 1: Try to reconnect WebSocket to the same kernel.
+            # Retry up to 6 times with exponential backoff — AIDP occasionally returns
+            # HTTP 500 transiently (server overload) but recovers quickly. Creating a
+            # fresh session loses ALL kernel state, so we retry aggressively first.
             ws_reconnected = False
-            for attempt in range(2):
+            for attempt in range(6):
                 try:
                     await self._session.reconnect_ws()
                     self._last_recycle = time.time()
@@ -358,13 +370,14 @@ with builtins.open('{remote_path}', 'r') as f:
                     ws_reconnected = True
                     break
                 except Exception as e:
-                    print(f"[cluster] WS reconnect attempt {attempt + 1} failed: {e}")
-                    if attempt == 0:
-                        await asyncio.sleep(5)
+                    wait = min(5 * (2 ** attempt), 60)  # 5, 10, 20, 40, 60, 60
+                    print(f"[cluster] WS reconnect attempt {attempt + 1} failed: {e}. "
+                          f"Retrying in {wait}s...")
+                    await asyncio.sleep(wait)
 
             if not ws_reconnected:
-                # WS reconnect failed entirely — kernel truly dead
-                await self._do_fresh_session("WS reconnect failed")
+                # WS reconnect failed entirely after all retries — kernel truly dead
+                await self._do_fresh_session("WS reconnect failed after 6 attempts")
                 return
 
             # Step 2: Verify kernel is free to execute — not just WS-alive.
