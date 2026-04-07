@@ -59,7 +59,11 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"%sh\b", "action": "Convert to subprocess.run"},
     {"pattern": r"aidp_dbutils|_DBUtils|oidlUtils", "action": "Replace with from aidp_compat import dbutils"},
     {"pattern": r"spark\.databricks\.", "action": "Comment out (Databricks-specific config)"},
-    {"pattern": r"dbfs:/", "action": "Translate to /Volumes/ or oci:// path"},
+    # dbfs:/ URI format (Databricks colon notation)
+    {"pattern": r"dbfs:/", "action": "Translate dbfs:/path → /Volumes/default/default/dbfs/path using translate_path() from aidp_compat"},
+    # /dbfs/ filesystem format (no colon) — same DBFS root, different notation
+    # e.g. base_path = "/dbfs/FileStore/bsrisk" → "/Volumes/default/default/dbfs/FileStore/bsrisk"
+    {"pattern": r"""['"]/dbfs/|= ?['"]/dbfs""", "action": "Translate /dbfs/path → /Volumes/default/default/dbfs/path using translate_path() from aidp_compat"},
     {"pattern": r"s3[a]?://", "action": "Translate to oci:// using bucket mapping"},
     {"pattern": r"requests\.post.*slack|send_slack|slack_webhook", "action": "Skip (Slack notification)"},
     {"pattern": r"display\s*\(", "action": "Use display() from aidp_compat"},
@@ -108,6 +112,21 @@ RISK_PATTERNS = [
         "pattern": r"navi-ppl\.in|ds-internal-gateway",
         "severity": "HIGH",
         "fix": "AWS-internal endpoint, not reachable from OCI. If side-effect only: print('AIDP: Skipped'). If fetches data: use explore_path/describe_table to find equivalent data in OCI",
+    },
+    {
+        # /dbfs/ or dbfs:/ paths loaded from DB/config at runtime — cannot be
+        # translated statically. Detect spark.sql/pd.read_sql/spark.table calls
+        # that retrieve path-like column names (path, location, uri, dir, etc.).
+        "name": "dbfs_path_from_config",
+        "pattern": r"(?:spark\.sql|pd\.read_sql|spark\.table)\s*\(.*(?:path|location|uri|dir|folder|base)",
+        "severity": "MEDIUM",
+        "fix": (
+            "DBFS path may be loaded from a DB/config table at runtime — static "
+            "translation is not possible. Use run_on_cluster to inspect the actual "
+            "value, then wrap with translate_path() for runtime translation: "
+            "from aidp_compat import translate_path; path = translate_path(db_path). "
+            "Call make_note if path source is unclear."
+        ),
     },
 ]
 
