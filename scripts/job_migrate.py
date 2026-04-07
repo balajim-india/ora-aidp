@@ -2075,6 +2075,21 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
             if blocked:
                 continue
 
+            # Check if any external %run deps are missing (from manifest run_deps)
+            def _collect_missing(deps_list):
+                result = []
+                for rd in deps_list:
+                    if rd.get("location") == "external" and rd.get("exists") is False:
+                        result.append(rd["path"])
+                    result.extend(_collect_missing(rd.get("nested_deps", [])))
+                return result
+            missing_deps = _collect_missing(task.get("run_deps", []))
+            if missing_deps:
+                tprint(f"  SKIP {task_key}: {len(missing_deps)} external dep(s) missing: {missing_deps}")
+                task_results[task_key] = {"path": nb_path, "task": task_key, "status": "SKIP_MISSING_DEPS",
+                                          "missing_deps": missing_deps}
+                continue
+
             # Merge task params with job params
             merged_params = dict(parameters)
             merged_params.update(task.get("base_parameters", {}))
