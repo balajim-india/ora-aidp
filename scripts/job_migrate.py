@@ -329,12 +329,35 @@ Rules:
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
+CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.4):  # keep in sync with aidp_compat/__version__
 - Replace pickle.dump()+open() with safe_pickle_dump() and safe_pickle_load() from aidp_compat
 - Replace df.write.parquet(path, mode='overwrite') where df was read from same path with safe_write_parquet() or safe_read_modify_write_parquet()
 - Replace df.write.saveAsTable(name, mode='overwrite') where df was read from same table with safe_save_as_table()
 - Replace pandas df.to_csv() with safe_pandas_to_csv()
 - These handle AIDP /Volumes FUSE write-then-read consistency automatically
+
+CRITICAL - TENSORFLOW SAVEDMODEL ON /VOLUMES (cell_plan fuse_risks type=tensorflow_savedmodel_*):
+TF SavedModel files on /Volumes intermittently fail with:
+  Input/output error [Op:RestoreV2]
+Root cause: TF's C++ RestoreV2 reads variables.index + variables.data-* shards atomically.
+FUSE may not have propagated all shards yet — intermittent, hard to reproduce in testing.
+
+Rules:
+1. After ANY model.save() or tf.saved_model.save() to /Volumes, inject time.sleep(5):
+   model.save("/Volumes/.../model.savedmodel")
+   time.sleep(5)  # AIDP: wait for FUSE to flush all variable shards
+
+2. Replace ALL tf.keras.models.load_model("/Volumes/...") with load_saved_model_from_volumes():
+   from aidp_compat import load_saved_model_from_volumes
+   model = load_saved_model_from_volumes("/Volumes/.../model.savedmodel")
+   model = load_saved_model_from_volumes(path, custom_objects={"MyLayer": MyLayer})
+
+3. Same rule when the path is a variable (e.g. model_path = f"/Volumes/.../{date}/model"):
+   model.save(model_path); time.sleep(5)
+   model = load_saved_model_from_volumes(model_path)
+
+4. If the model was saved in a prior cell/job, still use load_saved_model_from_volumes() —
+   FUSE cache may be cold even for previously-written files.
 
 CRITICAL - STALE SPARK LAZY EVAL (cell_plan fuse_risks type=stale_lazy_eval):
 Spark lazy evaluation problem — if the cell plan flags a stale_lazy_eval risk, you MUST inject

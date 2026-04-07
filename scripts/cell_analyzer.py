@@ -49,6 +49,32 @@ FUSE_PATTERNS = [
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
         "fix": "Add time.sleep(3) between write and read, or use safe_pickle_dump/load",
     },
+    {
+        # TensorFlow SavedModel save — the model.save() call itself is fine but any
+        # subsequent load_model() in the same or a later cell will hit FUSE shard lag.
+        "name": "tensorflow_savedmodel_save",
+        "pattern": r"(?:model\.save|tf\.saved_model\.save)\s*\(\s*['\"]?\/Volumes",
+        "followup": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
+        "fix": (
+            "TF SavedModel save→load on /Volumes causes RestoreV2 Input/output error "
+            "(FUSE hasn't flushed all variable shards). "
+            "Add time.sleep(5) after save, then use "
+            "load_saved_model_from_volumes() from aidp_compat instead of load_model()"
+        ),
+    },
+    {
+        # Any load_model() / tf.saved_model.load() reading from /Volumes — even when
+        # the save happened in a prior cell or a prior job run the FUSE cache may be
+        # cold, causing intermittent RestoreV2 I/O errors.
+        "name": "tensorflow_savedmodel_load_volumes",
+        "pattern": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(\s*['\"]?\/Volumes",
+        "fix": (
+            "Loading a TF SavedModel directly from /Volumes risks RestoreV2 Input/output "
+            "error (FUSE cache lag on variable shards). "
+            "Use load_saved_model_from_volumes() from aidp_compat — copies to /tmp first, "
+            "then loads locally."
+        ),
+    },
 ]
 
 # Databricks patterns to translate
@@ -108,6 +134,22 @@ RISK_PATTERNS = [
         "pattern": r"navi-ppl\.in|ds-internal-gateway",
         "severity": "HIGH",
         "fix": "AWS-internal endpoint, not reachable from OCI. If side-effect only: print('AIDP: Skipped'). If fetches data: use explore_path/describe_table to find equivalent data in OCI",
+    },
+    {
+        # Catches TF SavedModel I/O where the path is a variable (not a /Volumes literal).
+        # e.g. model.save(model_path) where model_path was set to a /Volumes path earlier.
+        # The FUSE_PATTERNS above cover hard-coded /Volumes strings; this catches the
+        # broader pattern so Opus is prompted to check any TF model I/O.
+        "name": "tensorflow_model_io",
+        "pattern": r"(?:model\.save|tf\.saved_model\.save|tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
+        "severity": "HIGH",
+        "fix": (
+            "TensorFlow SavedModel I/O on /Volumes risks RestoreV2 Input/output error "
+            "(FUSE cache lag on variable shards — intermittent, hard to reproduce). "
+            "For save: add time.sleep(5) after model.save(path). "
+            "For load: replace load_model(path) with load_saved_model_from_volumes(path) "
+            "from aidp_compat — copies model to /tmp before loading."
+        ),
     },
 ]
 
