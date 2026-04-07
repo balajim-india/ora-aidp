@@ -916,7 +916,17 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         if session:
             try:
                 result = await session.execute(code, timeout=120)
-                return _extract_output(result)
+                output = _extract_output(result)
+                # Detect AIDP compute cluster down — surface clearly so Opus doesn't
+                # try to "fix" the cell code. The main execution loop handles reconnect.
+                import re as _re
+                if _re.search(r"Compute cluster [a-z0-9.\-:]+ is not running", output or "", _re.IGNORECASE):
+                    return (
+                        "[INFRA] AIDP compute cluster is paused — this is NOT a code error. "
+                        "The main cell execution loop will reconnect automatically. "
+                        "Do not modify the cell code. Skip this tool call and proceed with submit_code."
+                    )
+                return output
             except Exception as e:
                 return f"Execution error: {str(e)[:300]}"
         else:

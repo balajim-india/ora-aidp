@@ -68,6 +68,14 @@ MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
 CONSECUTIVE_NB_FAIL_THRESHOLD = 2  # stop entire job
 
+# Detect AIDP compute cluster paused/down.
+# When the Dataflow compute cluster is not running, AIDP prints this in the kernel output
+# rather than raising an exception. The Python kernel (WS) stays alive — only Spark is down.
+# Fix: disconnect + reconnect the WS (triggers AIDP to resume the compute cluster).
+_CLUSTER_DOWN_RE = re.compile(
+    r"Compute cluster [a-z0-9.\-:]+ is not running", re.IGNORECASE
+)
+
 # ─── OCI / Download ──────────────────────────────────────────────────
 
 _SIGNER = None
@@ -804,6 +812,15 @@ print(src)
             status = result.get("status", "error")
             output = format_outputs(result.get("outputs", []))
 
+            # Cluster-down detection: reconnect WS + re-execute (same as main loop)
+            if _CLUSTER_DOWN_RE.search(output or ""):
+                log.log(f"    [child:{child_name}] Cell {ci}: AIDP compute cluster down — reconnecting WS...")
+                await session.force_reconnect()
+                log.log(f"    [child:{child_name}] Cell {ci}: retrying after reconnect...")
+                result = await session.execute(exec_code, timeout=14400)
+                status = result.get("status", "error")
+                output = format_outputs(result.get("outputs", []))
+
             # Quick check: did it work?
             has_error = False
             if status != "ok":
@@ -1253,6 +1270,34 @@ async def process_notebook(
                 status = result.get("status", "error")
                 raw_outputs = result.get("outputs", [])
                 output = format_outputs(raw_outputs)
+
+                # ── Cluster-down detection: reconnect WS + re-execute ──
+                # When the AIDP Dataflow compute cluster is paused, the Python kernel
+                # stays alive but Spark is unavailable. AIDP prints "Compute cluster X
+                # is not running" in the cell output (status=ok, but Spark dead).
+                # Fix: disconnect + reconnect the WS transport. This triggers AIDP to
+                # resume the compute cluster. Then replay bootstrap + recent cells to
+                # restore kernel state, and re-execute the current cell.
+                if _CLUSTER_DOWN_RE.search(output or ""):
+                    log.log(f"Cell {i}/{total_cells}: AIDP compute cluster down — reconnecting WS...")
+                    await session.force_reconnect()
+                    log.log(f"Cell {i}/{total_cells}: WS reconnected — replaying bootstrap...")
+                    try:
+                        await session.execute(bootstrap, timeout=60)
+                        if parameters:
+                            await session.execute(params_code, timeout=60)
+                        for prev_code in executed_code[-5:]:
+                            try:
+                                await session.execute(prev_code, timeout=120)
+                            except Exception:
+                                pass
+                    except Exception as replay_err:
+                        log.log(f"Cell {i}/{total_cells}: bootstrap replay failed: {replay_err}")
+                    log.log(f"Cell {i}/{total_cells}: retrying cell after reconnect...")
+                    result = await session.execute(current_code, timeout=14400)
+                    raw_outputs = result.get("outputs", [])
+                    output = format_outputs(raw_outputs)
+                    status = result.get("status", "error")
 
                 # Debug: log raw result if output is empty on error
                 if status != "ok" and not output:
