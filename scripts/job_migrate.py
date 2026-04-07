@@ -436,6 +436,53 @@ Use cache()+count() (safe_materialize default) for medium DataFrames that fit in
 Use checkpoint (large=True) for large DataFrames or complex multi-stage lineages.
 Always call safe_unpersist(df) after the write to release cluster memory.
 
+CRITICAL - PACKAGE FUSE RISKS (cell_plan fuse_risks type=risky_package):
+If cell_plan["fuse_risks"] contains risky_package entries, apply these fixes proactively:
+
+joblib (HIGH):
+  joblib.dump(obj, "/Volumes/...") → from aidp_compat import safe_joblib_dump; safe_joblib_dump(obj, "/Volumes/...")
+  joblib.load("/Volumes/...") → from aidp_compat import safe_joblib_load; safe_joblib_load("/Volumes/...")
+
+optuna (HIGH):
+  optuna.create_study(storage="sqlite:////Volumes/...") →
+    from aidp_compat import safe_optuna_create_study, finalize_optuna_study
+    study = safe_optuna_create_study(name, storage_path="/Volumes/.../study.db")
+    study.optimize(objective, n_trials=N)
+    finalize_optuna_study(study)   # copies DB from /tmp to /Volumes/ after optimize()
+
+mlflow (MEDIUM):
+  mlflow.set_tracking_uri with Databricks/azuredatabricks URL → mlflow.set_tracking_uri("file:///tmp/mlruns")
+  mlflow.set_experiment("/Users/x@navi.com/...") → mlflow.set_experiment("flat_experiment_name")
+  Avoid /Volumes/ as artifact store — use /tmp/mlartifacts or omit artifact_location
+  If MLflow tracking fails after 2 attempts, comment it out with:
+    # TODO: MLflow — disabled for AIDP migration; re-enable after configuring AIDP MLflow tracking server
+    print("AIDP: MLflow tracking skipped")
+
+torch/transformers (HIGH):
+  torch.save(obj, "/Volumes/...") → write to /tmp/ then copy:
+    import tempfile, shutil, time
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pt") as tmp: tmp_path = tmp.name
+    torch.save(obj, tmp_path); shutil.copy2(tmp_path, "/Volumes/..."); time.sleep(3); os.unlink(tmp_path)
+  torch.load("/Volumes/...") → add time.sleep(3) before load
+  .save_pretrained("/Volumes/...") → save to /tmp/ then shutil.copytree() to /Volumes/
+
+h5py (HIGH): h5py.File("/Volumes/...") → use /tmp/ path, close file, then shutil.copy2() to /Volumes/
+
+sqlite3 (HIGH): sqlite3.connect("/Volumes/...") → connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
+
+xgboost/lightgbm/catboost (MEDIUM): add time.sleep(3) before model_file= load, or save to /tmp/ + copy
+
+CRITICAL - SCALA MAGIC CELLS (%%scala):
+When a cell uses %%scala magic, DO NOT skip it. AIDP kernel is Python-only — port to Python:
+1. Scala UDF registrations (spark.udf.register): port the Scala lambda to a Python UDF:
+   spark.udf.register("fn_name", lambda x: ..., StringType())
+   Or for complex logic: def py_fn(x): ...; spark.udf.register("fn_name", py_fn, StringType())
+2. Scala DataFrame transformations: rewrite as equivalent PySpark operations
+3. Use run_on_cluster to test the Python UDF before submitting
+4. Only skip (comment out) if the Scala code uses an irreplaceable JVM-specific library (e.g. entity_decrypt):
+   # AIDP: entity_decrypt disabled — requires AWS Secrets Manager key, no OCI equivalent
+5. Do NOT add high_risk_skip — attempt the port first
+
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
 - No fallback/hack workarounds - fix the root cause
@@ -504,6 +551,11 @@ CODE FIXES (direct replacements, no data loss):
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
+- df.write.mode('overwrite').saveAsTable(tbl) immediately followed by spark.table(tbl):
+  Prefer (a) reuse the DataFrame variable directly, or (b) spark.catalog.refreshTable(tbl) between write and read:
+    df.write.mode("overwrite").saveAsTable(tbl)
+    spark.catalog.refreshTable(tbl)  # AIDP: ensure catalog sees updated table before read
+    result = spark.table(tbl)
 
 WHEN TO CONSIDER REWINDING: If you are on attempt 7 or higher (out of 10) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
 

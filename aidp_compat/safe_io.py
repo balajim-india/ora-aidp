@@ -475,3 +475,75 @@ def _rename_path(src: str, dst: str):
 
     # Fallback
     shutil.move(src, dst)
+
+
+def safe_joblib_dump(obj: Any, filepath: str, delay: float = FUSE_WRITE_DELAY, **kwargs) -> str:
+    """Write an object using joblib with FUSE consistency handling.
+
+    Writes to a /tmp temp file first, then moves to the target /Volumes path.
+    /tmp is a local disk (not FUSE-backed), so the dump is always reliable.
+    The move is atomic on most filesystems, and the delay allows FUSE propagation.
+
+    Drop-in for:
+        joblib.dump(obj, "/Volumes/.../model.joblib")
+    Replace with:
+        from aidp_compat import safe_joblib_dump
+        safe_joblib_dump(obj, "/Volumes/.../model.joblib")
+
+    Also handles /dbfs/ paths (translates to /Volumes/ automatically).
+    """
+    import joblib
+
+    # Translate any legacy /dbfs/ paths transparently
+    if filepath.startswith("/dbfs/"):
+        filepath = "/Volumes/default/default/dbfs" + filepath[5:]
+
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+
+    # Dump to /tmp (local disk, no FUSE), then move to target
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".joblib") as tmp:
+        tmp_path = tmp.name
+    try:
+        joblib.dump(obj, tmp_path, **kwargs)
+        shutil.move(tmp_path, filepath)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    time.sleep(delay)
+    return filepath
+
+
+def safe_joblib_load(filepath: str, retries: int = 3, delay: float = FUSE_WRITE_DELAY, **kwargs):
+    """Load an object using joblib with retry for FUSE cache invalidation.
+
+    FUSE may not make a file visible immediately after a write. This helper
+    retries with a delay on FileNotFoundError or EOFError (truncated file).
+
+    Drop-in for:
+        joblib.load("/Volumes/.../model.joblib")
+    Replace with:
+        from aidp_compat import safe_joblib_load
+        safe_joblib_load("/Volumes/.../model.joblib")
+    """
+    import joblib
+
+    # Translate any legacy /dbfs/ paths transparently
+    if filepath.startswith("/dbfs/"):
+        filepath = "/Volumes/default/default/dbfs" + filepath[5:]
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            return joblib.load(filepath, **kwargs)
+        except (FileNotFoundError, EOFError) as e:
+            last_exc = e
+            if attempt < retries - 1:
+                time.sleep(delay)
+        except Exception as e:
+            # Non-retriable error (e.g. corrupted file) — raise immediately
+            raise
+    raise last_exc  # type: ignore[misc]
