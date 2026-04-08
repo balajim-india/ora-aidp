@@ -63,6 +63,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
+SKIP_MIGRATED = False  # if set, skip notebooks already migrated (checked via migration registry)
 
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
@@ -1724,9 +1725,19 @@ with builtins.open('{remote_target}', 'ab') as f:
                 log.log(f"  Uploaded migrated notebook to: {remote_target}")
 
             log.log("Upload complete")
+            upload_ok = True
 
         except Exception as upload_err:
+            upload_ok = False
             log.log(f"Upload failed: {str(upload_err)[:200]}")
+
+        # Update migration registry only if upload succeeded
+        if upload_ok:
+            try:
+                await registry_update(session, nb_norm, migrated_nb_path, job_name, overall)
+                log.log(f"  Registry updated: {nb_norm} -> {migrated_nb_path}")
+            except Exception as reg_err:
+                log.log(f"  Registry update failed (non-fatal): {str(reg_err)[:200]}")
 
         log.log(f"DONE: {overall}")
         return {
@@ -1749,6 +1760,183 @@ with builtins.open('{remote_target}', 'ab') as f:
 MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
+
+# ─── Migration Registry (cross-job skip) ─────────────────────────────
+# Per-job registry file at {OUTPUT_BASE}/{job_name}/migration_registry.json.
+# Each job writes only to its own file — no cross-job write conflicts.
+# Lookup scans ALL job directories to find previously migrated notebooks.
+# Key = normalized source notebook path, Value = {migrated_path, job_name, status, timestamp}
+
+_registry_cache: Dict[str, Dict] = {}  # job_name -> registry dict (for writes)
+_all_registries_loaded = False  # True once we've scanned all job dirs for lookup
+_all_registries_merged: Dict[str, Dict] = {}  # merged view of all registries (for reads)
+
+
+def _registry_path_for_job(job_name: str) -> str:
+    """Return the registry file path for a given job."""
+    return f"{OUTPUT_BASE}/{job_name}/migration_registry.json"
+
+
+async def _load_one_registry(session: "AIDPSession", registry_path: str) -> Dict:
+    """Load a single registry JSON file from cluster. Returns dict (empty if not found)."""
+    try:
+        result = await session.execute(f"""
+import json, builtins
+try:
+    with builtins.open('{registry_path}') as f:
+        print(json.dumps(json.load(f)))
+except FileNotFoundError:
+    print('{{}}')
+except Exception as e:
+    print('{{}}')
+""", timeout=30)
+        raw = format_outputs(result.get("outputs", []))
+        from context_tools import _unwrap_aidp_text
+        raw = _unwrap_aidp_text(raw)
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+async def _load_all_registries(session: "AIDPSession") -> Dict:
+    """Scan all {OUTPUT_BASE}/*/migration_registry.json and merge into one dict.
+    Called once per run on first registry_lookup."""
+    global _all_registries_loaded, _all_registries_merged
+    if _all_registries_loaded:
+        return _all_registries_merged
+    try:
+        # List job directories under OUTPUT_BASE
+        result = await session.execute(f"""
+import os, json
+base = '{OUTPUT_BASE}'
+dirs = []
+if os.path.isdir(base):
+    for d in os.listdir(base):
+        rp = os.path.join(base, d, 'migration_registry.json')
+        if os.path.isfile(rp):
+            dirs.append(rp)
+print(json.dumps(dirs))
+""", timeout=30)
+        raw = format_outputs(result.get("outputs", []))
+        from context_tools import _unwrap_aidp_text
+        raw = _unwrap_aidp_text(raw)
+        registry_files = json.loads(raw)
+        tprint(f"  [registry] Found {len(registry_files)} registry file(s) across jobs")
+    except Exception as e:
+        tprint(f"  [registry] WARNING: failed to list registries: {e!r}")
+        registry_files = []
+
+    # Load all registry files in parallel
+    regs = await asyncio.gather(*[_load_one_registry(session, rp) for rp in registry_files])
+
+    # Merge with timestamp-aware conflict resolution (most recent wins)
+    merged = {}
+    for reg in regs:
+        for path, entry in reg.items():
+            existing = merged.get(path)
+            if not existing or entry.get("timestamp", "") >= existing.get("timestamp", ""):
+                merged[path] = entry
+
+    _all_registries_merged = merged
+    _all_registries_loaded = True
+    return _all_registries_merged
+
+
+async def load_registry(session: "AIDPSession", job_name: str) -> Dict:
+    """Load the current job's registry (for writing). Cached per job_name."""
+    if job_name in _registry_cache:
+        return _registry_cache[job_name]
+    rp = _registry_path_for_job(job_name)
+    reg = await _load_one_registry(session, rp)
+    _registry_cache[job_name] = reg
+    return reg
+
+
+async def save_registry(session: "AIDPSession", job_name: str, registry: Dict) -> None:
+    """Write the current job's registry file."""
+    _registry_cache[job_name] = registry
+    rp = _registry_path_for_job(job_name)
+    try:
+        registry_json = json.dumps(registry, indent=1)
+        b64 = base64.b64encode(registry_json.encode('utf-8')).decode('ascii')
+        CHUNK = 45000
+        if len(b64) <= CHUNK:
+            await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{rp}'), exist_ok=True)
+with builtins.open('{rp}', 'wb') as f:
+    f.write(base64.b64decode('{b64}'))
+""", timeout=30)
+        else:
+            chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
+            await session.execute(f"""
+import base64, builtins, os
+os.makedirs(os.path.dirname('{rp}'), exist_ok=True)
+with builtins.open('{rp}', 'wb') as f:
+    f.write(base64.b64decode('{chunks[0]}'))
+""", timeout=30)
+            for chunk in chunks[1:]:
+                await session.execute(f"""
+import base64, builtins
+with builtins.open('{rp}', 'ab') as f:
+    f.write(base64.b64decode('{chunk}'))
+""", timeout=30)
+    except Exception as e:
+        tprint(f"  [registry] WARNING: failed to save registry: {e!r}")
+
+
+async def registry_update(session: "AIDPSession", normalized_path: str,
+                           migrated_path: str, job_name: str, status: str) -> None:
+    """Add/update an entry in the current job's registry and persist it.
+    No-op when --skip-migrated is not set."""
+    if not SKIP_MIGRATED:
+        return
+    registry = await load_registry(session, job_name)
+    registry[normalized_path] = {
+        "migrated_path": migrated_path,
+        "job_name": job_name,
+        "status": status,
+        "timestamp": datetime.now().isoformat(),
+    }
+    await save_registry(session, job_name, registry)
+    # Also update the merged view so subsequent lookups in the same run see it
+    _all_registries_merged[normalized_path] = registry[normalized_path]
+
+
+async def registry_lookup(session: "AIDPSession", normalized_path: str) -> Optional[str]:
+    """Check all job registries for a previously migrated notebook.
+    Returns the migrated_path if found and still VALID on cluster, else None."""
+    if not SKIP_MIGRATED:
+        return None
+    merged = await _load_all_registries(session)
+    entry = merged.get(normalized_path)
+    if not entry:
+        return None
+    migrated_path = entry["migrated_path"]
+    # Validate the file still exists and is valid on cluster
+    try:
+        check_result = await session.execute(f"""
+import os, json
+p = '{migrated_path}'
+if os.path.exists(p):
+    try:
+        with open(p) as _f:
+            nb = json.load(_f)
+        if nb.get('cells') and len(nb['cells']) > 0:
+            print('VALID')
+        else:
+            print('EMPTY')
+    except:
+        print('CORRUPT')
+else:
+    print('MISSING')
+""", timeout=15)
+        check_output = format_outputs(check_result.get("outputs", []))
+        if "VALID" in check_output:
+            return migrated_path
+    except Exception:
+        pass
+    return None
 
 
 def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]]]:
@@ -1838,6 +2026,13 @@ async def ensure_migrated(
     if normalized in _migration_cache:
         tprint(f"{indent}[dep] Already migrated: {normalized}")
         return _migration_cache[normalized]
+
+    # Check migration registry (cross-job)
+    registry_hit = await registry_lookup(session, normalized)
+    if registry_hit:
+        tprint(f"{indent}[dep] Found in migration registry: {normalized} -> {registry_hit}")
+        _migration_cache[normalized] = registry_hit
+        return registry_hit
 
     # Check if already migrated on workspace (brief lock for cluster I/O only)
     check_path = migrated_path
@@ -1992,6 +2187,7 @@ else:
 
     if result.get("status") in ("PASS", "PARTIAL"):
         _migration_cache[normalized] = migrated_path
+        await registry_update(session, normalized, migrated_path, job_name, result["status"])
         tprint(f"{indent}[dep] Migrated OK (code-only): {normalized} -> {migrated_path}")
         return migrated_path
     else:
@@ -2097,6 +2293,18 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
             merged_params = dict(parameters)
             merged_params.update(task.get("base_parameters", {}))
 
+            # Check migration registry — skip if already migrated (by this or another job)
+            nb_norm_check = normalize_nb_path(nb_path)
+            if not nb_norm_check.endswith(".ipynb"):
+                nb_norm_check += ".ipynb"
+            registry_hit = await registry_lookup(session, nb_norm_check)
+            if registry_hit:
+                tprint(f"  [{task_key}] SKIP: already migrated (registry) -> {registry_hit}")
+                task_results[task_key] = {"path": nb_path, "task": task_key,
+                                          "status": "ALREADY_MIGRATED",
+                                          "migrated_path": registry_hit}
+                continue
+
             # Step 1: Scan and migrate deps (depth-first, serial)
             tprint(f"  [{task_key}] Scanning for %run dependencies...")
             nb_content = download_notebook(nb_path)
@@ -2127,6 +2335,16 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                     tprint(f"  [{task_key}] Dep migration complete: {len(dep_path_map)} paths mapped")
                 else:
                     tprint(f"  [{task_key}] No %run dependencies")
+
+            # Enrich dep_path_map with corrected paths from manifest (e.g. space <-> underscore)
+            for rd in task.get("run_deps", []):
+                orig = rd.get("original_path")
+                corrected = rd.get("path")
+                if orig and corrected and orig != corrected:
+                    migrated = dep_path_map.get(corrected)
+                    if migrated:
+                        dep_path_map[orig] = migrated
+                        tprint(f"  [{task_key}] Path correction from manifest: {orig} -> {corrected}")
 
             # Step 2: Migrate this notebook with dep paths mapped
             numbered_key = f"{task_counter:02d}_{task_key}"
@@ -2203,7 +2421,7 @@ with builtins.open('{job_report_path}', 'wb') as f:
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, SKIP_MIGRATED
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
@@ -2226,6 +2444,9 @@ async def main():
     parser.add_argument("--start-task", default="",
                         help="Skip all tasks before this task_key (substring match). "
                              "Useful for resuming a run that was interrupted mid-job.")
+    parser.add_argument("--skip-migrated", action="store_true", default=False,
+                        help="Skip notebooks already migrated (checked via migration registry). "
+                             "Works across jobs — if a notebook was migrated by any job, it is skipped.")
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
@@ -2238,6 +2459,7 @@ async def main():
                          f"/actions/downloadFileMeta")
     _SIGNER = None  # reset so signer() picks up new OCI_PROFILE
     START_TASK = args.start_task.strip()
+    SKIP_MIGRATED = args.skip_migrated
     # Propagate into agent_migrate (separate module with its own copies)
     import agent_migrate as _am
     _am.AIDP_BASE     = AIDP_BASE

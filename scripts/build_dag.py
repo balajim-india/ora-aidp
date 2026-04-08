@@ -155,20 +155,24 @@ print(json.dumps(deps))
         return {}
 
 
+def _normalize_ws_path(path):
+    """Normalize workspace paths: ensure /Workspace/ prefix and .ipynb suffix."""
+    if not path.endswith(".ipynb"):
+        path += ".ipynb"
+    if path.startswith("/Workspace/"):
+        return path
+    elif path.startswith("/"):
+        return f"/Workspace{path}"
+    else:
+        return f"/Workspace/{path}"
+
+
 async def scan_external_notebook(session, notebook_path):
     """Read a single notebook on the cluster and extract its %run / notebook.run targets.
 
     Returns (exists: bool, runs: list[str]) where runs are raw target paths.
     """
-    if not notebook_path.endswith(".ipynb"):
-        notebook_path += ".ipynb"
-    # Normalize: /Users/x -> /Workspace/Users/x, /Workspace/Users/x -> as-is
-    if notebook_path.startswith("/Workspace/"):
-        full_path = notebook_path
-    elif notebook_path.startswith("/"):
-        full_path = f"/Workspace{notebook_path}"
-    else:
-        full_path = f"/Workspace/{notebook_path}"
+    full_path = _normalize_ws_path(notebook_path)
 
     result = await run(session,f"""
 import json, os, re
@@ -238,6 +242,7 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
 
     async def _resolve_external(path, depth):
         """Recursively resolve a single external notebook path."""
+        path = _normalize_ws_path(path)
         if path in _ext_cache:
             return _ext_cache[path]
 
@@ -252,7 +257,20 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
         _ext_cache[path] = {"path": path, "location": "external", "exists": None,
                             "nested_deps": [], "note": "circular dependency"}
 
+        original_path = path
         exists, child_runs = await scan_external_notebook(session, path)
+
+        # If not found, retry with space <-> underscore swap in directory names
+        if not exists:
+            alt_path = path.replace(" ", "_") if " " in path else path.replace("_", " ")
+            alt_path = _normalize_ws_path(alt_path)
+            if alt_path != path:
+                alt_exists, alt_runs = await scan_external_notebook(session, alt_path)
+                if alt_exists:
+                    print(f"    -> Resolved via variant: {path} -> {alt_path}")
+                    path = alt_path
+                    exists, child_runs = alt_exists, alt_runs
+
         nested = []
         if exists and child_runs:
             for child_path in child_runs:
@@ -265,6 +283,8 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
 
         entry = {"path": path, "location": "external", "exists": exists,
                  "nested_deps": nested}
+        if path != original_path:
+            entry["original_path"] = original_path
         _ext_cache[path] = entry
         return entry
 
@@ -272,13 +292,14 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
     for nb, info in deps.items():
         run_deps = []
         for target in info.get("runs", []):
+            norm_target = _normalize_ws_path(target)
             if target in all_internal:
                 run_deps.append({"path": target, "location": "internal",
                                  "exists": True, "nested_deps": []})
             else:
                 indent = "  " if len(deps) > 1 else ""
-                print(f"{indent}[{os.path.basename(nb)}] Scanning external dep: {target}")
-                entry = await _resolve_external(target, 0)
+                print(f"{indent}[{os.path.basename(nb)}] Scanning external dep: {norm_target}")
+                entry = await _resolve_external(norm_target, 0)
                 run_deps.append(entry)
         result[nb] = run_deps
 
