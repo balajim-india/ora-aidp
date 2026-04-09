@@ -312,6 +312,79 @@ class TestLoadAllRegistries:
         assert result == {}
 
 
+# ─── verify_upload ────────────────────────────────────────────────────────────
+
+class TestVerifyUpload:
+    def test_returns_true_when_file_exists(self):
+        """Should return True when file exists with size > 0."""
+        session = make_mock_session([
+            make_execute_result("12345"),  # file size
+        ])
+        result = asyncio.run(job_migrate.verify_upload(session, "/Workspace/out/nb.ipynb"))
+        assert result is True
+
+    def test_returns_false_when_missing(self):
+        """Should return False after retries when file is missing."""
+        session = make_mock_session([
+            make_execute_result("MISSING"),  # attempt 1
+            make_execute_result("MISSING"),  # attempt 2 (after sleep)
+            make_execute_result("MISSING"),  # attempt 3 (after sleep)
+        ])
+        log_messages = []
+        result = asyncio.run(job_migrate.verify_upload(
+            session, "/Workspace/out/nb.ipynb", retries=2, log_fn=log_messages.append))
+        assert result is False
+        assert session.execute.call_count == 3
+        assert any("not persisted" in m for m in log_messages)
+        assert any("WARNING" in m for m in log_messages)
+
+    def test_retries_then_succeeds(self):
+        """Should return True if file appears after retry."""
+        session = make_mock_session([
+            make_execute_result("MISSING"),  # attempt 1
+            make_execute_result("45000"),    # attempt 2 — file appeared
+        ])
+        log_messages = []
+        result = asyncio.run(job_migrate.verify_upload(
+            session, "/Workspace/out/nb.ipynb", retries=2, log_fn=log_messages.append))
+        assert result is True
+        assert session.execute.call_count == 2
+
+    def test_returns_false_on_zero_size(self):
+        """Should treat zero-size file as missing."""
+        session = make_mock_session([
+            make_execute_result("0"),       # attempt 1 — zero size
+            make_execute_result("0"),       # attempt 2
+            make_execute_result("0"),       # attempt 3
+        ])
+        result = asyncio.run(job_migrate.verify_upload(
+            session, "/Workspace/out/nb.ipynb", retries=2))
+        assert result is False
+
+    def test_handles_execute_exception(self):
+        """Should handle session.execute raising an exception."""
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            Exception("WS dead"),
+            Exception("WS dead"),
+            make_execute_result("12345"),
+        ])
+        result = asyncio.run(job_migrate.verify_upload(
+            session, "/Workspace/out/nb.ipynb", retries=2))
+        assert result is True
+
+    def test_no_log_fn(self):
+        """Should work without log_fn (no crash)."""
+        session = make_mock_session([
+            make_execute_result("MISSING"),
+            make_execute_result("MISSING"),
+            make_execute_result("MISSING"),
+        ])
+        result = asyncio.run(job_migrate.verify_upload(
+            session, "/Workspace/out/nb.ipynb", retries=2, log_fn=None))
+        assert result is False
+
+
 # ─── normalize_nb_path consistency ────────────────────────────────────────────
 
 class TestNormalizeNbPath:

@@ -310,6 +310,77 @@ print(json.dumps(state))
 # ─── S3-to-OCI Bucket Mapping ────────────────────────────────────────
 
 _BUCKET_MAPPING = None
+_BUCKET_NS_INDEX: Dict[str, str] = {}  # {oci_bucket: namespace} from JSON
+
+
+def _normalize_bucket_name(name: str) -> str:
+    """Strip common prefixes/suffixes for fuzzy matching.
+    oci-navi-data-lake -> navi-data-lake, bucket-oci -> bucket"""
+    n = name.lower().strip()
+    if n.startswith("oci-"):
+        n = n[4:]
+    if n.endswith("-oci"):
+        n = n[:-4]
+    return n
+
+
+def _load_bucket_ns_json() -> Dict[str, List[Dict[str, str]]]:
+    """Load oci_bucket_namespace.json and build mapping in the same format
+    as the CSV loader: {bucket_name: [{oci_bucket, oci_namespace}]}.
+    Each OCI bucket maps to itself so suggest_oci_path can find it."""
+    json_path = os.path.join(PROJECT_DIR, "reports", "oci_bucket_namespace.json")
+    if not os.path.exists(json_path):
+        return {}
+    with open(json_path) as f:
+        index = json.load(f)
+    global _BUCKET_NS_INDEX
+    _BUCKET_NS_INDEX = index
+    # Build mapping keyed by bucket name (same key as oci_bucket for direct match)
+    mapping = {}
+    for bucket, ns in index.items():
+        mapping[bucket] = [{"oci_bucket": bucket, "oci_namespace": ns}]
+    return mapping
+
+
+def find_oci_bucket(s3_name: str) -> List[Dict[str, str]]:
+    """Find OCI bucket(s) matching an S3 bucket name using the JSON index.
+    Tries: exact match, oci- prefix, -oci suffix, normalized fuzzy match.
+    Returns: [{oci_bucket, oci_namespace}, ...] sorted by match quality."""
+    # Ensure index is loaded
+    if not _BUCKET_NS_INDEX:
+        load_bucket_mapping()
+    index = _BUCKET_NS_INDEX
+    if not index:
+        return []
+
+    # 1. Exact match
+    if s3_name in index:
+        return [{"oci_bucket": s3_name, "oci_namespace": index[s3_name]}]
+
+    # 2. Try common OCI naming variants
+    for candidate in [f"oci-{s3_name}", f"oci-navi-{s3_name}", f"{s3_name}-oci"]:
+        if candidate in index:
+            return [{"oci_bucket": candidate, "oci_namespace": index[candidate]}]
+
+    # 3. Normalized fuzzy match
+    s3_norm = _normalize_bucket_name(s3_name)
+    if not s3_norm or len(s3_norm) <= 5:
+        return []
+
+    results = []
+    for oci_bucket, ns in index.items():
+        oci_norm = _normalize_bucket_name(oci_bucket)
+        if not oci_norm:
+            continue
+        if s3_norm == oci_norm:
+            results.append((0, oci_bucket, ns))
+        elif s3_norm in oci_norm or oci_norm in s3_norm:
+            diff = abs(len(s3_norm) - len(oci_norm))
+            results.append((diff, oci_bucket, ns))
+
+    results.sort(key=lambda r: r[0])
+    return [{"oci_bucket": b, "oci_namespace": ns} for _, b, ns in results[:5]]
+
 
 def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]:
     """Load S3-to-OCI bucket mapping from CSV.
@@ -323,7 +394,8 @@ def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]
     if csv_path is None:
         csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
     if not os.path.exists(csv_path):
-        _BUCKET_MAPPING = {}
+        # Fallback: build mapping from oci_bucket_namespace.json
+        _BUCKET_MAPPING = _load_bucket_ns_json()
         return _BUCKET_MAPPING
 
     import csv
@@ -426,6 +498,12 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
         elif clean_bucket in s3 or s3.replace("navi-", "") == clean_bucket:
             for e in entries:
                 suggestions.append(f"oci://{e['oci_bucket']}@{e['oci_namespace']}{sub_path}")
+
+    # Fallback: try fuzzy matching via JSON index if no suggestions found
+    if not suggestions and _BUCKET_NS_INDEX:
+        matches = find_oci_bucket(bucket_name)
+        for m in matches:
+            suggestions.append(f"oci://{m['oci_bucket']}@{m['oci_namespace']}{sub_path}")
 
     return list(dict.fromkeys(suggestions))  # deduplicate preserving order
 

@@ -303,20 +303,23 @@ Context:
 - OCI paths (oci://) work via BmcFilesystem with resource principal auth (cross-tenancy access OK)
 - All Navi JARs are on classpath (Hudi, Spade, FeatureLibrary, UPI, SMS Parser, Decrypt UDF)
 
-CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run):
-- If the cell calls %run, the target notebook MUST already be migrated.
-- If the cell calls dbutils.notebook.run(), the target notebook MUST already be migrated.
+CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebook.run):
+- %run is supported on AIDP — keep %run cells as-is, do NOT convert to dbutils.notebook.run().
+- Only update the path to the migrated location if a migrated dependency path is available.
   The MIGRATED DEPENDENCY PATHS section below lists the migrated paths.
   Use the EXACT migrated path provided. Do NOT invent paths or guess.
+- dbutils.notebook.run() -> oidlUtils.notebook.run() (AIDP native equivalent)
+- dbutils.notebook.exit() -> oidlUtils.notebook.exit() (AIDP native equivalent)
+- dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
+- dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
 - If a notebook path is NOT in the migrated dependency list, do NOT call it.
   Instead, use read_notebook_source tool to check what that notebook does,
   and inline the relevant logic or raise an error explaining the dependency is missing.
-- NEVER generate code that calls dbutils.notebook.run() on a non-migrated original Databricks path.
+- NEVER convert %run to dbutils.notebook.run() or oidlUtils.notebook.run(). Keep %run as %run.
 
 CRITICAL - SLACK / NOTIFICATIONS:
-- Mark Cell as Raw when cell contains Slack webhook calls, email notifications, or any external alerting code.
-- Change Cell to Raw When it has Slack/notification cells and add a comment: # SKIP: Slack notification disabled for AIDP migration
-- This includes: requests.post to Slack webhooks, send_slack_message, slack_alert, etc.
+Slack/notification cells are handled automatically — they are converted to Raw cell type with original code preserved.
+They will NOT be sent to you for migration. Do NOT modify Slack/notification code if you see references to it in context.
 
 CRITICAL - DBFS PATH TRANSLATION (/dbfs/ and dbfs:/):
 In Databricks, /dbfs/ and dbfs:/ are filesystem views of DBFS (backed by S3 mounts).
@@ -355,7 +358,8 @@ CRITICAL - OCI STORAGE PATH RULES:
 Rules:
 - Convert %pip to subprocess.check_call
 - Convert %sh to subprocess.run
-- Replace aidp_dbutils imports with: from aidp_compat import dbutils, display, displayHTML, sql, translate_path
+- Replace aidp_dbutils imports with: from aidp_compat import dbutils, displayHTML, sql, translate_path
+- display is available natively on AIDP — do NOT import it from aidp_compat
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
@@ -483,8 +487,9 @@ sqlite3 (HIGH): sqlite3.connect("/Volumes/...") → connect to /tmp/db.sqlite; c
 
 xgboost/lightgbm/catboost (MEDIUM): add time.sleep(3) before model_file= load, or save to /tmp/ + copy
 
-CRITICAL - SCALA MAGIC CELLS (%%scala):
-Scala magic cells should be migrated as is, AIDP support Scala. Just make sure language is selected as Scala for cell.
+CRITICAL - SCALA AND SQL MAGIC CELLS (%%scala, %sql):
+%%scala and %sql cells are handled automatically — they are preserved as-is and will NOT be sent to you for migration.
+AIDP supports Scala and SQL natively. Do NOT convert %%scala or %sql cells to PySpark/Python.
 
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
@@ -497,7 +502,7 @@ The code field must contain ONLY valid executable Python. No markdown, no prose.
 EXECUTION CONTEXT — READ BEFORE USING TOOLS:
 - You are executing cells one at a time in a shared Spark kernel session.
 - The kernel state is cumulative: all variables, imports, and DataFrames from previous cells are available.
-- Child notebooks (%run / dbutils.notebook.run) are inlined: their cells execute in this same kernel namespace in sequence before the parent continues.
+- Child notebooks (%run / oidlUtils.notebook.run) are inlined: their cells execute in this same kernel namespace in sequence before the parent continues.
 - The JOB EXECUTION HISTORY shown above lists every cell executed so far in this job (parent and child cells). Use it to understand the context of the current cell.
 
 CELL HISTORY TOOLS (use when you suspect a root cause is upstream):
@@ -552,6 +557,8 @@ CODE FIXES (direct replacements, no data loss):
   If the code imports dbutils from aidp_compat, no change needed. If it constructs its
   own dbutils or calls entry_point without dbutils, replace with:
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
+- dbutils.notebook.exit("message") -> oidlUtils.notebook.exit("message")
+- dbutils.notebook.run("path", timeout) -> oidlUtils.notebook.run("path", timeout)
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
 - df.write.mode('overwrite').saveAsTable(tbl) immediately followed by spark.table(tbl):
@@ -619,7 +626,7 @@ async def _inline_child_notebook(
 ) -> dict:
     """Inline a child notebook: read it, migrate+execute each cell in the
     current session (parent's namespace), fix failures. This replaces
-    dbutils.notebook.run() with direct cell execution so fragments that
+    oidlUtils.notebook.run() / dbutils.notebook.run() with direct cell execution so fragments that
     depend on parent scope work correctly.
 
     Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N, "error": "..."}
@@ -712,13 +719,13 @@ print(src)
             stripped = "pass"
             cells_fixed += 1
 
-        # Detect %run or dbutils.notebook.run - both need inlining
+        # Detect %run or dbutils.notebook.run / oidlUtils.notebook.run - both need inlining
         run_path_to_inline = None
 
         if stripped.startswith("%run"):
             run_path_to_inline = stripped[4:].strip().split()[0]
-        elif "dbutils.notebook.run(" in stripped or "notebook.run(" in stripped:
-            # Extract path from dbutils.notebook.run("path", ...)
+        elif "dbutils.notebook.run(" in stripped or "oidlUtils.notebook.run(" in stripped or "notebook.run(" in stripped:
+            # Extract path from dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
             m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', stripped)
             if m:
                 run_path_to_inline = m.group(1)
@@ -771,7 +778,7 @@ print(src)
             else:
                 return {"status": "error", "error": f"Nested child failed: {target}: {nested.get('error', '')}",
                         "cells_ok": cells_ok, "cells_fixed": cells_fixed}
-            migrated_child_cells.append(f'dbutils.notebook.run("{target}", timeout_seconds=3600)  # inlined at migration time')
+            migrated_child_cells.append(f'%run {target}')
             child_cell_outputs.append([])  # no direct output for inlined cells
             continue
 
@@ -1012,6 +1019,37 @@ print(f'Saved {{code_idx}} cells')
     return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
 
+# ─── Upload Verification ─────────────────────────────────────────────
+
+async def verify_upload(session, remote_path, retries=2, log_fn=None):
+    """Verify a file was persisted on AIDP FUSE. Retry with sleep if missing.
+    Returns True if file exists and has size > 0, False otherwise."""
+    for attempt in range(retries + 1):
+        try:
+            check = await session.execute(f"""
+import os
+p = '{remote_path}'
+if os.path.exists(p):
+    print(os.path.getsize(p))
+else:
+    print('MISSING')
+""", timeout=15)
+            out = format_outputs(check.get("outputs", []))
+            if "MISSING" not in out:
+                size = int(out.strip())
+                if size > 0:
+                    return True
+        except Exception:
+            pass
+        if attempt < retries:
+            if log_fn:
+                log_fn(f"  [verify] {os.path.basename(remote_path)} not persisted (attempt {attempt+1}), retrying after 5s...")
+            await asyncio.sleep(5)
+    if log_fn:
+        log_fn(f"  [verify] WARNING: {remote_path} failed verification after {retries+1} attempts")
+    return False
+
+
 # ─── Notebook Processing ─────────────────────────────────────────────
 
 async def process_notebook(
@@ -1091,7 +1129,7 @@ async def process_notebook(
                 await session.execute(params_code, timeout=30)
             notebook_dir = os.path.dirname(notebook_path)
             bootstrap = (
-                "from aidp_compat import dbutils, display, displayHTML, sql, translate_path, set_notebook_dir\n"
+                "from aidp_compat import dbutils, displayHTML, sql, translate_path, set_notebook_dir\n"
                 # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
                 + f"set_notebook_dir({notebook_dir!r})\n"
                 # Spark performance configs — also prepended as the first artifact cell (see below)
@@ -1144,14 +1182,44 @@ async def process_notebook(
             accumulated_ctx = cell_context.render() if cell_context else ""
             cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx[:2000]}\n\n{catalog_context[:2000]}"
 
-            # ── Check if this is a %run or dbutils.notebook.run cell ──
+            # ── Check if this is a Slack/notification/external URL cell — preserve as Raw ──
+            stripped_source = source.strip()
+            _slack_markers = ["slack", "webhook", "send_slack", "slack_alert",
+                              "hooks.slack.com", "navi-ppl.in", "ds-internal-gateway"]
+            source_lower = stripped_source.lower()
+            if any(m in source_lower for m in _slack_markers):
+                raw_cell = copy.deepcopy(cell)
+                raw_cell["cell_type"] = "raw"
+                raw_cell["outputs"] = []
+                migrated_cells.append(raw_cell)
+                cells_ok += 1
+                cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": "slack/notification cell -> raw"})
+                log.log(f"Cell {i}/{total_cells}: OK (Slack/notification — preserved as Raw)")
+                continue
+
+            # ── Check if this is a %%scala or %sql cell — keep as-is, AIDP supports both ──
+            if stripped_source.startswith("%%scala") or stripped_source.startswith("%sql"):
+                magic = "%%scala" if stripped_source.startswith("%%scala") else "%sql"
+                migrated_cells.append(cell)
+                cells_ok += 1
+                cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell preserved"})
+                log.log(f"Cell {i}/{total_cells}: OK ({magic} — preserved as-is)")
+                continue
+
+            # ── Check if this is a %run or dbutils/oidlUtils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
-            is_nb_run_cell = "dbutils.notebook.run(" in source or "notebook.run(" in source
+            is_nb_run_cell = "dbutils.notebook.run(" in source or "oidlUtils.notebook.run(" in source or "notebook.run(" in source
 
             if is_run_cell:
                 # Extract the path from the %run line
                 run_line = source.strip()[4:].strip()  # remove %run
-                run_path = run_line.split()[0]  # first token is the path
+                # Handle quoted paths (e.g. %run "/path/with spaces/Utils")
+                if run_line.startswith('"') or run_line.startswith("'"):
+                    q = run_line[0]
+                    end = run_line.find(q, 1)
+                    run_path = run_line[1:end] if end > 0 else run_line[1:].rstrip(q)
+                else:
+                    run_path = run_line.split()[0]  # first token is the path
                 run_path = re.sub(r'\$\w+', '', run_path).strip()
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
@@ -1180,8 +1248,8 @@ async def process_notebook(
                         analysis, catalog_context, dependent_context,
                         dep_path_map or {},
                     )
-                    # In the saved notebook, replace %run with dbutils.notebook.run to the migrated path
-                    migrated_code = f'dbutils.notebook.run("{child_path}", timeout_seconds=3600)  # was: %run {run_path}'
+                    # In the saved notebook, keep %run with the migrated path
+                    migrated_code = f'%run {child_path}'
                     migrated_cell = copy.deepcopy(cell)
                     migrated_cell["source"] = [migrated_code]
                     migrated_cell["outputs"] = []
@@ -1202,9 +1270,9 @@ async def process_notebook(
                         job_should_stop = True
                     continue
                 else:
-                    # Code-only: just convert to notebook.run reference
-                    migrated_code = f'dbutils.notebook.run("{child_path}", timeout_seconds=3600)'
-                    migration_notes.append(f"Cell {i}: %run converted deterministically")
+                    # Code-only: keep %run with migrated path
+                    migrated_code = f'%run {child_path}'
+                    migration_notes.append(f"Cell {i}: %run path updated to migrated location")
                     log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
 
             else:
@@ -1547,9 +1615,11 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 
             if job_should_stop:
                 remaining = total_cells - i - 1
-                log.log(f"JOB FAILED: stopping, {remaining} cells blocked")
+                log.log(f"JOB FAILED: stopping, {remaining} cells remaining (preserved as-is)")
                 for j in range(i + 1, total_cells):
                     cell_results.append({"cell": j, "status": "blocked"})
+                    # Preserve blocked cells in migrated notebook (unmigrated)
+                    migrated_cells.append(cells[j])
                 break
 
         cells_skipped = skip_markdown + skip_raw + skip_empty
@@ -1694,6 +1764,10 @@ with builtins.open('{remote_path}', 'ab') as f:
 """, timeout=60)
 
                 log.log(f"  Uploaded: {remote_name} ({len(content_str):,} chars)")
+                # Verify large files persisted on FUSE
+                if len(content_str) > 40000:
+                    if not await verify_upload(session, remote_path, log_fn=log.log):
+                        raise RuntimeError(f"FUSE verification failed: {remote_path}")
 
             # Upload migrated notebook to MIGRATED_BASE for dep resolution
             for local_file, remote_target in upload_targets:
@@ -1723,6 +1797,8 @@ with builtins.open('{remote_target}', 'ab') as f:
     f.write(base64.b64decode('{chunk}'))
 """, timeout=60)
                 log.log(f"  Uploaded migrated notebook to: {remote_target}")
+                if not await verify_upload(session, remote_target, log_fn=log.log):
+                    raise RuntimeError(f"FUSE verification failed: {remote_target}")
 
             log.log("Upload complete")
             upload_ok = True
@@ -1940,7 +2016,7 @@ else:
 
 
 def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]]]:
-    """Scan notebook for %run and dbutils.notebook.run dependencies.
+    """Scan notebook for %run, dbutils.notebook.run, and oidlUtils.notebook.run dependencies.
     Returns list of (notebook_path, parameters_dict)."""
     try:
         nb = json.loads(notebook_content.decode('utf-8', errors='replace'))
@@ -1956,11 +2032,19 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
         # %run /path $param1 $param2
         for match in re.finditer(r'%run\s+(/[^\n]+)', source):
             run_line = match.group(1).strip()
-            parts = run_line.split()
-            path = parts[0]
+            # Handle quoted paths (e.g. %run "/path/with spaces/Utils")
+            if run_line.startswith('"') or run_line.startswith("'"):
+                q = run_line[0]
+                end = run_line.find(q, 1)
+                path = run_line[1:end] if end > 0 else run_line[1:].rstrip(q)
+                rest = run_line[end+1:].strip() if end > 0 else ""
+            else:
+                parts = run_line.split()
+                path = parts[0]
+                rest = " ".join(parts[1:])
             # Extract $param references
             params = {}
-            for p in parts[1:]:
+            for p in rest.split():
                 if p.startswith("$"):
                     params[p[1:]] = ""  # param name without $
             # Clean path
@@ -1969,8 +2053,8 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
                 path += ".ipynb"
             deps.append((path, params))
 
-        # dbutils.notebook.run("path", ...)
-        for match in re.finditer(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+        # dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
+        for match in re.finditer(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
             path = match.group(1)
             if not path.endswith(".ipynb"):
                 path += ".ipynb"
@@ -2178,7 +2262,7 @@ else:
                     dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
 
     # Now migrate this notebook - deps are code-only (no execution)
-    # They'll be executed in the parent's namespace via dbutils.notebook.run()
+    # They'll be executed in the parent's namespace via oidlUtils.notebook.run()
     result = await process_notebook(
         normalized, session, job_name, f"dep_{os.path.basename(normalized)}",
         parameters={}, run_all=False, session_pool=None,
@@ -2496,7 +2580,7 @@ async def main():
     # Create singleton cluster session
     from cluster_session import cluster
     await cluster.connect(cluster_id=args.cluster)
-    await cluster.execute("from aidp_compat import dbutils, display, displayHTML, sql, translate_path", timeout=30)
+    await cluster.execute("from aidp_compat import dbutils, displayHTML, sql, translate_path", timeout=30)
     await cluster.execute(f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)", timeout=30)
     tprint("Session ready.")
 
