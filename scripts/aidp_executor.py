@@ -69,7 +69,7 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
             os.path.expanduser(config["key_file"]),
             config.get("pass_phrase"),
         )
-        signer = SecurityTokenSigner(token=token, private_key=private_key)
+        signer = SecurityTokenSigner(token_content=token, private_key=private_key)
     else:
         signer = oci.signer.Signer(
             tenancy=config["tenancy"],

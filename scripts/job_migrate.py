@@ -2213,10 +2213,14 @@ with builtins.open('{job_report_path}', 'wb') as f:
         "total_failed":  sum(r.get("failed", 0) for r in _task_rs),
         "total_fixed":   sum(r.get("fixed", 0) for r in _task_rs),
         # task-level non-cell failures: ERROR (exception), DOWNLOAD_FAILED, NOT_FOUND, BLOCKED
+        # SKIP_MISSING_DEPS is a graceful skip, not an error — excluded from this count.
         "total_errored": sum(
             1 for r in _task_rs
             if r.get("status") in ("ERROR", "DOWNLOAD_FAILED", "NOT_FOUND",
-                                   "SKIP_MISSING_DEPS", "BLOCKED", "MISSING_TASK")
+                                   "BLOCKED", "MISSING_TASK")
+        ),
+        "total_skipped": sum(
+            1 for r in _task_rs if r.get("status") == "SKIP_MISSING_DEPS"
         ),
     }
 
@@ -2330,10 +2334,13 @@ async def main():
             ok      = result.get("total_ok", 0)
             fail    = result.get("total_failed", 0)
             fix     = result.get("total_fixed", 0)
-            errored = result.get("total_errored", 0)
+            errored  = result.get("total_errored", 0)
+            skipped  = result.get("total_skipped", 0)
             line = f"  {name}: Cells OK={ok} Failed={fail} Fixed={fix}"
             if errored:
                 line += f" | Tasks errored={errored}"
+            if skipped:
+                line += f" | Tasks skipped={skipped}"
             print(line)
 
     await session.close()

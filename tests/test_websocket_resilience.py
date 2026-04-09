@@ -216,6 +216,24 @@ class TestUnansweredPings:
 
         assert session._ws_alive is False
 
+    def test_stale_generation_cannot_mark_dead_via_unanswered_pings(self):
+        """Stale listener reaching 3 unanswered pings must NOT corrupt a newer connection.
+
+        This is the most common production trigger: a TCP black-hole causes the old
+        listener to hit 3 consecutive timeouts and call mark_dead().  The new connection
+        (generation 2) must remain alive because the stale listener's generation (1) no
+        longer matches _listener_generation.
+        """
+        TO = websocket_module.WebSocketTimeoutException
+        session, mock_ws = self._make_timeout_session([TO, TO, TO])
+        # Bump generation to 2 — simulates a reconnect that happened after this listener started
+        session._listener_generation = 2
+
+        # Run listener tagged as generation 1 (stale)
+        _run_listener(session, generation=1)
+
+        assert session._ws_alive is True  # stale 3-ping mark_dead must not corrupt new connection
+
 
 # ===================================================================
 # 3. _pending / _outputs cleanup on reconnect
