@@ -28,9 +28,9 @@ import requests as http_requests
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # AIDP config
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
+DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
+DEFAULT_CLUSTER_ID = "86120cc7-e5b0-4608-a377-92ae23e66549"
 DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/actions/downloadFileMeta"
 OCI_PROFILE = "NAVI"
 

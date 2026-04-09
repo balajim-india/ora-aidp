@@ -42,7 +42,7 @@ import oci
 import requests as http_requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from aidp_executor import AIDPSession, format_outputs
+from aidp_executor import AIDPSession, format_outputs, get_oci_signer
 from context_tools import (
     load_catalog_snapshot, get_dependent_notebook_context,
     build_cell_context, extract_notebook_dependencies,
@@ -63,6 +63,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
+DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
@@ -82,12 +83,7 @@ _SIGNER = None
 def signer():
     global _SIGNER
     if not _SIGNER:
-        config = oci.config.from_file(profile_name=OCI_PROFILE)
-        _SIGNER = oci.signer.Signer(
-            tenancy=config["tenancy"], user=config["user"],
-            fingerprint=config["fingerprint"],
-            private_key_file_location=config["key_file"],
-        )
+        _, _SIGNER = get_oci_signer(OCI_PROFILE)
     return _SIGNER
 
 
@@ -1073,15 +1069,25 @@ async def process_notebook(
         log.log(f"Context: {len(deps)} deps loaded, {len(downloaded_deps)} found, catalog={len(catalog_context)} chars")
 
         # ── Step 1: Cell-by-cell analysis (static + cluster verification) ──
-        log.log("Analyzing cells...")
         bucket_mapping_ctx = get_bucket_mapping_context()
         from cell_analyzer import analyze_notebook_cells, render_cell_plan
         from cell_context import CellContext
         cell_context = CellContext()
-        cell_plans = await analyze_notebook_cells(
-            cells, session, cell_context, catalog_context, bucket_mapping_ctx, log_fn=log.log)
-        analysis = "\n".join(render_cell_plan(p) for p in cell_plans if p["action"] != "skip_empty")
-        log.log(f"Analysis complete: {len(cell_plans)} cell plans")
+        if DIRECT_EXECUTE:
+            # Skip AI analysis — execute cells as-is (useful for WS resilience testing)
+            cell_plans = [
+                {"cell_index": i, "action": "execute", "description": "", "risks": [],
+                 "changes_needed": [], "storage_paths": [], "table_refs": [], "fuse_risks": []}
+                for i in range(len(cells))
+            ]
+            analysis = ""
+            log.log("Analysis skipped (--direct-execute mode)")
+        else:
+            log.log("Analyzing cells...")
+            cell_plans = await analyze_notebook_cells(
+                cells, session, cell_context, catalog_context, bucket_mapping_ctx, log_fn=log.log)
+            analysis = "\n".join(render_cell_plan(p) for p in cell_plans if p["action"] != "skip_empty")
+            log.log(f"Analysis complete: {len(cell_plans)} cell plans")
 
         # ── Step 2: Inject parameters + bootstrap (only if executing) ──
         if run_all:
@@ -1207,17 +1213,21 @@ async def process_notebook(
                     log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
 
             else:
-                # ── Migrate this cell with Opus (with tool use for path exploration) ──
-                migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
-                    f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
-                    session=session, max_tokens=128000, log_fn=log.log)
-                total_tokens += usage["input"] + usage["output"]
+                if DIRECT_EXECUTE:
+                    # Skip AI migration — execute cell as-is
+                    migrated_code = source
+                else:
+                    # ── Migrate this cell with Opus (with tool use for path exploration) ──
+                    migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
+                        f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
+                        session=session, max_tokens=128000, log_fn=log.log)
+                    total_tokens += usage["input"] + usage["output"]
 
-                # Clean response - extract code, strip explanation text
-                migrated_code = _extract_code_from_response(migrate_resp)
+                    # Clean response - extract code, strip explanation text
+                    migrated_code = _extract_code_from_response(migrate_resp)
 
-                if migrated_code != source:
-                    migration_notes.append(f"Cell {i}: migrated by Opus")
+                    if migrated_code != source:
+                        migration_notes.append(f"Cell {i}: migrated by Opus")
 
             migrated_cell = copy.deepcopy(cell)
             migrated_cell["source"] = [migrated_code]
@@ -1337,8 +1347,8 @@ async def process_notebook(
                     if spark_errors and "BucketNotFound" in spark_errors:
                         verification_issues.append(f"Spark log error: {spark_errors[:300]}")
 
-                    # Check 4: Ask Opus to evaluate the output (with tools for path/data verification)
-                    if output and len(output.strip()) > 10:
+                    # Check 4: Ask Opus to evaluate the output (skipped in --direct-execute mode)
+                    if not DIRECT_EXECUTE and output and len(output.strip()) > 10:
                         orig_context = f"\n\nOriginal Databricks output for this cell:\n```\n{orig_output}\n```" if orig_output else "\n\n(No original output available for comparison)"
                         bucket_ctx = get_bucket_mapping_context()
                         eval_prompt = """You are verifying a migrated Spark cell's output on AIDP (Spark 3.5).
@@ -1504,6 +1514,10 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         cell_results.append({"cell": i, "status": "error", "code": current_code[:1000], "output": (output or "")[:2000], "monitor": diagnosis})
                         cells_failed += 1
                         break
+
+                if DIRECT_EXECUTE:
+                    # No AI fixing in direct-execute mode — just record the failure and move on
+                    break
 
                 if attempt < MAX_CELL_RETRIES - 1:
                     try:
@@ -2191,19 +2205,26 @@ with builtins.open('{job_report_path}', 'wb') as f:
     except:
         pass
 
+    _task_rs = [r for r in task_results.values() if isinstance(r, dict)]
     return {
         "job_name": job_name,
         "task_results": task_results,
-        "total_ok": sum(r.get("ok", 0) for r in task_results.values() if isinstance(r, dict)),
-        "total_failed": sum(r.get("failed", 0) for r in task_results.values() if isinstance(r, dict)),
-        "total_fixed": sum(r.get("fixed", 0) for r in task_results.values() if isinstance(r, dict)),
+        "total_ok":      sum(r.get("ok", 0) for r in _task_rs),
+        "total_failed":  sum(r.get("failed", 0) for r in _task_rs),
+        "total_fixed":   sum(r.get("fixed", 0) for r in _task_rs),
+        # task-level non-cell failures: ERROR (exception), DOWNLOAD_FAILED, NOT_FOUND, BLOCKED
+        "total_errored": sum(
+            1 for r in _task_rs
+            if r.get("status") in ("ERROR", "DOWNLOAD_FAILED", "NOT_FOUND",
+                                   "SKIP_MISSING_DEPS", "BLOCKED", "MISSING_TASK")
+        ),
     }
 
 
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, DIRECT_EXECUTE
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
@@ -2226,6 +2247,9 @@ async def main():
     parser.add_argument("--start-task", default="",
                         help="Skip all tasks before this task_key (substring match). "
                              "Useful for resuming a run that was interrupted mid-job.")
+    parser.add_argument("--direct-execute", action="store_true",
+                        help="Skip AI analysis/migration and execute notebook cells as-is. "
+                             "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
@@ -2238,6 +2262,7 @@ async def main():
                          f"/actions/downloadFileMeta")
     _SIGNER = None  # reset so signer() picks up new OCI_PROFILE
     START_TASK = args.start_task.strip()
+    DIRECT_EXECUTE = args.direct_execute
     # Propagate into agent_migrate (separate module with its own copies)
     import agent_migrate as _am
     _am.AIDP_BASE     = AIDP_BASE
@@ -2302,10 +2327,14 @@ async def main():
         if "error" in result:
             print(f"  {name}: ERROR - {result['error']}")
         else:
-            ok = result.get("total_ok", 0)
-            fail = result.get("total_failed", 0)
-            fix = result.get("total_fixed", 0)
-            print(f"  {name}: OK={ok} Failed={fail} Fixed={fix}")
+            ok      = result.get("total_ok", 0)
+            fail    = result.get("total_failed", 0)
+            fix     = result.get("total_fixed", 0)
+            errored = result.get("total_errored", 0)
+            line = f"  {name}: Cells OK={ok} Failed={fail} Fixed={fix}"
+            if errored:
+                line += f" | Tasks errored={errored}"
+            print(line)
 
     await session.close()
 

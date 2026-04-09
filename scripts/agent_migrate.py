@@ -45,7 +45,7 @@ import oci
 import requests as http_requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from aidp_executor import AIDPSession, format_outputs
+from aidp_executor import AIDPSession, format_outputs, get_oci_signer
 
 # ─── Configuration ────────────────────────────────────────────────────
 
@@ -62,12 +62,8 @@ OUTPUT_FOLDER = "agent-migrated"
 # ─── OCI Auth ─────────────────────────────────────────────────────────
 
 def get_signer():
-    config = oci.config.from_file(profile_name=OCI_PROFILE)
-    return oci.signer.Signer(
-        tenancy=config["tenancy"], user=config["user"],
-        fingerprint=config["fingerprint"],
-        private_key_file_location=config["key_file"],
-    )
+    _, s = get_oci_signer(OCI_PROFILE)
+    return s
 
 SIGNER = None
 def signer():
