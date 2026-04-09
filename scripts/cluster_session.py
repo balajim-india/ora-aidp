@@ -74,11 +74,12 @@ class StatelessPool:
         session = await self._queue.get()
         try:
             if not session._ws_alive:
+                old_name = session._session_name  # preserve unique name → independent kernel
                 try:
                     await session.close()
                 except Exception:
                     pass
-                session = AIDPSession(cluster_id=self._cluster_id)
+                session = AIDPSession(cluster_id=self._cluster_id, session_name=old_name)
                 await session.connect()
             return await session._execute_locked(code, timeout, first_byte_timeout=15)
         finally:
@@ -295,13 +296,17 @@ with builtins.open('{remote_path}', 'r') as f:
             now = time.time()
             needs_recycle = False
 
-            # Freeze detection: lock held too long → kernel frozen, not just slow.
-            # Force-close WS to unblock execute() without acquiring the lock.
+            # Freeze detection: lock held too long AND WS has received no traffic.
+            # A legitimately busy Spark job receives server pings ~every 30s, so
+            # _last_recv_time stays fresh even when no cell output is produced.
+            # A truly frozen kernel produces no WS traffic at all — ws_idle grows.
+            # Both conditions must be true to avoid killing long-running Spark jobs.
             if self._lock.locked() and self._lock_acquired_at > 0:
                 held = now - self._lock_acquired_at
-                if held > FREEZE_THRESHOLD and self._session:
-                    print(f"[cluster] FREEZE DETECTED: lock held {held:.0f}s. "
-                          f"Force-closing WS to unblock execute()...")
+                ws_idle = now - self._session._last_recv_time
+                if held > FREEZE_THRESHOLD and ws_idle > FREEZE_THRESHOLD and self._session:
+                    print(f"[cluster] FREEZE DETECTED: lock held {held:.0f}s, "
+                          f"WS idle {ws_idle:.0f}s. Force-closing WS to unblock execute()...")
                     try:
                         self._session._ws_alive = False  # signal poll loop to return
                         if self._session.ws:
