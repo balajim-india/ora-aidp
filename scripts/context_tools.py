@@ -710,12 +710,8 @@ _LOG_SIGNER = None
 def _log_signer():
     global _LOG_SIGNER
     if not _LOG_SIGNER:
-        config = oci.config.from_file(profile_name=OCI_PROFILE)
-        _LOG_SIGNER = oci.signer.Signer(
-            tenancy=config["tenancy"], user=config["user"],
-            fingerprint=config["fingerprint"],
-            private_key_file_location=config["key_file"],
-        )
+        from aidp_executor import get_oci_signer
+        _, _LOG_SIGNER = get_oci_signer(OCI_PROFILE)
     return _LOG_SIGNER
 
 

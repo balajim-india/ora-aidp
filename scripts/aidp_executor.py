@@ -51,15 +51,34 @@ REGION_MAP = {
 # ─── OCI Signing ─────────────────────────────────────────────────────
 
 def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
-    """Create OCI signer for API authentication."""
+    """Create OCI signer — supports API key and security token auth.
+
+    Detects auth type from the OCI config profile:
+      security_token_file present → SecurityTokenSigner (oci session authenticate)
+      otherwise                   → API key Signer (fingerprint + key_file)
+    """
+    import os
     config = oci.config.from_file(profile_name=profile)
-    signer = oci.signer.Signer(
-        tenancy=config["tenancy"],
-        user=config["user"],
-        fingerprint=config["fingerprint"],
-        private_key_file_location=config["key_file"],
-        private_key_content=config.get("key_content")
-    )
+
+    if config.get("security_token_file"):
+        from oci.auth.signers import SecurityTokenSigner
+        token_path = os.path.expanduser(config["security_token_file"])
+        with open(token_path) as f:
+            token = f.read().strip()
+        private_key = oci.signer.load_private_key_from_file(
+            os.path.expanduser(config["key_file"]),
+            config.get("pass_phrase"),
+        )
+        signer = SecurityTokenSigner(token_content=token, private_key=private_key)
+    else:
+        signer = oci.signer.Signer(
+            tenancy=config["tenancy"],
+            user=config["user"],
+            fingerprint=config["fingerprint"],
+            private_key_file_location=config["key_file"],
+            private_key_content=config.get("key_content"),
+        )
+
     return config, signer
 
 
@@ -221,6 +240,7 @@ class AIDPSession:
         self._running = False
         self._ws_alive = False
         self._last_recv_time = 0
+        self._listener_generation = 0
 
     async def connect(self):
         """Create a notebook session and connect the WebSocket."""
@@ -246,9 +266,13 @@ class AIDPSession:
             "cluster_id": self.cluster_id,
         })
 
+        print(f"[AIDP] POST {session_url}")
+        print(f"[AIDP] Request body: {body}")
         resp = requests.post(session_url, data=body, auth=self.signer,
                              headers={"Content-Type": "application/json",
                                       "Accept": "application/json"})
+        if not resp.ok:
+            print(f"[AIDP] Session create failed {resp.status_code}: {resp.text[:1000]}")
         resp.raise_for_status()
         session_data = resp.json()
 
@@ -257,11 +281,10 @@ class AIDPSession:
         # Kernel may be null if the cluster is still warming up after a restart.
         # Poll the session until the kernel is ready (up to 3 minutes).
         if session_data.get("kernel") is None:
-            import time as _time
             get_url = session_url + f"/{self.session_id}"
             print(f"[AIDP] Kernel not ready yet, polling session {self.session_id}...")
             for _attempt in range(36):  # 36 × 5s = 3 min
-                _time.sleep(5)
+                await asyncio.sleep(5)
                 _r = requests.get(get_url, auth=self.signer,
                                   headers={"Accept": "application/json"})
                 if _r.ok:
@@ -310,7 +333,9 @@ class AIDPSession:
         self._running = True
         self._ws_alive = True
         self._last_recv_time = time.time()
-        self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
+        self._listener_generation += 1
+        self._listener_thread = threading.Thread(
+            target=self._listen_sync, args=(self._listener_generation,), daemon=True)
         self._listener_thread.start()
 
         # Wait for kernel to be ready
@@ -343,8 +368,24 @@ class AIDPSession:
                 del signed[h]
         return signed
 
-    def _listen_sync(self):
-        """Background thread to listen for WebSocket messages."""
+    def _listen_sync(self, generation: int):
+        """Background thread to listen for WebSocket messages.
+
+        generation: snapshot of _listener_generation at thread-start time.
+        Only this thread's generation may set _ws_alive=False — prevents a
+        stale thread from corrupting a newer connection's state after reconnect.
+
+        unanswered_pings: local counter incremented each time a 30s timeout fires
+        and a ping is sent. Reset to 0 on any received pong. If 3 consecutive pings
+        go unanswered, the connection is silently dead (TCP black hole) and we mark it.
+        """
+
+        def mark_dead():
+            if self._listener_generation == generation:
+                self._ws_alive = False
+
+        unanswered_pings = 0
+
         while self._running and self.ws and self.ws.connected:
             try:
                 self.ws.settimeout(30)  # Don't block forever
@@ -353,12 +394,13 @@ class AIDPSession:
 
                 if opcode == websocket.ABNF.OPCODE_CLOSE:
                     print("[AIDP] WebSocket received CLOSE frame")
-                    self._ws_alive = False
+                    mark_dead()
                     break
                 if opcode == websocket.ABNF.OPCODE_PING:
                     self.ws.pong(data)
                     continue
                 if opcode == websocket.ABNF.OPCODE_PONG:
+                    unanswered_pings = 0  # pong received — connection confirmed alive
                     continue
 
                 if isinstance(data, str):
@@ -369,22 +411,30 @@ class AIDPSession:
                     self._handle_message(msg)
 
             except websocket.WebSocketTimeoutException:
-                # No data received within timeout - that's fine, send a ping
+                # No data received within 30s — send a ping to detect silent drops.
+                # Track consecutive unanswered pings: if the remote end has silently
+                # dropped the connection (TCP black hole), pongs stop arriving.
+                unanswered_pings += 1
+                if unanswered_pings >= 3:
+                    print(f"[AIDP] {unanswered_pings} consecutive pings unanswered — "
+                          f"connection silently dead")
+                    mark_dead()
+                    break
                 try:
                     if self.ws and self.ws.connected:
                         self.ws.ping()
                 except:
-                    self._ws_alive = False
+                    mark_dead()
                     break
                 continue
             except websocket.WebSocketConnectionClosedException:
                 print("[AIDP] WebSocket connection closed")
-                self._ws_alive = False
+                mark_dead()
                 break
             except Exception as e:
                 if self._running:
                     print(f"[AIDP] Listener error: {e}")
-                self._ws_alive = False
+                mark_dead()
                 break
 
     def _handle_message(self, msg: dict):
@@ -472,11 +522,11 @@ class AIDPSession:
         code_preview = code[:80].replace("\n", "\\n")
         try:
             msg = make_execute_request(msg_id, self.session_id, code)
-            print(f"[WS] send execute_request msg_id={msg_id[:8]} code={code_preview!r}")
+            print(f"[{time.strftime('%H:%M:%S')}] [WS] send execute_request msg_id={msg_id[:8]} code={code_preview!r}", flush=True)
             self.ws.send_binary(msg)
-            print(f"[WS] send OK msg_id={msg_id[:8]}")
+            print(f"[{time.strftime('%H:%M:%S')}] [WS] send OK msg_id={msg_id[:8]}", flush=True)
         except (websocket.WebSocketConnectionClosedException, BrokenPipeError, OSError) as e:
-            print(f"[WS] send FAILED msg_id={msg_id[:8]} error={e}")
+            print(f"[{time.strftime('%H:%M:%S')}] [WS] send FAILED msg_id={msg_id[:8]} error={e}", flush=True)
             self._pending.pop(msg_id, None)
             self._outputs.pop(msg_id, None)
             self._ws_alive = False
@@ -495,7 +545,7 @@ class AIDPSession:
             # WS died mid-execution — return immediately so lock is released and recycle can fire
             if not self._ws_alive:
                 elapsed = time.time() - start
-                print(f"[WS] connection died mid-execution msg_id={msg_id[:8]} elapsed={elapsed:.1f}s")
+                print(f"[{time.strftime('%H:%M:%S')}] [WS] connection died mid-execution msg_id={msg_id[:8]} elapsed={elapsed:.1f}s", flush=True)
                 self._pending.pop(msg_id, None)
                 self._outputs.pop(msg_id, None)
                 return {"status": "error", "outputs": [{"type": "error",
@@ -507,9 +557,9 @@ class AIDPSession:
             if now - _last_heartbeat >= 30:
                 elapsed = now - start
                 n_outputs = len(self._outputs.get(msg_id, []))
-                print(f"[WS] still waiting msg_id={msg_id[:8]} elapsed={elapsed:.0f}s "
-                      f"got_first_byte={got_first_byte} outputs_so_far={n_outputs} "
-                      f"ws_alive={self._ws_alive}")
+                print(f"[{time.strftime('%H:%M:%S')}] [WS] still waiting msg_id={msg_id[:8]} "
+                      f"elapsed={elapsed:.0f}s got_first_byte={got_first_byte} "
+                      f"outputs_so_far={n_outputs} ws_alive={self._ws_alive}", flush=True)
                 _last_heartbeat = now
 
             # First-byte timeout (health pings and stateless pool only — NOT main cell execution).
@@ -563,6 +613,13 @@ class AIDPSession:
             except Exception:
                 pass
 
+        # Clear stale pending requests — they will never receive a reply on the new WS.
+        # Normally _pending is empty here because _execute_locked detects _ws_alive=False
+        # and pops its own entry before releasing the lock. Clear defensively to prevent
+        # ghost entries from accumulating if the cleanup path was skipped.
+        self._pending.clear()
+        self._outputs.clear()
+
         await asyncio.sleep(1)
 
         # Reconnect to same kernel (same session_id, same kernel_id)
@@ -593,7 +650,9 @@ class AIDPSession:
         self._running = True
         self._ws_alive = True
         self._last_recv_time = time.time()
-        self._listener_thread = threading.Thread(target=self._listen_sync, daemon=True)
+        self._listener_generation += 1
+        self._listener_thread = threading.Thread(
+            target=self._listen_sync, args=(self._listener_generation,), daemon=True)
         self._listener_thread.start()
 
         await asyncio.sleep(2)

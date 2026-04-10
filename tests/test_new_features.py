@@ -359,7 +359,7 @@ class TestAIDPCompatExports:
 
     def test_version_is_043(self):
         import aidp_compat
-        assert aidp_compat.__version__ == "0.4.3"
+        assert aidp_compat.__version__ == "0.4.5"
 
 
 # ─── Tool handler: _handle_get_job_parameters ────────────────────────────────
