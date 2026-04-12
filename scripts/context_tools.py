@@ -140,6 +140,49 @@ async def get_table_schema(session, table_name: str) -> str:
     return format_outputs(result.get("outputs", []))
 
 
+async def verify_table_schema(session, table_name: str) -> str:
+    """Verify a table has actual schema (columns) — not just a hollow shell.
+
+    On AIDP, tables can be registered in the catalog but have empty schema
+    (0 columns) when the underlying data hasn't been synced. DESCRIBE returns
+    an empty DataFrame. Every query against such tables fails silently.
+
+    Confirmed: corp_analytics.ss_gi_claims_all_tbl in Navi migration (2026-04-10).
+
+    Returns:
+        'EXISTS:<N>cols' if table has N columns (healthy),
+        'EMPTY_SCHEMA' if table exists but DESCRIBE returns 0 columns (broken),
+        'MISSING' if table does not exist,
+        'ERROR:<msg>' on unexpected failure.
+    """
+    from aidp_executor import format_outputs
+    code = f"""
+try:
+    cols = spark.sql("DESCRIBE TABLE {table_name}").collect()
+    if len(cols) == 0:
+        print("EMPTY_SCHEMA")
+    else:
+        print(f"EXISTS:{{len(cols)}}cols")
+except Exception as e:
+    err = str(e)
+    if "Table or view not found" in err or "TABLE_OR_VIEW_NOT_FOUND" in err:
+        print("MISSING")
+    else:
+        print(f"ERROR:{{err[:200]}}")
+"""
+    try:
+        run = getattr(session, 'run_stateless', session.execute)
+        result = await run(code, timeout=30)
+        output = format_outputs(result.get("outputs", [])).strip()
+        for line in output.splitlines():
+            line = line.strip()
+            if line.startswith("EXISTS:") or line in ("EMPTY_SCHEMA", "MISSING") or line.startswith("ERROR:"):
+                return line
+        return f"ERROR:unexpected output: {output[:100]}"
+    except Exception as e:
+        return f"ERROR:{str(e)[:200]}"
+
+
 async def check_table_exists(session, table_name: str) -> bool:
     """Check if a table exists in the catalog."""
     from aidp_executor import format_outputs
