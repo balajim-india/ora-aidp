@@ -76,13 +76,17 @@ class TestRegistryPathForJob:
 # ─── registry_update ─────────────────────────────────────────────────────────
 
 class TestRegistryUpdate:
-    def test_noop_when_skip_migrated_false(self):
-        """registry_update should do nothing when SKIP_MIGRATED is False."""
+    def test_writes_even_when_skip_migrated_false(self):
+        """registry_update should always write — progress recorded regardless of --skip-migrated."""
         job_migrate.SKIP_MIGRATED = False
-        session = make_mock_session()
+        job_migrate.OUTPUT_BASE = "/Workspace/output"
+        session = make_mock_session([
+            make_execute_result("{}"),   # load_registry
+            make_execute_result(""),     # save_registry
+        ])
         asyncio.run(job_migrate.registry_update(
             session, "Users/foo/nb.ipynb", "/Workspace/out/nb.ipynb", "test_job", "PASS"))
-        session.execute.assert_not_called()
+        assert session.execute.call_count >= 1  # should have written
 
     def test_writes_when_skip_migrated_true(self):
         """registry_update should write to cluster when SKIP_MIGRATED is True."""

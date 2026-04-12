@@ -159,6 +159,77 @@ _job_manifest: dict = {}          # set by job_migrate.py
 _current_compactor = None         # ContextCompactor for the active call_opus_with_tools call
 _compactor_history: list = []     # all compactors created this session (for cross-call file retrieval)
 
+# ─── Pip Install Tracking ────────────────────────────────────────────────────
+
+_installed_packages: set = set()  # package names installed via pip during migration, cleared per job
+
+# Regex patterns for detecting pip install commands
+_PIP_SHELL_RE = re.compile(
+    r'(?:^|\n)\s*(?:!|%)?pip\s+install\s+(.+)', re.IGNORECASE)
+_PIP_SUBPROCESS_RE = re.compile(
+    r'subprocess\.(?:check_call|run|call)\s*\(\s*\[.*?["\']install["\']\s*,\s*(.+?)\]',
+    re.IGNORECASE | re.DOTALL)
+
+_PIP_FLAGS = {'-q', '--quiet', '-U', '--upgrade', '--no-cache-dir', '--user',
+              '--force-reinstall', '--no-deps', '--pre', '--no-warn-script-location'}
+_PIP_FLAGS_WITH_ARG = {'--index-url', '-i', '--extra-index-url', '--trusted-host',
+                       '-t', '--target', '--prefix', '-c', '--constraint'}
+
+
+def extract_pip_packages(code: str) -> list:
+    """Extract package names from pip install commands in code.
+    Returns list of package specifiers (e.g. ['pandas', 'scikit-learn==1.3.0'])."""
+    packages = []
+
+    # Shell-style: pip install pkg1 pkg2, %pip install pkg, !pip install pkg
+    for m in _PIP_SHELL_RE.finditer(code):
+        args = m.group(1).strip()
+        # Stop at comment or line continuation
+        args = args.split('#')[0].strip()
+        packages.extend(_filter_pip_args(args.split()))
+
+    # subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+    for m in _PIP_SUBPROCESS_RE.finditer(code):
+        raw = m.group(1).strip()
+        # Extract quoted strings from the list literal
+        tokens = re.findall(r'["\']([^"\']+)["\']', raw)
+        packages.extend(_filter_pip_args(tokens))
+
+    return packages
+
+
+def _filter_pip_args(tokens: list) -> list:
+    """Filter out pip flags, keep only package specifiers."""
+    result = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _PIP_FLAGS:
+            continue
+        if tok in _PIP_FLAGS_WITH_ARG:
+            skip_next = True
+            continue
+        if tok.startswith('-'):
+            continue
+        # Skip sys.executable, python references
+        if tok in ('sys.executable', 'python', 'python3'):
+            continue
+        if tok.strip():
+            result.append(tok.strip())
+    return result
+
+
+def clear_installed_packages():
+    """Clear the set of tracked pip-installed packages. Called per job."""
+    _installed_packages.clear()
+
+
+def get_installed_packages() -> list:
+    """Return sorted list of pip-installed packages tracked during this job."""
+    return sorted(_installed_packages)
+
 
 def register_replay_fn(fn):
     global _replay_cell_fn
@@ -224,11 +295,12 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Pre-installed JARs: Delta Lake 3.2, Avro, OCI HDFS connector (BmcFilesystem)
 - Installed JARs: Hudi 0.15.0, Spade, FeatureLibrary 1.7.7, UPI Features 1.0.1, SMS Parser, Decrypt UDF, Scala Logging
 - Pre-installed Python: pandas 2.3.3, numpy 2.4.2, requests, oci, nbformat, ray 2.54, slack_sdk, boto3, delta, IPython
-- Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, mlflow, plotly, tqdm, etc.
+- Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, plotly, tqdm, etc.
+- MLflow may NOT be pre-installed — install with pip install mlflow (no version pin) if needed
 - Auth: Resource principal for OCI services
 - Filesystem: /Workspace/ is local, oci:// paths work via BmcFilesystem
 - SparkSession pre-initialized as `spark`, SparkContext as `sc`
-- No outbound internet (pip install fails at runtime)
+- Libraries should be installed via cluster libraries section (not pip install at runtime)
 - spark.jars is immutable at runtime
 - aidp_compat installed as a cluster library (just import it, no sys.path needed)
 
@@ -311,7 +383,7 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
   ```
   from aidp_compat import dbutils, display, displayHTML, sql, translate_path
   ```
-- Convert %pip install to: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+- %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
 - Comment out spark.databricks.* configs
@@ -329,8 +401,10 @@ Key AIDP facts:
 - aidp_compat is installed as a cluster library (just import it directly)
 - spark and sc are pre-initialized
 - /Workspace/ paths work for local file access
+- AIDP does not support spaces in paths — replace spaces with underscores in ALL /Workspace/ paths
 - oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
 - Resource principal auth for OCI services
+- Libraries should be installed via cluster libraries section (not pip install at runtime)
 
 CRITICAL - OCI Path Resolution:
 - Databricks S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
@@ -348,18 +422,37 @@ CRITICAL - Do NOT:
 - Generate Slack webhook calls or external notification code (replace with a pass comment)
 - REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved
 
+CRITICAL - DO NOT CHANGE CUSTOMER CODE LOGIC:
+- Do NOT convert pandas to PySpark (e.g. pd.read_csv → spark.read.format('csv') is WRONG)
+- Do NOT convert PySpark to pandas
+- Do NOT change data processing logic, algorithms, or library choices
+- Do NOT remove or stub code because you think a variable is "unused" or "dead code".
+  You do NOT have full visibility into how variables are used across all cells and notebooks.
+- Do NOT replace file reads (pickle.load, open, pd.read_csv, etc.) with hardcoded values.
+  If the file path needs translation, translate the path and keep the read.
+- Do NOT invent problems that don't exist. Do NOT add workarounds for hypothetical issues
+  (e.g. "unmocking" libraries, clearing sys.modules, invalidating caches, writing to /tmp
+  then copying to /Volumes for "FUSE consistency") unless the ACTUAL error requires it.
+  FUSE issues are resolved on AIDP — write directly to /Volumes.
+- Only fix the specific error — do not rewrite surrounding code
+- Python/pandas version upgrades are OK (e.g. df.append → pd.concat for pandas 2.x)
+
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
+  (EXCEPTION: unfixable Databricks infrastructure — see UNFIXABLE DATABRICKS INFRASTRUCTURE section above)
 - No fallback/hack workarounds - fix the root cause
 - No try/except that silently swallows errors without logging
 - Every fix must be complete and production-ready
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
-- For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
-- For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
-- For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
-- For pandas CSV write: use safe_pandas_to_csv()
-- These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+# --- FUSE WORKAROUNDS (DISABLED 2026-04-11: AIDP FUSE issues resolved) ---
+# Uncomment if FUSE consistency issues resurface.
+# CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):
+# - For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
+# - For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
+# - For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
+# - For pandas CSV write: use safe_pandas_to_csv()
+# - These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+# --- END FUSE WORKAROUNDS ---
 
 EXECUTION CONTEXT: Fixing a cell in a sequential kernel. The job execution history (last 100 cells)
 is shown above. If the root cause is in an earlier cell or child notebook, use get_cell_history
@@ -373,24 +466,53 @@ CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
 The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations.
 
+UNFIXABLE DATABRICKS INFRASTRUCTURE — stub immediately, do NOT keep retrying:
+If the error is caused by Databricks-specific infrastructure with NO AIDP equivalent,
+do NOT attempt another fix on the call itself. Instead:
+1. Comment out the original code (preserve as reference)
+2. Stub ALL return values so downstream cells get the variables they expect
+3. print("STUBBED: <what> — original code preserved in comments above")
+4. make_note("STUBBED: <what> — <why unfixable on AIDP>")
+
+Detect by ANY of these signals:
+- Direct Databricks REST API calls: requests.post/get to /api/2.0/jobs/*, /api/2.0/clusters/*
+- Hardcoded Databricks job_id (large integer like 938951762375103) in any function call
+- Wrapper functions that trigger Databricks jobs: run_job(), trigger_job(), submit_job(), etc.
+- AWS Secrets Manager / boto3.client('secretsmanager')
+- Databricks cluster policies / dbutils.secrets
+- Databricks-specific webhooks or internal URLs
+
+Example:
+  # --- STUBBED: Databricks job trigger not available on AIDP ---
+  # Original:
+  # job_result = run_job({"run_name": model_name, "job_id": 938951762375103, ...})
+  job_result = {"status": "STUBBED", "note": "Databricks job trigger not available on AIDP"}
+  print("STUBBED: Databricks job trigger — original code in comments above")
+If unsure what downstream cells need, use get_cell_history to check before stubbing.
+
 KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - "spark_catalog" doesn't exist / AnalysisException: catalog spark_catalog:
   Replace spark_catalog.x.y with x.y throughout the cell
-- FileNotFoundError on /Volumes path that was just read successfully:
-  FUSE cache bug — use: from aidp_compat import safe_read_file; content = safe_read_file(path)
+# (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
-  Try: from aidp_compat import safe_materialize; df = safe_materialize(df, large=True, checkpoint_dir="/Volumes/default/default/checkpoints/")
+  Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
 - ConnectTimeout / ConnectionError on navi-ppl.in or ds-internal-gateway:
-  If side-effect only: print("AIDP: Skipped — internal AWS endpoint not reachable")
+  Comment out original code (keep as reference), then:
+  If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")
   If it fetches data: use run_on_cluster + explore_path to find that data in OCI first
-- "Table does not support deletes" / DELETE FROM on non-Delta table:
-  Replace with: df = spark.table("tbl").filter(~condition); df.write.mode("overwrite").saveAsTable("tbl")
+- "Table does not support deletes" / DELETE FROM / UPDATE / MERGE:
+  Keep code as-is — do NOT rewrite. These are customer logic. Skip execution during migration
+  (destructive operations can cause data loss). Validate syntax only.
 - NoCredentialsError from boto3 / botocore:
   No AWS credentials on AIDP. Use describe_table/explore_path to find the data in the AIDP catalog
   or OCI Object Storage, then read from there. Or use aidp_compat.read_s3_object / get_glue_table_s3_location.
 - AttributeError: 'MlflowClient' object has no attribute 'get_latest_versions':
-  MLflow 3.x removed get_latest_versions(). Replace with:
-  client.search_model_versions(f"name='{model_name}'", max_results=1, order_by=["version_number DESC"])[0]"""
+  MLflow 3.x removed get_latest_versions() with stages. Replace with alias-based API:
+  client.get_latest_versions(name, stages=['Production']) → client.get_model_version_by_alias(name, "production")
+  client.get_latest_versions(name, stages=['Staging']) → client.get_model_version_by_alias(name, "staging")
+- ModuleNotFoundError: No module named 'mlflow':
+  MLflow may not be pre-installed. Install with: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "mlflow"])
+  Do NOT pin a specific version."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -907,6 +1029,9 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
+        # Track any pip install commands
+        for pkg in extract_pip_packages(code):
+            _installed_packages.add(pkg)
         if session:
             try:
                 result = await session.execute(code, timeout=120)

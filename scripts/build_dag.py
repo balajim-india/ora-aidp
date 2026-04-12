@@ -400,9 +400,18 @@ def build_manifest_entry(job_name, workspace_root, layers, deps, run_deps_map=No
         nb_rel = t["resolved_path"][len(workspace_root) + 1:]
         nb_to_key[nb_rel] = t["task_key"]
 
+    # root tells job_migrate.py what prefix to strip from notebook paths.
+    # If the root contains "Users/", only strip up to (not including) that part
+    # so output preserves the Users/.../ directory structure.
+    strip_root = workspace_root
+    users_idx = workspace_root.find("Users/")
+    if users_idx > 0:
+        strip_root = workspace_root[:users_idx].rstrip("/")
+
     return {"jobs": [{
         "job_name": job_name,
         "job_id": 0,
+        "root": strip_root,
         "tasks": tasks,
         "parameters": parameters or {},
         "execution_layers": [sorted(nb_to_key.get(nb, nb) for nb in layer) for layer in layers],
