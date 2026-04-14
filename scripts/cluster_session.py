@@ -142,8 +142,8 @@ class ClusterSession:
         self._running = True
         self._last_recycle = time.time()
 
-        # Start stateless pool (3 concurrent sessions)
-        self._pool = StatelessPool(cluster_id=cluster_id, size=3)
+        # Start stateless pool (1 concurrent session — reduce cluster load)
+        self._pool = StatelessPool(cluster_id=cluster_id, size=1)
         await self._pool.start()
 
         # Start async recycle task (replaces threading.Thread)

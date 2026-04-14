@@ -63,15 +63,18 @@ async def run(session, code, timeout=60):
 
 
 async def discover_notebooks(session, workspace_root):
-    """List all .ipynb files under a workspace directory."""
+    """List all .ipynb files under a workspace directory (or return the single file)."""
     result = await run(session, f"""
 import os, json
 base = "/Workspace/{workspace_root}"
 nbs = []
-for root, dirs, files in os.walk(base):
-    for f in files:
-        if f.endswith(".ipynb"):
-            nbs.append(os.path.join(root, f)[len(base)+1:])
+if os.path.isfile(base) and base.endswith(".ipynb"):
+    nbs.append(os.path.basename(base))
+else:
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            if f.endswith(".ipynb"):
+                nbs.append(os.path.join(root, f)[len(base)+1:])
 print(json.dumps(nbs))
 """, timeout=60)
     output = unwrap(result.get("outputs", []))
@@ -90,11 +93,18 @@ import json, os, re
 base = "/Workspace/{workspace_root}"
 deps = {{}}
 
-for root, dirs, files in os.walk(base):
-    for f in files:
-        if not f.endswith(".ipynb"):
-            continue
-        path = os.path.join(root, f)
+# Collect notebook paths to process
+_nb_paths = []
+if os.path.isfile(base) and base.endswith(".ipynb"):
+    _nb_paths.append(base)
+    base = os.path.dirname(base)
+else:
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            if f.endswith(".ipynb"):
+                _nb_paths.append(os.path.join(root, f))
+
+for path in _nb_paths:
         rel = path[len(base)+1:]
         try:
             with open(path) as fh:
@@ -215,14 +225,26 @@ else:
         print(json.dumps({{"exists": True, "runs": list(set(runs))}}))
     except Exception as e:
         print(json.dumps({{"exists": True, "runs": [], "error": str(e)[:100]}}))
-""", timeout=30)
+""", timeout=60)
     output = unwrap(result.get("outputs", []))
     try:
         data = json.loads(output)
         return data.get("exists", False), data.get("runs", [])
-    except:
-        print(f"  WARNING: Could not scan {notebook_path}: {output[:200]}")
-        return False, []
+    except Exception as e:
+        # Retry once — transient cluster issues can return bad output
+        print(f"  WARNING: scan attempt 1 failed for {notebook_path}: {str(e)[:100]} output={output[:200]}")
+        try:
+            result2 = await run(session, f"""
+import json, os
+path = {json.dumps(full_path)}
+print(json.dumps({{"exists": os.path.exists(path), "runs": []}}))
+""", timeout=60)
+            output2 = unwrap(result2.get("outputs", []))
+            data2 = json.loads(output2)
+            return data2.get("exists", False), data2.get("runs", [])
+        except Exception as e2:
+            print(f"  WARNING: scan attempt 2 failed for {notebook_path}: {str(e2)[:100]}")
+            return False, []
 
 
 async def resolve_run_deps_recursive(session, workspace_root, deps):
@@ -459,12 +481,26 @@ async def main():
                         help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()
 
+    # Strip leading /Workspace/ if user provided it
+    if args.root.startswith("/Workspace/"):
+        args.root = args.root[len("/Workspace/"):]
+
+    # If root is a single .ipynb file, adjust root to parent directory
+    _single_notebook = None
+    if args.root.endswith(".ipynb"):
+        _single_notebook = args.root
+        args.root = os.path.dirname(args.root)
+
     session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
                           cluster_id=args.cluster, oci_profile=args.oci_profile)
     await session.connect()
 
-    print(f"Discovering notebooks in /Workspace/{args.root}/ ...")
-    notebooks = await discover_notebooks(session, args.root)
+    if _single_notebook:
+        print(f"Single notebook: /Workspace/{_single_notebook}")
+        notebooks = [os.path.basename(_single_notebook)]
+    else:
+        print(f"Discovering notebooks in /Workspace/{args.root}/ ...")
+        notebooks = await discover_notebooks(session, args.root)
     print(f"Found {len(notebooks)} notebooks")
 
     print("Extracting dependencies...")

@@ -22,7 +22,8 @@ class ContextCompactor:
         self._call_id = call_id
         self._log = log_fn if log_fn is not None else print
         self._tool_call_count = 0
-        self._base_dir = f"/tmp/aidp_context/{call_id}"
+        tmp_root = os.environ.get("AIDP_TMP_DIR", "/tmp")
+        self._base_dir = f"{tmp_root}/aidp_context/{call_id}"
         os.makedirs(self._base_dir, exist_ok=True)
 
     # ------------------------------------------------------------------

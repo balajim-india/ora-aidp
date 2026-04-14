@@ -40,29 +40,29 @@ FUSE_PATTERNS = [
         "name": "pickle_write_read",
         "pattern": r"pickle\.dump\s*\(",
         "followup": r"pickle\.load\s*\(",
-        "fix": "Use safe_pickle_dump() and safe_pickle_load() from aidp_compat",
+        "fix": "Note: pickle write+read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "parquet_overwrite_same_path",
         "pattern": r"\.write\.(?:mode\(['\"]overwrite['\"]\)|parquet\()",
         "context_check": "read_path_equals_write_path",
-        "fix": "Use safe_write_parquet() or safe_read_modify_write_parquet() from aidp_compat",
+        "fix": "Note: parquet overwrite-same-path on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "save_as_table_overwrite",
         "pattern": r"\.write\..*saveAsTable\(",
-        "fix": "Use safe_save_as_table() from aidp_compat (caches before overwrite)",
+        "fix": "Note: saveAsTable overwrite on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "pandas_to_csv",
         "pattern": r"\.to_csv\s*\(",
-        "fix": "Use safe_pandas_to_csv() from aidp_compat",
+        "fix": "Note: pandas to_csv on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "file_write_then_read",
         "pattern": r"open\s*\([^)]+['\"]w[b]?['\"]\)",
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
-        "fix": "Add time.sleep(3) between write and read, or use safe_pickle_dump/load",
+        "fix": "Note: file write-then-read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # TensorFlow SavedModel save — the model.save() call itself is fine but any
@@ -70,12 +70,7 @@ FUSE_PATTERNS = [
         "name": "tensorflow_savedmodel_save",
         "pattern": r"(?:model\.save|tf\.saved_model\.save)\s*\(\s*['\"]?\/Volumes",
         "followup": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
-        "fix": (
-            "TF SavedModel save→load on /Volumes causes RestoreV2 Input/output error "
-            "(FUSE hasn't flushed all variable shards). "
-            "Add time.sleep(5) after save, then use "
-            "load_saved_model_from_volumes() from aidp_compat instead of load_model()"
-        ),
+        "fix": "Note: TF SavedModel save+load on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Any load_model() / tf.saved_model.load() reading from /Volumes — even when
@@ -83,12 +78,7 @@ FUSE_PATTERNS = [
         # cold, causing intermittent RestoreV2 I/O errors.
         "name": "tensorflow_savedmodel_load_volumes",
         "pattern": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(\s*['\"]?\/Volumes",
-        "fix": (
-            "Loading a TF SavedModel directly from /Volumes risks RestoreV2 Input/output "
-            "error (FUSE cache lag on variable shards). "
-            "Use load_saved_model_from_volumes() from aidp_compat — copies to /tmp first, "
-            "then loads locally."
-        ),
+        "fix": "Note: TF SavedModel load from /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Two open(..., "r") or open(..., "rb") calls in the same cell.
@@ -98,12 +88,7 @@ FUSE_PATTERNS = [
         "name": "volumes_double_read",
         "pattern": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
-        "fix": (
-            "FUSE double-read FileNotFoundError: wrap BOTH open() reads with "
-            "safe_read_file(path) from aidp_compat — retries with delay on "
-            "FUSE cache eviction between reads. "
-            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
-        ),
+        "fix": "Note: double open() read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
 ]
 
@@ -191,12 +176,7 @@ RISK_PATTERNS = [
         "name": "volumes_file_read",
         "pattern": r"open\s*\(\s*['\"]\/Volumes[^'\"]*['\"],?\s*['\"]r[b]?['\"]",
         "severity": "MEDIUM",
-        "fix": (
-            "Reading from /Volumes with open() risks FUSE cache eviction FileNotFoundError "
-            "if the same path is read more than once (across cells or within a class). "
-            "Use safe_read_file(path) from aidp_compat — retries with delay on eviction: "
-            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
-        ),
+        "fix": "Note: open() read from /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Catches TF SavedModel I/O where the path is a variable (not a /Volumes literal).
@@ -206,13 +186,7 @@ RISK_PATTERNS = [
         "name": "tensorflow_model_io",
         "pattern": r"(?:model\.save|tf\.saved_model\.save|tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
         "severity": "HIGH",
-        "fix": (
-            "TensorFlow SavedModel I/O on /Volumes risks RestoreV2 Input/output error "
-            "(FUSE cache lag on variable shards — intermittent, hard to reproduce). "
-            "For save: add time.sleep(5) after model.save(path). "
-            "For load: replace load_model(path) with load_saved_model_from_volumes(path) "
-            "from aidp_compat — copies model to /tmp before loading."
-        ),
+        "fix": "Note: TF SavedModel I/O detected. No FUSE workaround needed — FUSE issues resolved.",
     },
     {
         # %%scala magic cells share the same SparkSession on Databricks but AIDP is
@@ -495,18 +469,15 @@ def detect_double_read_risks(all_sources: List[str]) -> Dict[int, List[dict]]:
                 if not already:
                     risks[cell_idx].append({
                         "type": "fuse_double_read",
-                        "severity": "HIGH",
+                        "severity": "LOW",
                         "identifier": identifier,
                         "kind": kind,
                         "first_read_cell": first_cell,
                         "fix": (
-                            f"FUSE double-read risk: "
+                            f"Note: cross-cell double-read of "
                             f"{'path' if kind == 'literal' else 'variable'} "
-                            f"'{identifier}' first read in cell {first_cell}, "
-                            f"re-read here — FUSE inode cache may be evicted between reads. "
-                            f"Replace open({identifier}, 'r') with: "
-                            f"from aidp_compat import safe_read_file; "
-                            f"content = safe_read_file({identifier})"
+                            f"'{identifier}' (first in cell {first_cell}). "
+                            f"No workaround needed — FUSE issues resolved."
                         ),
                     })
             else:
@@ -589,10 +560,9 @@ def analyze_cell_static(cell_index: int, cell_source: str,
             risk = {"name": fuse["name"], "fix": fuse["fix"]}
             # Check followup pattern (e.g., write then read in same cell)
             if "followup" in fuse and re.search(fuse["followup"], source):
-                risk["severity"] = "HIGH"
-                plan["changes_needed"].append(fuse["fix"])
+                risk["severity"] = "LOW"
             else:
-                risk["severity"] = "MEDIUM"
+                risk["severity"] = "LOW"
             plan["fuse_risks"].append(risk)
 
     # Detect FUSE risks from risky package imports
@@ -610,12 +580,10 @@ def analyze_cell_static(cell_index: int, cell_source: str,
                 "type": "risky_package",
                 "name": f"risky_package_{pkg_key}",
                 "package": pkg_key,
-                "severity": pkg_info["risk"],
-                "fix": pkg_info["mitigation"],
+                "severity": "LOW",
+                "fix": f"Note: {pkg_key} I/O on /Volumes via FUSE detected. No workaround needed — FUSE issues resolved.",
             })
-            change = f"[{pkg_key} FUSE] {pkg_info['mitigation']}"
-            if change not in plan["changes_needed"]:
-                plan["changes_needed"].append(change)
+            # Informational only — do not add to changes_needed (FUSE issues resolved)
 
     # Detect Databricks patterns
     for db_pat in DATABRICKS_PATTERNS:
@@ -659,7 +627,7 @@ def render_cell_plan(plan: dict) -> str:
         parts.append(f"  Table references: {', '.join(plan['table_refs'][:5])}")
 
     if plan["fuse_risks"]:
-        parts.append("  FUSE consistency risks:")
+        parts.append("  FUSE/IO patterns detected (informational — FUSE issues resolved, no workaround needed):")
         for risk in plan["fuse_risks"]:
             parts.append(f"    - [{risk['severity']}] {risk['name']}: {risk['fix']}")
 
@@ -743,13 +711,7 @@ async def analyze_notebook_cells(
         if cell_idx < len(plans):
             for risk in risks:
                 plans[cell_idx]["fuse_risks"].append(risk)
-                fix_msg = (
-                    f"[fuse_double_read] '{risk['identifier']}' first read in cell "
-                    f"{risk['first_read_cell']}, re-read here — "
-                    f"replace open({risk['identifier']}, 'r') with safe_read_file({risk['identifier']})"
-                )
-                if fix_msg not in plans[cell_idx]["changes_needed"]:
-                    plans[cell_idx]["changes_needed"].append(fix_msg)
+                # Informational only — do not add to changes_needed (FUSE issues resolved)
 
     # Phase 2: Verify storage paths on cluster (batch)
     all_paths = set()

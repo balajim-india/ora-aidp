@@ -99,7 +99,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
-SKIP_MIGRATED = False  # if set, skip notebooks already migrated (checked via migration registry)
+SKIP_MIGRATED = True  # skip notebooks already migrated (checked via migration registry)
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
@@ -195,6 +195,15 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
 
         status = result.get("status", "error")
         output = format_outputs(result.get("outputs", []))
+
+        # Check for notebook.exit() — treat as successful early stop
+        if status != "ok" and output:
+            _exit_pats = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+            if any(p in output for p in _exit_pats):
+                if log_fn:
+                    log_fn(f"  [replay] cell {entry['cell_idx']}: notebook.exit() called")
+                final_status = "ok"
+                break
 
         error_patterns = ["Traceback", "Exception:", "NameError", "TypeError",
                           "FileNotFoundError", "ZeroDivisionError"]
@@ -744,7 +753,10 @@ print(src)
         "java.lang.RuntimeException",
     ]
 
+    child_nb_exit = False
     for ci, child_source in enumerate(child_cells):
+        if child_nb_exit:
+            break
         stripped = child_source.strip()
 
         # Detect corrupted cells (error traceback injected as cell source from a prior bad run).
@@ -861,6 +873,26 @@ print(src)
                 result = await session.execute(exec_code, timeout=14400)
                 status = result.get("status", "error")
                 output = format_outputs(result.get("outputs", []))
+
+            # Check for notebook.exit() — treat as successful early stop
+            _child_nb_exit = False
+            if status != "ok" and output:
+                _exit_patterns = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+                if any(p in output for p in _exit_patterns):
+                    _child_nb_exit = True
+            if _child_nb_exit:
+                exit_msg = output.strip().split("\n")[-1][:200]
+                log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: notebook.exit() — stopping child: {exit_msg}")
+                cells_ok += 1
+                _cell_history.append({
+                    "index": len(_cell_history), "notebook_path": child_path,
+                    "cell_idx": ci, "summary": f"notebook.exit(): {exit_msg}",
+                    "final_code": exec_code[:3000], "output_preview": output[:300],
+                    "status": "ok", "is_child": True, "last_note": "",
+                })
+                # Stop executing remaining child cells
+                child_nb_exit = True
+                break
 
             # Quick check: did it work?
             has_error = False
@@ -1058,7 +1090,16 @@ print(f'Saved {{code_idx}} cells')
     except Exception as e:
         log.log(f"    [child:{child_name}] WARNING: Failed to save child: {e}")
 
-    return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+    result = {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+    if child_nb_exit:
+        # Extract exit value from the last output (notebook.exit("value") → "value")
+        last_hist = _cell_history[-1] if _cell_history else {}
+        exit_output = last_hist.get("output_preview", "")
+        # Try to extract the value from NotebookExit("value") or similar
+        import re as _re
+        _exit_val_match = _re.search(r'NotebookExit[:\s]*(.+)', exit_output)
+        result["exit_value"] = _exit_val_match.group(1).strip().strip("'\"") if _exit_val_match else ""
+    return result
 
 
 # ─── Upload Verification ─────────────────────────────────────────────
@@ -1326,6 +1367,10 @@ async def process_notebook(
                                             "child_cells_ok": child_result.get("cells_ok", 0),
                                             "child_cells_fixed": child_result.get("cells_fixed", 0)})
                         log.log(f"Cell {i}/{total_cells}: OK (inlined {child_result.get('cells_ok', 0)} child cells, {child_result.get('cells_fixed', 0)} fixed)")
+                        # %run shares parent namespace — notebook.exit() in child stops parent too
+                        if "exit_value" in child_result:
+                            log.log(f"Cell {i}/{total_cells}: child called notebook.exit() — stopping parent: {child_result['exit_value'][:100]}")
+                            break
                     else:
                         cells_failed += 1
                         cell_results.append({"cell": i, "status": "error", "code": migrated_code, "child": child_path,
@@ -1356,6 +1401,31 @@ async def process_notebook(
 
                     if migrated_code != source:
                         migration_notes.append(f"Cell {i}: migrated by Opus")
+
+            # ── Rewrite notebook.run() paths to migrated locations ──
+            if is_nb_run_cell and dep_path_map:
+                nb_run_match = re.search(r'(notebook\.run\s*\(\s*["\'])([^"\']+)(["\'])', migrated_code)
+                if nb_run_match:
+                    orig_run_path = nb_run_match.group(2)
+                    migrated_run_path = None
+                    run_path_variants = {orig_run_path, orig_run_path.replace(" ", "_"), orig_run_path.replace("_", " ")}
+                    for orig, mig in dep_path_map.items():
+                        if not mig:
+                            continue
+                        for rp_variant in run_path_variants:
+                            if orig == rp_variant or rp_variant.endswith(orig) or orig.endswith(rp_variant.lstrip("/")):
+                                migrated_run_path = mig
+                                break
+                        if migrated_run_path:
+                            break
+                    # Fall back: check under MIGRATED_BASE
+                    if not migrated_run_path:
+                        nb_norm = normalize_nb_path(orig_run_path)
+                        migrated_run_path = f"{MIGRATED_BASE}/{nb_norm}"
+                    if migrated_run_path and migrated_run_path != orig_run_path:
+                        migrated_code = migrated_code.replace(orig_run_path, migrated_run_path, 1)
+                        migration_notes.append(f"Cell {i}: notebook.run() path rewritten to {migrated_run_path}")
+                        log.log(f"  Cell {i}: notebook.run() path -> {migrated_run_path[:120]}")
 
             migrated_cell = copy.deepcopy(cell)
             migrated_cell["source"] = [migrated_code]
@@ -1436,6 +1506,27 @@ async def process_notebook(
                     log.log(f"  DEBUG raw result keys: {list(result.keys())}")
                     log.log(f"  DEBUG raw outputs ({len(raw_outputs)}): {str(raw_outputs)[:500]}")
                     log.log(f"  DEBUG status: {status}")
+
+                # ── Check for notebook.exit() — treat as successful early stop ──
+                _nb_exit = False
+                if status != "ok" and output:
+                    _exit_patterns = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+                    if any(p in output for p in _exit_patterns):
+                        _nb_exit = True
+                if _nb_exit:
+                    exit_msg = output.strip().split("\n")[-1][:200]
+                    log.log(f"Cell {i}/{total_cells}: notebook.exit() called — stopping execution: {exit_msg}")
+                    cells_ok += 1
+                    executed_code.append(current_code)
+                    migrated_cells[i]["source"] = current_code.split("\n")
+                    _cell_history.append({
+                        "index": len(_cell_history), "notebook_path": notebook_path,
+                        "cell_idx": i, "summary": f"notebook.exit(): {exit_msg}",
+                        "final_code": current_code[:3000], "output_preview": output[:300],
+                        "status": "ok", "is_child": False, "last_note": "",
+                    })
+                    # Preserve remaining cells as-is (not executed)
+                    break
 
                 # ── Verify (4 checks) ──
                 verification_issues = []
@@ -2688,9 +2779,10 @@ async def main():
     parser.add_argument("--start-task", default="",
                         help="Skip all tasks before this task_key (substring match). "
                              "Useful for resuming a run that was interrupted mid-job.")
-    parser.add_argument("--skip-migrated", action="store_true", default=False,
+    parser.add_argument("--skip-migrated", action="store_true", default=True,
                         help="Skip notebooks already migrated (checked via migration registry). "
-                             "Works across jobs — if a notebook was migrated by any job, it is skipped.")
+                             "Works across jobs — if a notebook was migrated by any job, it is skipped. "
+                             "Enabled by default.")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI analysis/migration and execute notebook cells as-is. "
                              "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")
