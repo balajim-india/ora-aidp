@@ -284,7 +284,7 @@ async def main():
     # ── Step 7: Connect cluster & bootstrap ──
     tprint(f"\nConnecting cluster for migration...")
     from cluster_session import cluster
-    await cluster.connect(cluster_id=args.cluster)
+    await cluster.connect(cluster_id=args.cluster, session_name=f"aidp_mig_{job_name}")
 
     bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
     await cluster.execute(bootstrap_1, timeout=30)

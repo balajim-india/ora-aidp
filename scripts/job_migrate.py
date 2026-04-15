@@ -129,17 +129,22 @@ def download_notebook(path: str) -> Optional[bytes]:
     for attempt_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
         try:
             headers = {"Content-Type": "application/json", "path": attempt_path, "type": "NOTEBOOK"}
+            print(f"[download] POST {DOWNLOAD_META_URL} path={attempt_path!r}")
             resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="",
                                       timeout=30)
+            print(f"[download] downloadFileMeta status={resp.status_code} body={resp.text[:300]!r}")
             if resp.status_code != 200:
                 continue
             par_url = resp.json().get("parUrl")
             if not par_url:
+                print(f"[download] no parUrl in response")
                 continue
             resp = http_requests.get(par_url, timeout=30)
+            print(f"[download] PAR GET status={resp.status_code} content_len={len(resp.content)}")
             if resp.status_code == 200 and len(resp.content) > 10:
                 return resp.content
-        except Exception:
+        except Exception as e:
+            print(f"[download] exception for path={attempt_path!r}: {e}")
             continue
     return None
 
@@ -2796,8 +2801,14 @@ async def main():
     args = parser.parse_args()
 
     # Apply environment config — must happen before any code uses these globals
-    AIDP_BASE       = args.aidp_base
     DATALAKE_OCID   = args.datalake_ocid
+    # Derive AIDP_BASE from the datalake OCID region unless explicitly overridden
+    if args.aidp_base != AIDP_BASE:
+        AIDP_BASE = args.aidp_base  # explicit --aidp-base wins
+    else:
+        from aidp_executor import get_region_from_ocid
+        _region = get_region_from_ocid(DATALAKE_OCID)
+        AIDP_BASE = f"https://aidp.{_region}.oci.oraclecloud.com/20240831"
     WORKSPACE_ID    = args.workspace_id
     OCI_PROFILE     = args.oci_profile
     OUTPUT_BASE     = args.output_base
@@ -2842,7 +2853,8 @@ async def main():
 
     # Create singleton cluster session
     from cluster_session import cluster
-    await cluster.connect(cluster_id=args.cluster)
+    _session_name = f"aidp_mig_{jobs[0]['job_name']}" if jobs else "aidp_mig_default"
+    await cluster.connect(cluster_id=args.cluster, session_name=_session_name)
 
     bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
     await cluster.execute(bootstrap_1, timeout=30)

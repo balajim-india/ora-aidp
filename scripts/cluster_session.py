@@ -54,9 +54,10 @@ class StatelessPool:
     Operations: file exists/read/write, path checks, catalog queries.
     """
 
-    def __init__(self, cluster_id: str, size: int = 3):
+    def __init__(self, cluster_id: str, size: int = 3, session_prefix: str = "aidp_pool"):
         self._cluster_id = cluster_id
         self._size = size
+        self._session_prefix = session_prefix
         self._queue: Optional[asyncio.Queue] = None
 
     async def start(self):
@@ -64,7 +65,7 @@ class StatelessPool:
         for i in range(self._size):
             # Each pool session uses a unique path so AIDP creates independent kernels
             s = AIDPSession(cluster_id=self._cluster_id,
-                            session_name=f"aidp_pool_session_{i}")
+                            session_name=f"{self._session_prefix}_session_{i}")
             await s.connect()
             await self._queue.put(s)
         print(f"[pool] Started {self._size} stateless sessions")
@@ -151,7 +152,8 @@ class ClusterSession:
         self._last_recycle = time.time()
 
         # Start stateless pool (3 concurrent sessions)
-        self._pool = StatelessPool(cluster_id=cluster_id, size=3)
+        pool_prefix = kwargs.get("session_name", "aidp_pool").replace("aidp_mig_", "aidp_pool_")
+        self._pool = StatelessPool(cluster_id=cluster_id, size=3, session_prefix=pool_prefix)
         await self._pool.start()
 
         # Start async recycle task (replaces threading.Thread)
