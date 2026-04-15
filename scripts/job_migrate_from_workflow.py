@@ -285,10 +285,14 @@ async def main():
     tprint(f"\nConnecting cluster for migration...")
     from cluster_session import cluster
     await cluster.connect(cluster_id=args.cluster)
-    await cluster.execute(
-        "from aidp_compat import dbutils, displayHTML, sql, translate_path", timeout=30)
-    await cluster.execute(
-        f"import os; os.makedirs('{args.output_base}', exist_ok=True)", timeout=30)
+
+    bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
+    await cluster.execute(bootstrap_1, timeout=30)
+    cluster.register_bootstrap(bootstrap_1)
+
+    bootstrap_2 = f"import os; os.makedirs('{args.output_base}', exist_ok=True)"
+    await cluster.execute(bootstrap_2, timeout=30)
+    cluster.register_bootstrap(bootstrap_2)
 
     # Inject file-backed oidlUtils.parameters so taskValues persist across
     # tasks and survive restarts. During normal AIDP workflow execution,
@@ -296,7 +300,7 @@ async def main():
     # Our migration runs tasks outside the workflow engine, so we override with
     # a disk-backed implementation that reads/writes a shared JSON file.
     tv_file = f"{args.output_base}/{job_name}/task_values.json"
-    await cluster.execute(f"""
+    bootstrap_3 = f"""
 import oidlUtils, json, os
 
 _TV_FILE = {json.dumps(tv_file)}
@@ -321,8 +325,13 @@ class _FileBackedParams:
         return default
 
 oidlUtils.parameters = _FileBackedParams()
-""", timeout=30)
+"""
+    await cluster.execute(bootstrap_3, timeout=30)
+    cluster.register_bootstrap(bootstrap_3)
+
     tprint(f"Task values file: {tv_file}")
+    # Brief pause — AIDP kernel can stall on rapid back-to-back requests
+    await asyncio.sleep(2)
     tprint("Cluster ready.")
 
     session = cluster

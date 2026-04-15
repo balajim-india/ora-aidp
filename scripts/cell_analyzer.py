@@ -746,12 +746,9 @@ async def analyze_notebook_cells(
         _log(f"Verifying {len(all_tables)} table references...")
         for table in list(all_tables)[:15]:
             try:
-                from context_tools import search_catalog
-                result = search_catalog(table)
-                if "No tables matching" in result:
-                    cell_context.tables_checked[table] = "MISSING"
-                else:
-                    cell_context.tables_checked[table] = "EXISTS"
+                from context_tools import check_table_exists
+                exists = await check_table_exists(session, table)
+                cell_context.tables_checked[table] = "EXISTS" if exists else "MISSING"
             except Exception:
                 pass
 

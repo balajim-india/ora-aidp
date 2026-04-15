@@ -48,6 +48,30 @@ REGION_MAP = {
 }
 
 
+# ─── AIDP Output Unwrapper ───────────────────────────────────────────
+
+def _unwrap_aidp_text(text: str) -> str:
+    """Unwrap AIDP's TEXT_PLAIN JSON envelope from stream output.
+
+    AIDP wraps cell stdout inside the Jupyter stream message text field as:
+        [{"type":"TEXT_PLAIN","value":"actual output\n",...}, ...]
+    Extract and concatenate the value fields; return original text if not wrapped.
+    """
+    stripped = text.strip()
+    if not (stripped.startswith('[') and '"TEXT_PLAIN"' in stripped):
+        return text
+    try:
+        items = json.loads(stripped)
+        if isinstance(items, list):
+            parts = [item["value"] for item in items
+                     if isinstance(item, dict) and item.get("type") == "TEXT_PLAIN" and "value" in item]
+            if parts:
+                return "".join(parts)
+    except (json.JSONDecodeError, KeyError):
+        pass
+    return text
+
+
 # ─── OCI Signing ─────────────────────────────────────────────────────
 
 def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
@@ -69,7 +93,7 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
             os.path.expanduser(config["key_file"]),
             config.get("pass_phrase"),
         )
-        signer = SecurityTokenSigner(token_content=token, private_key=private_key)
+        signer = SecurityTokenSigner(token=token, private_key=private_key)
     else:
         signer = oci.signer.Signer(
             tenancy=config["tenancy"],
@@ -83,10 +107,17 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
 
 
 def get_region_from_ocid(lake_ocid: str) -> str:
-    """Extract region from AIDP Lake OCID."""
+    """Extract region from AIDP Lake OCID.
+
+    OCID format: ocid1.<resource>.<realm>.<region>.<unique-id>
+    parts[3] is already the full region name (e.g. 'ap-mumbai-1'), not a 3-letter code.
+    """
     parts = lake_ocid.split(".")
-    region_code = parts[3] if len(parts) > 3 else "bom"
-    return REGION_MAP.get(region_code, f"ap-mumbai-1")
+    if len(parts) > 3:
+        region = parts[3]
+        # If it looks like a 3-letter code (legacy), map it; otherwise use as-is
+        return REGION_MAP.get(region, region)
+    return "ap-mumbai-1"
 
 
 # ─── Jupyter Binary Protocol ─────────────────────────────────────────
@@ -130,21 +161,51 @@ def encode_jupyter_message(channel: str, header: dict, parent_header: dict,
 
 
 def decode_jupyter_message(data: bytes) -> Optional[dict]:
-    """Decode a binary Jupyter message from the AIDP WebSocket."""
-    if not data or len(data) < 8:
+    """Decode a binary Jupyter message from the AIDP WebSocket.
+
+    Handles three formats:
+      1. Standard Jupyter binary wire format (offset-table + parts)
+      2. Plain JSON object  {"header": ..., "content": ...}
+      3. AIDP TEXT_PLAIN wrapper  [{"type":"TEXT_PLAIN","value":"..."}]
+         — treated as a synthetic stream message so output is not lost
+    """
+    if not data or len(data) < 2:
         return None
 
-    # Check if it's JSON
+    # Format 2: plain JSON object
     if data[0:1] == b"{":
         try:
             return json.loads(data.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
 
+    # Format 3: AIDP TEXT_PLAIN wrapper array
+    if data[0:1] == b"[":
+        try:
+            items = json.loads(data.decode("utf-8"))
+            if isinstance(items, list):
+                text_parts = []
+                for item in items:
+                    if isinstance(item, dict) and item.get("type") == "TEXT_PLAIN":
+                        text_parts.append(item.get("value", ""))
+                if text_parts:
+                    # Synthesise a stream message — parent_header is empty here so
+                    # it won't match a pending msg_id and won't trigger execute_reply,
+                    # but the text is preserved in debug output.
+                    print(f"[WS] AIDP TEXT_PLAIN wrapper: {''.join(text_parts)[:200]!r}")
+                    return None  # not routable; caller will log and discard
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    # Format 1: Jupyter binary offset-table wire format
+    if len(data) < 8:
+        print(f"[WS] undecoded message ({len(data)} bytes): {data[:64]!r}")
+        return None
     try:
         offset_count = struct.unpack("<Q", data[:8])[0]
 
         if offset_count == 0 or offset_count > 100:
+            print(f"[WS] undecoded message — bad offset_count={offset_count} ({len(data)} bytes): {data[:64]!r}")
             return None
 
         if len(data) < 8 + offset_count * 8:
@@ -171,7 +232,8 @@ def decode_jupyter_message(data: bytes) -> Optional[dict]:
             "metadata": json.loads(parts[3]),
             "content": json.loads(parts[4]),
         }
-    except Exception:
+    except Exception as e:
+        print(f"[WS] undecoded message ({len(data)} bytes, err={e}): {data[:64]!r}")
         return None
 
 
@@ -252,29 +314,59 @@ class AIDPSession:
         # Init OCI signer
         self._oci_config, self.signer = get_oci_signer(self.oci_profile)
 
-        # Step 1: Create notebook session via REST
+        # Step 1: Find or create a notebook session via REST
+        notebook_name = f"{self._session_name}.ipynb"
         session_url = (
             f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
             f"/workspaces/{self.workspace_id}/notebook/api/sessions"
         )
 
-        body = json.dumps({
-            "type": "notebook",
-            "name": f"{self._session_name}.ipynb",
-            "kernel": {"name": "notebook"},
-            "path": f"Workspace/{self._session_name}.ipynb",
-            "cluster_id": self.cluster_id,
-        })
+        # List existing sessions and reuse one matching our notebook name
+        list_url = f"{session_url}?path=Workspace/{notebook_name}"
+        print(f"[AIDP] GET {list_url}")
+        try:
+            list_resp = requests.get(list_url, auth=self.signer,
+                                     headers={"Accept": "application/json"})
+            if list_resp.status_code >= 500:
+                raise RuntimeError(
+                    f"[AIDP] Cluster appears to be down (HTTP {list_resp.status_code}: "
+                    f"{list_resp.text[:500]}). Please start the cluster and retry."
+                )
+        except requests.exceptions.RequestException as exc:
+            raise RuntimeError(
+                f"[AIDP] Could not reach cluster while listing sessions: {exc}. "
+                "Please verify the cluster is running and retry."
+            ) from exc
 
-        print(f"[AIDP] POST {session_url}")
-        print(f"[AIDP] Request body: {body}")
-        resp = requests.post(session_url, data=body, auth=self.signer,
-                             headers={"Content-Type": "application/json",
-                                      "Accept": "application/json"})
-        if not resp.ok:
-            print(f"[AIDP] Session create failed {resp.status_code}: {resp.text[:1000]}")
-        resp.raise_for_status()
-        session_data = resp.json()
+        session_data = None
+        if list_resp.ok:
+            sessions = list_resp.json()
+            if isinstance(sessions, list):
+                for s in sessions:
+                    if s.get("name") == notebook_name or s.get("path") == f"Workspace/{notebook_name}":
+                        session_data = s
+                        print(f"[AIDP] Reusing existing session {s['id']} for {notebook_name}")
+                        break
+        else:
+            print(f"[AIDP] List sessions failed {list_resp.status_code}: {list_resp.text[:500]} — will create new session")
+
+        if session_data is None:
+            body = json.dumps({
+                "type": "notebook",
+                "name": notebook_name,
+                "kernel": {"name": "notebook"},
+                "path": f"Workspace/{notebook_name}",
+                "cluster_id": self.cluster_id,
+            })
+            print(f"[AIDP] POST {session_url}")
+            print(f"[AIDP] Request body: {body}")
+            resp = requests.post(session_url, data=body, auth=self.signer,
+                                 headers={"Content-Type": "application/json",
+                                          "Accept": "application/json"})
+            if not resp.ok:
+                print(f"[AIDP] Session create failed {resp.status_code}: {resp.text[:1000]}")
+            resp.raise_for_status()
+            session_data = resp.json()
 
         self.session_id = session_data["id"]
 
@@ -444,10 +536,14 @@ class AIDPSession:
 
         if msg_type == "stream":
             if parent_id in self._outputs:
+                text = msg["content"].get("text", "")
+                # AIDP wraps stream output as [{"type":"TEXT_PLAIN","value":"..."}] JSON
+                # inside the standard Jupyter stream text field. Unwrap to plain text.
+                text = _unwrap_aidp_text(text)
                 self._outputs[parent_id].append({
                     "type": "stream",
                     "name": msg["content"].get("name", "stdout"),
-                    "text": msg["content"].get("text", ""),
+                    "text": text,
                 })
 
         elif msg_type == "execute_result":
@@ -476,6 +572,7 @@ class AIDPSession:
         elif msg_type == "status":
             execution_state = msg["content"].get("execution_state", "")
             if execution_state == "busy" and parent_id in self._pending:
+                self._pending[parent_id]["got_busy"] = True
                 print(f"[WS] kernel busy — msg_id={parent_id[:8]}")
             elif execution_state == "idle" and parent_id in self._pending:
                 print(f"[WS] kernel idle — msg_id={parent_id[:8]}")
@@ -493,7 +590,8 @@ class AIDPSession:
                 pending["event"].set()
 
     async def _execute_locked(self, code: str, timeout: float,
-                              first_byte_timeout: Optional[float] = None) -> dict:
+                              first_byte_timeout: Optional[float] = None,
+                              status_busy_timeout: Optional[float] = 60.0) -> dict:
         """Execute code on the kernel. Caller (ClusterSession) holds the asyncio lock.
 
         send → poll event.is_set() → return. No lock held here.
@@ -502,6 +600,13 @@ class AIDPSession:
         this many seconds. Only use for health pings and stateless pool (where the kernel must
         respond quickly). Leave None for main cell execution — a long Spark query may produce
         no output for hours, and _ws_alive from the listener thread detects genuine WS death.
+
+        status_busy_timeout: if set, return KernelHung error if the kernel does not send a
+        'status: busy' message within this many seconds of the execute_request. The kernel
+        always sends 'status: busy' immediately before any computation, so a missing busy
+        signal means the kernel's execution queue is frozen (even if the WS is alive due to
+        pings). Default 60s. Pass None to disable (e.g. for health pings that use
+        first_byte_timeout instead).
         """
         import threading
 
@@ -542,6 +647,13 @@ class AIDPSession:
         while not event.is_set() and (time.time() - start) < timeout:
             await asyncio.sleep(0.1)
 
+            # Re-check immediately after sleep — execute_reply may have arrived during the
+            # sleep and set the event + popped msg_id from _pending. Without this guard,
+            # the error checks below would run on stale state (e.g. KernelHung fires because
+            # got_busy is missing from the already-popped _pending entry).
+            if event.is_set():
+                break
+
             # WS died mid-execution — return immediately so lock is released and recycle can fire
             if not self._ws_alive:
                 elapsed = time.time() - start
@@ -551,6 +663,24 @@ class AIDPSession:
                 return {"status": "error", "outputs": [{"type": "error",
                          "ename": "ConnectionDied",
                          "evalue": "WebSocket connection died during execution"}]}
+
+            # Status-busy timeout: kernel must acknowledge the request with 'status: busy'
+            # within status_busy_timeout seconds. Unlike output, this signal arrives
+            # immediately — its absence means the kernel's execution queue is frozen
+            # (even if the WS is alive via server pings).
+            if status_busy_timeout is not None:
+                if not self._pending.get(msg_id, {}).get("got_busy", False):
+                    if (time.time() - start) > status_busy_timeout:
+                        elapsed = time.time() - start
+                        print(f"[WS] KernelHung: no 'status: busy' within {status_busy_timeout}s "
+                              f"msg_id={msg_id[:8]} elapsed={elapsed:.1f}s — kernel execution queue frozen")
+                        self._pending.pop(msg_id, None)
+                        self._outputs.pop(msg_id, None)
+                        self._ws_alive = False
+                        return {"status": "error", "outputs": [{"type": "error",
+                                 "ename": "KernelHung",
+                                 "evalue": f"Kernel did not acknowledge execute_request within "
+                                           f"{status_busy_timeout}s — execution queue frozen"}]}
 
             # Periodic heartbeat — log every 30s so we know we're still waiting
             now = time.time()
@@ -594,6 +724,12 @@ class AIDPSession:
                      "evalue": f"Execution timed out after {timeout}s"}]}
 
         return result_holder.get("result", {"status": "error", "outputs": []})
+
+    async def execute(self, code: str, timeout: float = 7200,
+                      first_byte_timeout: Optional[float] = None) -> dict:
+        """Public execute method — delegates to _execute_locked."""
+        return await self._execute_locked(code, timeout=timeout,
+                                          first_byte_timeout=first_byte_timeout)
 
     async def reconnect_ws(self):
         """Reconnect WebSocket to the existing session/kernel. Preserves REPL state.
@@ -674,16 +810,16 @@ class AIDPSession:
                 pass
 
         # Delete session via REST
-        if self.session_id and self.signer:
-            try:
-                delete_url = (
-                    f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
-                    f"/workspaces/{self.workspace_id}/notebook/api/sessions/{self.session_id}"
-                )
-                requests.delete(delete_url, auth=self.signer)
-                print(f"[AIDP] Session {self.session_id} deleted")
-            except Exception as e:
-                print(f"[AIDP] Error deleting session: {e}")
+        # if self.session_id and self.signer:
+        #     try:
+        #         delete_url = (
+        #             f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+        #             f"/workspaces/{self.workspace_id}/notebook/api/sessions/{self.session_id}"
+        #         )
+        #         requests.delete(delete_url, auth=self.signer)
+        #         print(f"[AIDP] Session {self.session_id} deleted")
+        #     except Exception as e:
+        #         print(f"[AIDP] Error deleting session: {e}")
 
 
 # ─── High-level functions ─────────────────────────────────────────────
@@ -749,7 +885,7 @@ async def execute_notebook(notebook_path: str, session: AIDPSession,
             preview += f"\n  ... ({len(lines)} lines total)"
         print(f"Code: {preview}")
 
-        result = await session.execute(source, timeout=300)
+        result = await session.execute(source, timeout=7200)
         status = result.get("status", "error")
         outputs = result.get("outputs", [])
         output_text = format_outputs(outputs)

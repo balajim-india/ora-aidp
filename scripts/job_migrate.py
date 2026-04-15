@@ -586,6 +586,11 @@ Rules:
 CODE FIXES (direct replacements, no data loss):
 - datetime.now() / timedelta without import: Add from datetime import datetime, timedelta, date at cell top
 - spark_catalog.schema.table: Replace with schema.table (spark_catalog catalog does not exist on AIDP)
+- Table references: AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
+  If a table name is 2-part (schema.table), query it as default.schema.table.
+  Always preserve the full schema name — never strip schema prefixes from table names.
+  If a table appears in VERIFIED TABLES as EXISTS, trust it — do NOT re-check with
+  search_catalog or run_on_cluster. Use the table name exactly as verified.
 - DELETE FROM / UPDATE / MERGE statements: Keep code as-is — do NOT rewrite.
   These are customer logic and must be preserved exactly. Skip execution during migration
   (destructive operations can cause data loss). Validate syntax only.
@@ -1235,6 +1240,8 @@ async def process_notebook(
                 + AIDP_SPARK_CONFIG_CELL
             )
             await session.execute(bootstrap, timeout=30)
+            # Brief pause — AIDP kernel can stall on rapid back-to-back requests
+            await asyncio.sleep(2)
 
         # ── Step 3: Cell-by-cell migrate (+ execute + fix if run_all) ──
         mode = "migrate+execute" if run_all else "migrate-only"
@@ -2836,8 +2843,15 @@ async def main():
     # Create singleton cluster session
     from cluster_session import cluster
     await cluster.connect(cluster_id=args.cluster)
-    await cluster.execute("from aidp_compat import dbutils, displayHTML, sql, translate_path", timeout=30)
-    await cluster.execute(f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)", timeout=30)
+
+    bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
+    await cluster.execute(bootstrap_1, timeout=30)
+    cluster.register_bootstrap(bootstrap_1)
+
+    bootstrap_2 = f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)"
+    await cluster.execute(bootstrap_2, timeout=30)
+    cluster.register_bootstrap(bootstrap_2)
+
     tprint("Session ready.")
 
     # 'session' is now the singleton - all functions that take 'session' use this

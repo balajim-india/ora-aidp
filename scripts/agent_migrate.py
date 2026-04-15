@@ -493,6 +493,10 @@ If unsure what downstream cells need, use get_cell_history to check before stubb
 KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - "spark_catalog" doesn't exist / AnalysisException: catalog spark_catalog:
   Replace spark_catalog.x.y with x.y throughout the cell
+- Table not found / AnalysisException on table lookup:
+  AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
+  If a table name is 2-part (schema.table), query it as default.schema.table.
+  Always preserve the full schema name — never strip schema prefixes from table names.
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
   Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
@@ -1034,7 +1038,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
             _installed_packages.add(pkg)
         if session:
             try:
-                result = await session.execute(code, timeout=120)
+                result = await session.execute(code, timeout=1200)
                 output = _extract_output(result)
                 # Detect AIDP compute cluster down — surface clearly so Opus doesn't
                 # try to "fix" the cell code. The main execution loop handles reconnect.
