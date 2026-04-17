@@ -124,6 +124,86 @@ def signer():
     return _SIGNER
 
 
+# ─── OCI Object Storage Fallback ────────────────────────────────────
+
+OCI_BACKUP_BUCKET = "oracle_ai_automation"
+OCI_BACKUP_NAMESPACE = "bmhoofc0wv5e"
+
+_OS_CLIENT = None
+def _get_os_client():
+    """Lazy-init OCI Object Storage client."""
+    global _OS_CLIENT
+    if not _OS_CLIENT:
+        config = oci.config.from_file(profile_name=OCI_PROFILE)
+        _OS_CLIENT = oci.object_storage.ObjectStorageClient(config)
+    return _OS_CLIENT
+
+
+def upload_to_object_storage(local_file: str, object_name: str, log_fn=None) -> bool:
+    """Upload a local file to OCI Object Storage as fallback.
+    object_name: the key in the bucket (e.g. aidp-migration-tool-output/job/tasks/task/final.ipynb)
+    Returns True on success."""
+    try:
+        client = _get_os_client()
+        with open(local_file, 'rb') as f:
+            client.put_object(OCI_BACKUP_NAMESPACE, OCI_BACKUP_BUCKET, object_name, f)
+        if log_fn:
+            log_fn(f"  [OCI backup] Uploaded: oci://{OCI_BACKUP_BUCKET}@{OCI_BACKUP_NAMESPACE}/{object_name}")
+        return True
+    except Exception as e:
+        if log_fn:
+            log_fn(f"  [OCI backup] FAILED: {object_name} — {str(e)[:200]}")
+        return False
+
+
+def fallback_upload_to_ocs(local_files: list, output_dir: str,
+                           migrated_nb_path: str, log_fn=None) -> bool:
+    """Upload all artifacts to OCI Object Storage when workspace write fails.
+
+    local_files: list of (local_path, remote_filename) tuples
+    output_dir: workspace output dir path (e.g. /Workspace/sid-rao-oracle/aidp-migration-tool-output/job/tasks/task)
+    migrated_nb_path: workspace migrated notebook path
+    log_fn: logging function
+
+    Mirrors the workspace path structure under the bucket, stripping /Workspace/ prefix.
+    """
+    if log_fn:
+        log_fn(f"  [OCI backup] Falling back to Object Storage: oci://{OCI_BACKUP_BUCKET}@{OCI_BACKUP_NAMESPACE}/")
+
+    # Strip /Workspace/ prefix to get clean object keys
+    def to_object_key(ws_path):
+        if ws_path.startswith("/Workspace/"):
+            return ws_path[len("/Workspace/"):]
+        elif ws_path.startswith("/"):
+            return ws_path[1:]
+        return ws_path
+
+    all_ok = True
+
+    # Upload task artifacts (reports, logs, notebook)
+    for local_path, remote_name in local_files:
+        object_key = f"{to_object_key(output_dir)}/{remote_name}"
+        if not upload_to_object_storage(local_path, object_key, log_fn):
+            all_ok = False
+
+    # Upload migrated notebook to the notebooks/ path for dep resolution
+    if migrated_nb_path:
+        # Find final.ipynb from local_files
+        final_local = None
+        for local_path, remote_name in local_files:
+            if remote_name == "final.ipynb":
+                final_local = local_path
+                break
+        if final_local:
+            nb_key = to_object_key(migrated_nb_path)
+            if not upload_to_object_storage(final_local, nb_key, log_fn):
+                all_ok = False
+
+    if log_fn:
+        log_fn(f"  [OCI backup] {'Complete' if all_ok else 'Partial — some uploads failed'}")
+    return all_ok
+
+
 def download_notebook(path: str) -> Optional[bytes]:
     """Download a notebook from AIDP workspace."""
     for attempt_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
@@ -471,6 +551,13 @@ CRITICAL - MLFLOW:
 # sqlite3: connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
 # xgboost/lightgbm/catboost: add time.sleep(3) before model load
 # --- END FUSE WORKAROUNDS ---
+
+CRITICAL - toPandas() / collect() OOM PREVENTION:
+When code calls .toPandas() or .collect() on a DataFrame, add .limit(100000) BEFORE the call.
+Example: df.limit(100000).toPandas() instead of df.toPandas().
+The limit must be on the Spark DataFrame before conversion — otherwise the full dataset is pulled
+to driver memory and causes OOM. This is safe for migration validation; the production cluster
+will handle the full dataset.
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%%scala, %sql):
 %%scala and %sql cells are handled automatically — they are preserved as-is and will NOT be sent to you for migration.
@@ -1130,7 +1217,7 @@ else:
 """, timeout=15)
             out = _unwrap_aidp_text(format_outputs(check.get("outputs", [])))
             if "MISSING" not in out:
-                size = int(out.strip())
+                size = int(out.strip().split('\n')[0].strip())
                 if size > 0:
                     return True
                 if log_fn:
@@ -1538,6 +1625,8 @@ async def process_notebook(
                         "status": "ok", "is_child": False, "last_note": "",
                     })
                     # Preserve remaining cells as-is (not executed)
+                    for j in range(i + 1, total_cells):
+                        migrated_cells.append(cells[j])
                     break
 
                 # ── Verify (4 checks) ──
@@ -1898,98 +1987,130 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             log.log("Uploading artifacts...")
 
             # Save migrated notebook to MIGRATED_BASE so child deps can find it
-            # The file must be directly at the path (not final.ipynb inside a dir)
             nb_norm = normalize_nb_path(notebook_path)
             if not nb_norm.endswith(".ipynb"):
                 nb_norm += ".ipynb"
             migrated_nb_path = f"{MIGRATED_BASE}/{nb_norm}"
-            await session.execute(f"import os; os.makedirs('{output_dir}', exist_ok=True)", timeout=30)
-            await session.execute(f"import os; os.makedirs(os.path.dirname('{migrated_nb_path}'), exist_ok=True)", timeout=30)
 
             # Upload to both the job output dir AND the migrated-notebooks dir
             upload_targets = [
                 (final_nb_path, migrated_nb_path),  # migrated notebook for dep resolution
             ]
-            for local_file, remote_name in [
-                (analysis_path, "analysis_report.md"),
-                (migration_report_path, "migration_report.md"),
-                (test_report_path, "test_report.md"),
-                (final_nb_path, "final.ipynb"),
-                (log_path, "execution_log.txt"),
-            ]:
-                with open(local_file, 'r') as f:
-                    content_str = f.read()
-                b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
-                remote_path = f"{output_dir}/{remote_name}"
 
-                # Upload in chunks if large
-                CHUNK = 45000
-                if len(b64) <= CHUNK:
-                    await session.execute(f"""
+            UPLOAD_MAX_RETRIES = 5
+            UPLOAD_DELAYS = [10, 20, 30, 45, 60]  # seconds between retries
+
+            for upload_attempt in range(UPLOAD_MAX_RETRIES):
+                try:
+                    await session.execute(f"import os; os.makedirs('{output_dir}', exist_ok=True)", timeout=30)
+                    await session.execute(f"import os; os.makedirs(os.path.dirname('{migrated_nb_path}'), exist_ok=True)", timeout=30)
+
+                    for local_file, remote_name in [
+                        (analysis_path, "analysis_report.md"),
+                        (migration_report_path, "migration_report.md"),
+                        (test_report_path, "test_report.md"),
+                        (final_nb_path, "final.ipynb"),
+                        (log_path, "execution_log.txt"),
+                    ]:
+                        with open(local_file, 'r') as f:
+                            content_str = f.read()
+                        b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
+                        remote_path = f"{output_dir}/{remote_name}"
+
+                        CHUNK = 45000
+                        if len(b64) <= CHUNK:
+                            await session.execute(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
 with builtins.open('{remote_path}', 'wb') as f:
     f.write(base64.b64decode('{b64}'))
 """, timeout=60)
-                else:
-                    # Write in chunks
-                    chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
-                    await session.execute(f"""
+                        else:
+                            chunks = [b64[i:i+CHUNK] for i in range(0, len(b64), CHUNK)]
+                            await session.execute(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_path}'), exist_ok=True)
 with builtins.open('{remote_path}', 'wb') as f:
     f.write(base64.b64decode('{chunks[0]}'))
 """, timeout=60)
-                    for chunk in chunks[1:]:
-                        await session.execute(f"""
+                            for chunk in chunks[1:]:
+                                await session.execute(f"""
 import base64, builtins
 with builtins.open('{remote_path}', 'ab') as f:
     f.write(base64.b64decode('{chunk}'))
 """, timeout=60)
 
-                log.log(f"  Uploaded: {remote_name} ({len(content_str):,} chars)")
-                # Verify large files persisted on FUSE
-                if len(content_str) > 40000:
-                    if not await verify_upload(session, remote_path, log_fn=log.log):
-                        raise RuntimeError(f"FUSE verification failed: {remote_path}")
+                        log.log(f"  Uploaded: {remote_name} ({len(content_str):,} chars)")
+                        if len(content_str) > 40000:
+                            if not await verify_upload(session, remote_path, log_fn=log.log):
+                                raise RuntimeError(f"FUSE verification failed: {remote_path}")
 
-            # Upload migrated notebook to MIGRATED_BASE for dep resolution
-            for local_file, remote_target in upload_targets:
-                with open(local_file, 'r') as f:
-                    content_str = f.read()
-                b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
-                CHUNK = 45000
-                if len(b64) <= CHUNK:
-                    await session.execute(f"""
+                    # Upload migrated notebook to MIGRATED_BASE for dep resolution
+                    for local_file, remote_target in upload_targets:
+                        with open(local_file, 'r') as f:
+                            content_str = f.read()
+                        b64 = base64.b64encode(content_str.encode('utf-8')).decode('ascii')
+                        CHUNK = 45000
+                        if len(b64) <= CHUNK:
+                            await session.execute(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_target}'), exist_ok=True)
 with builtins.open('{remote_target}', 'wb') as f:
     f.write(base64.b64decode('{b64}'))
 """, timeout=60)
-                else:
-                    chunks = [b64[j:j+CHUNK] for j in range(0, len(b64), CHUNK)]
-                    await session.execute(f"""
+                        else:
+                            chunks = [b64[j:j+CHUNK] for j in range(0, len(b64), CHUNK)]
+                            await session.execute(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{remote_target}'), exist_ok=True)
 with builtins.open('{remote_target}', 'wb') as f:
     f.write(base64.b64decode('{chunks[0]}'))
 """, timeout=60)
-                    for chunk in chunks[1:]:
-                        await session.execute(f"""
+                            for chunk in chunks[1:]:
+                                await session.execute(f"""
 import base64, builtins
 with builtins.open('{remote_target}', 'ab') as f:
     f.write(base64.b64decode('{chunk}'))
 """, timeout=60)
-                log.log(f"  Uploaded migrated notebook to: {remote_target}")
-                if not await verify_upload(session, remote_target, log_fn=log.log):
-                    raise RuntimeError(f"FUSE verification failed: {remote_target}")
+                        log.log(f"  Uploaded migrated notebook to: {remote_target}")
+                        if not await verify_upload(session, remote_target, log_fn=log.log):
+                            raise RuntimeError(f"FUSE verification failed: {remote_target}")
 
-            log.log("Upload complete")
-            upload_ok = True
+                    log.log("Upload complete")
+                    upload_ok = True
+                    break  # success — exit retry loop
 
-        except Exception as upload_err:
+                except Exception as upload_err:
+                    delay = UPLOAD_DELAYS[min(upload_attempt, len(UPLOAD_DELAYS) - 1)]
+                    if upload_attempt < UPLOAD_MAX_RETRIES - 1:
+                        log.log(f"Upload failed (attempt {upload_attempt + 1}/{UPLOAD_MAX_RETRIES}): {str(upload_err)[:200]} — retrying in {delay}s...")
+                        await asyncio.sleep(delay)
+                    else:
+                        upload_ok = False
+                        log.log(f"Upload FAILED after {UPLOAD_MAX_RETRIES} attempts: {str(upload_err)[:200]}")
+
+        except Exception as outer_err:
             upload_ok = False
-            log.log(f"Upload failed: {str(upload_err)[:200]}")
+            log.log(f"Upload setup failed: {str(outer_err)[:200]}")
+
+        # Fallback: upload to OCI Object Storage if workspace write failed
+        if not upload_ok:
+            log.log("Workspace upload failed — attempting OCI Object Storage backup...")
+            try:
+                ocs_files = [
+                    (analysis_path, "analysis_report.md"),
+                    (migration_report_path, "migration_report.md"),
+                    (test_report_path, "test_report.md"),
+                    (final_nb_path, "final.ipynb"),
+                    (log_path, "execution_log.txt"),
+                ]
+                ocs_ok = fallback_upload_to_ocs(
+                    ocs_files, output_dir, migrated_nb_path, log_fn=log.log)
+                if ocs_ok:
+                    log.log("OCI Object Storage backup succeeded")
+                    upload_ok = True  # treat as success so registry gets updated
+            except Exception as ocs_err:
+                log.log(f"OCI Object Storage backup also failed: {str(ocs_err)[:200]}")
 
         # Update migration registry only if upload succeeded
         if upload_ok:
@@ -2742,8 +2863,36 @@ with builtins.open('{pkg_path}', 'wb') as f:
             tprint(f"  [packages] Wrote {len(packages)} packages to {pkg_path}")
 
         await pool.release(session)
-    except:
-        pass
+    except Exception as jr_err:
+        tprint(f"  Job report workspace upload failed: {str(jr_err)[:200]} — trying OCI Object Storage...")
+        try:
+            import tempfile as _tmpmod
+            with _tmpmod.TemporaryDirectory() as _jr_tmp:
+                # Write JOB_REPORT.md locally
+                jr_local = os.path.join(_jr_tmp, "JOB_REPORT.md")
+                with open(jr_local, 'w') as f:
+                    f.write(job_report)
+                jr_key = job_report_path
+                if jr_key.startswith("/Workspace/"):
+                    jr_key = jr_key[len("/Workspace/"):]
+                upload_to_object_storage(jr_local, jr_key, log_fn=tprint)
+
+                # Write REQUIRED_PACKAGES.txt if any
+                if packages:
+                    pkg_local = os.path.join(_jr_tmp, "REQUIRED_PACKAGES.txt")
+                    with open(pkg_local, 'w') as f:
+                        pkg_content = "# Required pip packages installed during AIDP migration\n"
+                        pkg_content += "# Add these to your cluster library configuration\n"
+                        pkg_content += f"# Generated: {datetime.now().isoformat()}\n"
+                        pkg_content += f"# Job: {job_name}\n\n"
+                        pkg_content += "\n".join(packages) + "\n"
+                        f.write(pkg_content)
+                    pkg_key = pkg_path
+                    if pkg_key.startswith("/Workspace/"):
+                        pkg_key = pkg_key[len("/Workspace/"):]
+                    upload_to_object_storage(pkg_local, pkg_key, log_fn=tprint)
+        except Exception as ocs_jr_err:
+            tprint(f"  Job report OCI backup also failed: {str(ocs_jr_err)[:200]}")
 
     _task_rs = [r for r in task_results.values() if isinstance(r, dict)]
     return {

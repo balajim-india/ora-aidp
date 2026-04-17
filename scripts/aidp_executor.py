@@ -624,7 +624,8 @@ class AIDPSession:
         self._pending[msg_id] = {"event": event, "result": result_holder}
 
         # Send execute request
-        code_preview = code[:80].replace("\n", "\\n")
+        # TODO: reduce back to code[:80] after debugging
+        code_preview = code.replace("\n", "\\n")
         try:
             msg = make_execute_request(msg_id, self.session_id, code)
             print(f"[{time.strftime('%H:%M:%S')}] [WS] send execute_request msg_id={msg_id[:8]} code={code_preview!r}", flush=True)
@@ -756,7 +757,6 @@ class AIDPSession:
         self._pending.clear()
         self._outputs.clear()
 
-        await asyncio.sleep(1)
 
         # Reconnect to same kernel (same session_id, same kernel_id)
         request_id = str(uuid.uuid4())

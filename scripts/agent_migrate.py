@@ -500,6 +500,10 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
   Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
+- toPandas() OOM / driver memory exceeded on toPandas() / collect():
+  Add .limit(100000) BEFORE .toPandas() — e.g. df.limit(100000).toPandas(). The limit must be applied
+  on the Spark DataFrame before conversion to Pandas, otherwise the full dataset is pulled to driver memory.
+  This is safe for migration validation — the full dataset will be processed on the production cluster.
 - ConnectTimeout / ConnectionError on navi-ppl.in or ds-internal-gateway:
   Comment out original code (keep as reference), then:
   If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")

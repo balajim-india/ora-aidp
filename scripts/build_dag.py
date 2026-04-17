@@ -166,15 +166,19 @@ print(json.dumps(deps))
 
 
 def _normalize_ws_path(path):
-    """Normalize workspace paths: ensure /Workspace/ prefix and .ipynb suffix."""
+    """Normalize workspace paths: ensure /Workspace/ prefix, .ipynb suffix, resolve '..' segments."""
     if not path.endswith(".ipynb"):
         path += ".ipynb"
     if path.startswith("/Workspace/"):
-        return path
+        pass
     elif path.startswith("/"):
-        return f"/Workspace{path}"
+        path = f"/Workspace{path}"
     else:
-        return f"/Workspace/{path}"
+        path = f"/Workspace/{path}"
+    # Resolve '..' and '.' segments (e.g. /Workspace/GIT/src/notebooks/../scripts/utils.ipynb
+    #   -> /Workspace/GIT/src/scripts/utils.ipynb)
+    path = os.path.normpath(path)
+    return path
 
 
 async def scan_external_notebook(session, notebook_path):
@@ -222,7 +226,14 @@ else:
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
-        print(json.dumps({{"exists": True, "runs": list(set(runs))}}))
+        # Resolve relative paths against parent notebook's directory
+        parent_dir = os.path.dirname(path)
+        resolved = []
+        for r in runs:
+            if not r.startswith("/"):
+                r = os.path.normpath(os.path.join(parent_dir, r))
+            resolved.append(r)
+        print(json.dumps({{"exists": True, "runs": list(set(resolved))}}))
     except Exception as e:
         print(json.dumps({{"exists": True, "runs": [], "error": str(e)[:100]}}))
 """, timeout=60)
