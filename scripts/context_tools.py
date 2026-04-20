@@ -109,7 +109,7 @@ def load_catalog_snapshot() -> str:
 
 
 def search_catalog(query: str) -> str:
-    """Search the catalog for tables matching a query string."""
+    """Search the catalog for an exact table match. No fuzzy/substring matching."""
     cache = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
     if not os.path.exists(cache):
         return "No catalog available"
@@ -117,17 +117,26 @@ def search_catalog(query: str) -> str:
     with open(cache) as f:
         catalog = json.load(f)
 
-    query_lower = query.lower()
-    matches = []
-    for schema, tables in catalog.get("tables", {}).items():
-        if isinstance(tables, list):
-            for table in tables:
-                if query_lower in f"{schema}.{table}".lower():
-                    matches.append(f"{schema}.{table}")
+    query_lower = query.lower().strip()
+    # Strip "default." prefix if provided (default catalog is implicit)
+    if query_lower.startswith("default."):
+        query_lower = query_lower[len("default."):]
 
-    if matches:
-        return f"Tables matching '{query}': " + ", ".join(matches[:20])
-    return f"No tables matching '{query}'"
+    # Try exact match: "schema.table" or just "table"
+    parts = query_lower.split(".")
+    for schema, tables in catalog.get("tables", {}).items():
+        if not isinstance(tables, list):
+            continue
+        for table in tables:
+            full = f"{schema}.{table}".lower()
+            # Exact match on schema.table
+            if query_lower == full:
+                return f"Table EXISTS: {schema}.{table}"
+            # Exact match on table name alone
+            if len(parts) == 1 and query_lower == table.lower():
+                return f"Table EXISTS: {schema}.{table}"
+
+    return f"Table NOT FOUND: '{query}' — this is definitive, do NOT retry with variations"
 
 
 async def get_table_schema(session, table_name: str) -> str:
@@ -430,19 +439,24 @@ def get_bucket_mapping_context() -> str:
     parts = ["## S3-to-OCI Bucket Mapping (from mapping CSV)"]
     parts.append("Use these to translate S3/Databricks paths to correct OCI paths.\n")
 
-    # Show key data namespaces first
+    # Show all namespaces — Opus 4.6 has 1M context, no need to truncate.
+    # Priority namespaces first, then the rest.
     priority_ns = ["bm5q8tugc2bl", "bmowxc3o7dxz", "bm3ajfgrgk6k", "bmhoofc0wv5e"]
     shown = set()
     for ns in priority_ns:
         if ns in by_ns:
-            data_entries = [e for e in by_ns[ns] if any(k in e.lower() for k in
-                ["data-lake", "collection", "nfs", "dp-", "derived"])]
-            if data_entries:
-                parts.append(f"### Namespace: {ns}")
-                for e in sorted(data_entries)[:30]:
-                    parts.append(f"  {e}")
-                parts.append("")
+            parts.append(f"### Namespace: {ns}")
+            for e in sorted(by_ns[ns]):
+                parts.append(f"  {e}")
+            parts.append("")
             shown.add(ns)
+
+    for ns in sorted(by_ns):
+        if ns not in shown:
+            parts.append(f"### Namespace: {ns}")
+            for e in sorted(by_ns[ns]):
+                parts.append(f"  {e}")
+            parts.append("")
 
     return "\n".join(parts)
 
@@ -583,11 +597,51 @@ async def explore_oci_path(session, path: str, max_depth: int = 2) -> str:
     safe_path = path.replace("'", "\\'")
 
     code = f'''
-import json
+import json, os, glob as globmod
 
 def explore_path(path, max_depth={max_depth}):
     """Explore an OCI/HDFS path on the cluster."""
     result = {{"path": path, "exists": False}}
+
+    # /Volumes/ and /Workspace/ are local FUSE mounts — use os directly.
+    # Catch misformed paths like oci://bucket@ns/Volumes/... where Opus
+    # incorrectly wrapped a local FUSE path in an OCI URI.
+    for _fp in ("/Volumes/", "/Workspace/", "/tmp/"):
+        _ix = path.find(_fp)
+        if _ix > 0:
+            path = path[_ix:]
+            result["path"] = path
+            break
+    if path.startswith("/Volumes/") or path.startswith("/Workspace/") or path.startswith("/tmp/"):
+        try:
+            if "*" in path or "?" in path:
+                matches = sorted(globmod.glob(path))
+                result["exists"] = len(matches) > 0
+                result["type"] = "glob"
+                result["match_count"] = len(matches)
+                result["sample_matches"] = matches[:10]
+            elif os.path.exists(path):
+                result["exists"] = True
+                if os.path.isdir(path):
+                    result["type"] = "directory"
+                    children = []
+                    for i, name in enumerate(sorted(os.listdir(path))):
+                        if i >= 20:
+                            result["truncated"] = True
+                            break
+                        fp = os.path.join(path, name)
+                        info = {{"name": name, "is_dir": os.path.isdir(fp)}}
+                        if not os.path.isdir(fp):
+                            info["size"] = os.path.getsize(fp)
+                        children.append(info)
+                    result["children"] = children
+                else:
+                    result["type"] = "file"
+                    result["size"] = os.path.getsize(path)
+        except Exception as e:
+            result["error"] = str(e)[:300]
+        return result
+
     try:
         jvm = spark._jvm
         hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
@@ -649,7 +703,7 @@ print(json.dumps(result))
 '''
 
     run = getattr(session, 'run_stateless', session.execute)
-    exec_result = await run(code, timeout=30)
+    exec_result = await run(code, timeout=90)
     output = format_outputs(exec_result.get("outputs", []))
     # AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"text"}]
     output = _unwrap_aidp_text(output)
@@ -665,12 +719,6 @@ print(json.dumps(result))
         lines.append(f"  Error: {data['error'][:200]}")
     elif not data.get("exists"):
         lines.append("  Status: NOT FOUND")
-        # Suggest alternatives
-        suggestions = suggest_oci_path(path)
-        if suggestions:
-            lines.append("  Suggested alternatives (from S3-to-OCI mapping):")
-            for s in suggestions[:3]:
-                lines.append(f"    -> {s}")
     else:
         ptype = data.get("type", "unknown")
         if ptype == "glob":
@@ -697,7 +745,6 @@ def extract_storage_paths(source: str) -> List[str]:
         r'oci://[\w\-\.]+@[\w]+/[\w\-\./]+',
         r's3[a]?://[\w\-\.]+/[\w\-\./]+',
         r'dbfs:/[\w\-\./]+',
-        r'/mnt/[\w\-\./]+',
     ]
     for pattern in patterns:
         paths.extend(re.findall(pattern, source))

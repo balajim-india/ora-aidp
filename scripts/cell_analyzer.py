@@ -523,10 +523,13 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         plan["changes_needed"].append(f"Inline %run target: {run_path}")
         return plan
 
-    if "dbutils.notebook.run(" in source or "notebook.run(" in source:
+    # Check uncommented lines only — commented-out notebook.run() is dead code
+    _active_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
+    _active_source = "\n".join(_active_lines)
+    if "dbutils.notebook.run(" in _active_source or "notebook.run(" in _active_source:
         plan["action"] = "inline_run"
         plan["is_run_cell"] = True
-        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', source)
+        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', _active_source)
         if m:
             plan["changes_needed"].append(f"Inline notebook.run target: {m.group(1)}")
         return plan

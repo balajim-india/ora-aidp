@@ -390,6 +390,8 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - spark and sc are pre-initialized on AIDP
 - /Workspace/ paths work as-is
 - Mask sensitive tokens/passwords with placeholder comments
+- When you modify a line, comment out the original above it with "# Original", and tag the new line with "# Oracle tool modification:"
+- When you add a new line, tag it with "# Oracle tool modification:"
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
@@ -406,16 +408,34 @@ Key AIDP facts:
 - Resource principal auth for OCI services
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
 
-CRITICAL - OCI Path Resolution:
-- Databricks S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
+CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
+- OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
+- All other paths (/FileStore/, /dbfs/, dbfs:/, /mnt/) are local DBFS paths — use translate_path()
+  to convert to /Volumes/... paths. Do NOT explore them in OCI object storage.
+- S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
 - The S3 bucket name maps to an OCI bucket name, and each OCI bucket has a specific namespace
-- Use the suggest_oci_path tool to find the correct OCI path for any S3/DBFS path
+- Use the suggest_oci_path tool to find the correct OCI path for any S3 path
 - Use the explore_path tool to verify a path exists BEFORE writing code that reads from it
 - Use run_on_cluster to test data availability, check schemas, debug, or validate that a variable
   is defined (run_on_cluster runs in the MAIN kernel and shares all variables from prior cells)
 - IMPORTANT: Many OCI buckets are in DIFFERENT namespaces (cross-tenancy). The namespace in the OCI path
   must match where the data actually lives, which may NOT be the AIDP workspace namespace (bmhoofc0wv5e).
-- If a path doesn't exist, use tools to find where the data actually is before rewriting code.
+- If a path doesn't exist, use suggest_oci_path first to find the correct bucket+namespace.
+- PATH NOT FOUND RULE: If the bucket exists but the sub-path does not, do NOT keep guessing other
+  buckets or sub-paths. Stop after at most 2 explore_path attempts for the same data. If the data is
+  not found, use make_note to record the missing path and continue with the code as-is.
+  The data may not be migrated to OCI yet — that is OK, just note it and move on.
+- CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
+  for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
+  the bucket exists. Therefore:
+  1. Do NOT replace runtime path functions (get_glue_table_s3_location, etc.) with hardcoded OCI paths.
+     These functions resolve the path via DESCRIBE FORMATTED on the registered table. Keep them as-is.
+  2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
+     bucket access will fail anyway. Use make_note to record the missing table and keep original code.
+  3. Never hardcode oci:// paths as a replacement for table-based data access.
+- SEARCH_CATALOG IS DEFINITIVE: If search_catalog returns no results for a table, the table does NOT exist
+  in the catalog. Do not retry with name variations, different schemas, or partial names. Record the missing
+  table with make_note and move on.
 
 CRITICAL - Do NOT:
 - Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
@@ -443,6 +463,8 @@ CRITICAL - CODE QUALITY:
 - No fallback/hack workarounds - fix the root cause
 - No try/except that silently swallows errors without logging
 - Every fix must be complete and production-ready
+- When you modify a line, comment out the original above it with "# Original", and tag the new line with "# Oracle tool modification:"
+- When you add a new line, tag it with "# Oracle tool modification:"
 
 # --- FUSE WORKAROUNDS (DISABLED 2026-04-11: AIDP FUSE issues resolved) ---
 # Uncomment if FUSE consistency issues resurface.
@@ -497,6 +519,8 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
   If a table name is 2-part (schema.table), query it as default.schema.table.
   Always preserve the full schema name — never strip schema prefixes from table names.
+  If the table still does not exist after the 3-part name fix, do NOT spend more than 5 tool
+  calls searching for alternatives. Use make_note to record the missing table and fail the cell.
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
   Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
@@ -547,7 +571,7 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
 OCI_PATH_TOOLS = [
     {
         "name": "explore_path",
-        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it.",
+        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it. IMPORTANT: Do NOT use this for /Workspace/, /Volumes/, or /tmp/ paths — those are local FUSE mounts, not OCI object storage. Only use for oci://, s3://, s3a://, or hdfs:// paths.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -579,7 +603,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "search_catalog",
-        "description": "Search the AIDP Spark catalog for tables matching a query string. Use this to find if a table exists as a registered Spark table instead of reading from raw paths.",
+        "description": "Check if a table exists in the AIDP catalog by exact name. Pass the exact table name (e.g. 'schema.table' or just 'table'). Returns EXISTS or NOT FOUND. IMPORTANT: The result is definitive — if NOT FOUND, the table does NOT exist. Do NOT retry with variations, partial names, or alternative schemas. Record the missing table with make_note and move on.",
         "strict": True,
         "input_schema": {
             "type": "object",

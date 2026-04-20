@@ -118,8 +118,9 @@ for path in _nb_paths:
                 if cell.get("cell_type") == "code" and src.strip():
                     code_cells += 1
 
-                # %run
-                for m in re.findall(r'%run\\s+([^\\n#]+)', src):
+                # %run (only uncommented lines)
+                _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
+                for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                     target = m.strip()
                     if target.startswith('"') or target.startswith("'"):
                         q = target[0]
@@ -142,8 +143,8 @@ for path in _nb_paths:
                         target += ".ipynb"
                     runs.append(target)
 
-                # dbutils.notebook.run
-                for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\'\\)]', src):
+                # dbutils.notebook.run (only uncommented lines)
+                for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\'\\)]', _active_src):
                     target = m.strip()
                     if target.startswith("/Workspace/{workspace_root}/"):
                         target = target[len("/Workspace/{workspace_root}/"):]
@@ -201,8 +202,9 @@ else:
         runs = []
         for cell in nb.get("cells", []):
             src = "".join(cell.get("source", []))
+            _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
             # %run
-            for m in re.findall(r'%run\\s+([^\\n#]+)', src):
+            for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                 target = m.strip()
                 if target.startswith('"') or target.startswith("'"):
                     q = target[0]
@@ -215,13 +217,13 @@ else:
                     target += ".ipynb"
                 runs.append(target)
             # dbutils.notebook.run
-            for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+            for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
                 target = m.strip()
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
             # oidlUtils.notebook.run
-            for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+            for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
                 target = m.strip()
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
@@ -293,16 +295,23 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
         original_path = path
         exists, child_runs = await scan_external_notebook(session, path)
 
-        # If not found, retry with space <-> underscore swap in directory names
+        # If not found, retry with name variants: space↔underscore, hyphen→underscore
         if not exists:
+            variants = set()
             alt_path = path.replace(" ", "_") if " " in path else path.replace("_", " ")
-            alt_path = _normalize_ws_path(alt_path)
-            if alt_path != path:
+            variants.add(_normalize_ws_path(alt_path))
+            if "-" in path:
+                variants.add(_normalize_ws_path(path.replace("-", "_")))
+            if " " in path or "-" in path:
+                variants.add(_normalize_ws_path(path.replace(" ", "_").replace("-", "_")))
+            variants.discard(path)
+            for alt_path in variants:
                 alt_exists, alt_runs = await scan_external_notebook(session, alt_path)
                 if alt_exists:
                     print(f"    -> Resolved via variant: {path} -> {alt_path}")
                     path = alt_path
                     exists, child_runs = alt_exists, alt_runs
+                    break
 
         nested = []
         if exists and child_runs:

@@ -473,17 +473,33 @@ Two scenarios:
    path = translate_path(raw)
    AND call make_note("dbfs_path_from_config: path from DB — verify translation at runtime")
 
-CRITICAL - OCI STORAGE PATH RULES:
+CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
+- OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
+- All other paths (/FileStore/, /dbfs/, dbfs:/, /mnt/) are local DBFS paths — use translate_path()
+  to convert to /Volumes/... as described above. Do NOT explore them in OCI object storage.
 - S3 paths (s3://bucket/...) must be translated to OCI (oci://oci-bucket@namespace/...)
-- The S3-to-OCI bucket mapping is provided in the context below
-- IMPORTANT: Different buckets live in DIFFERENT namespaces. Do NOT assume all buckets use @bmhoofc0wv5e
-- The AIDP workspace namespace is bmhoofc0wv5e, but DATA buckets are often in other namespaces
-  (e.g. bm5q8tugc2bl for data lake, bmowxc3o7dxz for NFS, bm3ajfgrgk6k for collections)
-- Storage path verification results are provided below - use them to pick correct paths
+- S3-to-OCI bucket naming: S3 bucket "xyz" → OCI bucket is typically "oci-xyz" or "xyz-oci"
+- Each OCI bucket has a specific namespace. Do NOT guess the namespace.
+  Use suggest_oci_path tool ONCE to get the correct OCI bucket name + namespace for any S3 path.
+- OCI path format: oci://{oci_bucket}@{namespace}/{sub_path}
+- Known namespaces: bmhoofc0wv5e (workspace), bm5q8tugc2bl (data lake), bmowxc3o7dxz (NFS), bm3ajfgrgk6k (collections)
+- After mapping, validate the path exists using explore_path or run_on_cluster — data may not be migrated yet.
 - If a path is marked NOT FOUND with a suggested alternative that EXISTS, use the alternative
-- Use the explore_path tool to verify specific paths or globs if you need more info
-- Use suggest_oci_path to look up S3/DBFS to OCI mappings
-- Use run_on_cluster to test if data is readable before finalizing path choices
+- PATH NOT FOUND RULE: If the bucket exists but the sub-path does not, do NOT keep guessing other
+  buckets or sub-paths. Stop after at most 2 explore_path attempts for the same data. If the data is
+  not found, use make_note to record the missing path and continue with the code as-is.
+  The data may not be migrated to OCI yet — that is OK, just note it and move on.
+- CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
+  for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
+  the bucket exists. Therefore:
+  1. Do NOT replace runtime path functions (get_glue_table_s3_location, etc.) with hardcoded OCI paths.
+     These functions resolve the path via DESCRIBE FORMATTED on the registered table. Keep them as-is.
+  2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
+     bucket access will fail anyway. Use make_note to record the missing table and keep original code.
+  3. Never hardcode oci:// paths as a replacement for table-based data access.
+- SEARCH_CATALOG IS DEFINITIVE: If search_catalog returns no results for a table, the table does NOT exist
+  in the catalog. Do not retry with name variations, different schemas, or partial names. Record the missing
+  table with make_note and move on.
 
 Rules:
 - %pip install: Comment out original with "# AIDP: install via cluster libraries" comment,
@@ -494,6 +510,19 @@ Rules:
 - display is available natively on AIDP — do NOT import it from aidp_compat
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
+
+CRITICAL - CHANGE COMMENTS:
+When you modify a line, comment out the original line ABOVE the new line, and tag the new line with "# Oracle tool modification:".
+When you add a new line, tag it with "# Oracle tool modification:".
+Examples:
+  # path = "s3://my-bucket/data"  # Original
+  path = translate_path("s3://my-bucket/data")  # Oracle tool modification: translated S3 path to OCI
+  # spark.conf.set("spark.databricks.delta.optimizeWrite", "true")  # Oracle tool modification: Databricks-only config, commented out
+  # from aidp_dbutils import _DBUtils  # Original
+  from aidp_compat import dbutils, displayHTML, sql, translate_path  # Oracle tool modification: replaced Databricks dbutils
+  # df.toPandas()  # Original
+  df.limit(100000).toPandas()  # Oracle tool modification: added limit to prevent driver OOM
+This makes it easy to identify and review all migration changes in the output notebook.
 
 CRITICAL - MLFLOW:
   AIDP may not have MLflow pre-installed. If a notebook uses MLflow:
@@ -683,6 +712,9 @@ CODE FIXES (direct replacements, no data loss):
   Always preserve the full schema name — never strip schema prefixes from table names.
   If a table appears in VERIFIED TABLES as EXISTS, trust it — do NOT re-check with
   search_catalog or run_on_cluster. Use the table name exactly as verified.
+  If a table does NOT exist, do NOT spend more than 5 tool calls trying to find it.
+  After 5 attempts, use make_note to record the missing table and fail the cell — do NOT
+  try workarounds like reconstructing data from CSV files or alternative sources.
 - DELETE FROM / UPDATE / MERGE statements: Keep code as-is — do NOT rewrite.
   These are customer logic and must be preserved exactly. Skip execution during migration
   (destructive operations can cause data loss). Validate syntax only.
@@ -721,6 +753,35 @@ for _k, _v in [
         spark.conf.set(_k, _v)
     except Exception:
         pass  # static config — set at cluster level
+"""
+
+# Runtime-only toPandas() safety limit — prevents driver OOM during migration execution.
+# NOT saved in the migrated notebook. Monkey-patches DataFrame.toPandas() to auto-limit
+# rows when the DataFrame exceeds TOPANDAS_ROW_LIMIT.
+AIDP_TOPANDAS_SAFETY = """\
+try:
+    import pyspark.sql as _ps
+    _TOPANDAS_ROW_LIMIT = 500000
+    _TOPANDAS_MAX_CELLS = 100_000_000  # rows x cols — ~800MB at 8 bytes/cell, safe for 64GB driver
+    _original_toPandas = _ps.DataFrame.toPandas
+    def _safe_toPandas(self, *args, **kwargs):
+        try:
+            _ncols = len(self.columns)
+            _cnt = self.count()
+            _cells = _cnt * _ncols
+            if _cells > _TOPANDAS_MAX_CELLS:
+                _safe_rows = max(1000, _TOPANDAS_MAX_CELLS // max(_ncols, 1))
+                print(f"[AIDP] toPandas() on {_cnt:,} rows x {_ncols:,} cols ({_cells:,} cells) exceeds limit. Limiting to {_safe_rows:,} rows.")
+                return _original_toPandas(self.limit(_safe_rows), *args, **kwargs)
+            if _cnt > _TOPANDAS_ROW_LIMIT:
+                print(f"[AIDP] toPandas() on {_cnt:,} rows exceeds limit ({_TOPANDAS_ROW_LIMIT:,}). Auto-limiting to avoid OOM.")
+                return _original_toPandas(self.limit(_TOPANDAS_ROW_LIMIT), *args, **kwargs)
+        except Exception:
+            pass
+        return _original_toPandas(self, *args, **kwargs)
+    _ps.DataFrame.toPandas = _safe_toPandas
+except Exception:
+    pass
 """
 
 
@@ -870,11 +931,14 @@ print(src)
 
         if stripped.startswith("%run"):
             run_path_to_inline = stripped[4:].strip().split()[0]
-        elif "dbutils.notebook.run(" in stripped or "oidlUtils.notebook.run(" in stripped or "notebook.run(" in stripped:
-            # Extract path from dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
-            m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', stripped)
-            if m:
-                run_path_to_inline = m.group(1)
+        else:
+            # Check uncommented lines only — commented-out notebook.run() is dead code
+            _active = "\n".join(l.strip() for l in stripped.splitlines() if l.strip() and not l.strip().startswith("#"))
+            if "dbutils.notebook.run(" in _active or "oidlUtils.notebook.run(" in _active or "notebook.run(" in _active:
+                # Extract path from dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
+                m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', _active)
+                if m:
+                    run_path_to_inline = m.group(1)
 
         if run_path_to_inline:
             run_path_to_inline = re.sub(r'\$\w+', '', run_path_to_inline).strip()
@@ -882,10 +946,14 @@ print(src)
             run_path_to_inline = run_path_to_inline.replace(" ", "_")
             if not run_path_to_inline.endswith(".ipynb"):
                 run_path_to_inline += ".ipynb"
-            # Resolve relative paths (../foo, ./foo) relative to this notebook's directory.
+            # Resolve relative paths relative to this notebook's directory.
             # child_path is the *migrated* path under MIGRATED_BASE, which mirrors the original
             # directory structure (via normalize_nb_path), so dirname(child_path) is correct.
-            if run_path_to_inline.startswith("../") or run_path_to_inline.startswith("./"):
+            # Databricks treats ALL non-absolute %run paths as relative to the calling notebook:
+            #   %run ../foo      -> parent dir
+            #   %run ./foo       -> same dir
+            #   %run SaveTable   -> same dir (bare name, no / prefix)
+            if not run_path_to_inline.startswith("/"):
                 child_dir = os.path.dirname(child_path)
                 run_path_to_inline = os.path.normpath(os.path.join(child_dir, run_path_to_inline))
             # Look up migrated path
@@ -1024,7 +1092,9 @@ print(src)
                         fix_history = "\n\nPREVIOUS FIXES APPLIED TO THIS CELL (DO NOT REVERT THESE):\n"
                         for fl in fix_log:
                             fix_history += f"- {fl}\n"
-                    fix_context = f"{bucket_ctx[:3000]}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available.{fix_history}"
+                    # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
+                    # Full catalog: fix_context = f"{bucket_ctx}\n\n{catalog_context}\n\n..."
+                    fix_context = f"{bucket_ctx}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available.{fix_history}"
                     prev_code = exec_code
                     current_code = await call_fix(exec_code, _compact_output_for_llm(output), [], attempt + 1,
                                                   extra_context=fix_context, session=session, log_fn=log.log)
@@ -1332,6 +1402,9 @@ async def process_notebook(
                 + AIDP_SPARK_CONFIG_CELL
             )
             await session.execute(bootstrap, timeout=30)
+            # Runtime-only toPandas() safety — prevents driver OOM during execution.
+            # NOT saved in the migrated notebook.
+            await session.execute(AIDP_TOPANDAS_SAFETY, timeout=30)
             # Brief pause — AIDP kernel can stall on rapid back-to-back requests
             await asyncio.sleep(2)
 
@@ -1377,7 +1450,9 @@ async def process_notebook(
             cell_plan = cell_plans[i] if i < len(cell_plans) else {}
             cell_plan_text = render_cell_plan(cell_plan) if cell_plan else ""
             accumulated_ctx = cell_context.render() if cell_context else ""
-            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx[:2000]}\n\n{catalog_context[:2000]}"
+            # TODO: table names are same on AIDP (just default. prefix for 3-part names), full catalog not needed
+            # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
+            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}"
 
             # ── Check if this is a Slack/notification/external URL cell — preserve as Raw ──
             stripped_source = source.strip()
@@ -1394,18 +1469,40 @@ async def process_notebook(
                 log.log(f"Cell {i}/{total_cells}: OK (Slack/notification — preserved as Raw)")
                 continue
 
-            # ── Check if this is a %%scala or %sql cell — keep as-is, AIDP supports both ──
-            if stripped_source.startswith("%%scala") or stripped_source.startswith("%sql"):
-                magic = "%%scala" if stripped_source.startswith("%%scala") else "%sql"
+            # ── Check if this is a %scala/%%scala or %sql cell — keep as-is, AIDP supports both ──
+            # Databricks uses single-% (%scala, %sql), Jupyter uses double-%% (%%scala)
+            is_scala = stripped_source.startswith("%scala") or stripped_source.startswith("%%scala")
+            is_sql = stripped_source.startswith("%sql")
+            if is_scala or is_sql:
+                magic = "%scala" if is_scala else "%sql"
+                # Execute on cluster — AIDP kernel supports %scala and %sql natively
+                try:
+                    result = await session.execute(source, timeout=14400)
+                    out = format_outputs(result.get("outputs", []))
+                    has_error = result.get("outputs") and any(
+                        o.get("type") == "error" for o in result.get("outputs", []))
+                    if has_error:
+                        log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — execution error)")
+                        log.log(f"  Output: {out[:300]}")
+                        cells_failed += 1
+                        cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} execution error"})
+                    else:
+                        cells_ok += 1
+                        cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell executed"})
+                        log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is)")
+                except Exception as e:
+                    log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — {str(e)[:100]})")
+                    cells_failed += 1
+                    cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} error: {str(e)[:80]}"})
                 migrated_cells.append(cell)
-                cells_ok += 1
-                cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell preserved"})
-                log.log(f"Cell {i}/{total_cells}: OK ({magic} — preserved as-is)")
                 continue
 
             # ── Check if this is a %run or dbutils/oidlUtils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
-            is_nb_run_cell = "dbutils.notebook.run(" in source or "oidlUtils.notebook.run(" in source or "notebook.run(" in source
+            # Check uncommented lines only — commented-out notebook.run() is dead code
+            _active_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
+            _active_src = "\n".join(_active_lines)
+            is_nb_run_cell = "dbutils.notebook.run(" in _active_src or "oidlUtils.notebook.run(" in _active_src or "notebook.run(" in _active_src
 
             if is_run_cell:
                 # Extract the path from the %run line
@@ -1421,8 +1518,10 @@ async def process_notebook(
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
 
-                # Resolve relative paths (../foo, ./foo) relative to current notebook's directory
-                if run_path.startswith("../") or run_path.startswith("./"):
+                # Resolve relative paths relative to current notebook's directory.
+                # Databricks treats ALL non-absolute %run paths as relative to the caller:
+                #   %run ../foo, %run ./foo, %run SaveTable (bare name)
+                if not run_path.startswith("/"):
                     current_dir = os.path.dirname(notebook_path)
                     run_path = os.path.normpath(os.path.join(current_dir, run_path))
 
@@ -1453,6 +1552,26 @@ async def process_notebook(
                         analysis, catalog_context, dependent_context,
                         dep_path_map or {},
                     )
+                    # Re-inject job parameters into kernel after %run
+                    # Child notebooks (e.g. 00_dream_utils) may overwrite dbutils with a
+                    # different instance that has empty widgets. This restores parameters
+                    # from the AIDP_PARAMS env var into whatever dbutils is currently active.
+                    if parameters and run_all:
+                        await session.execute("""
+import os, json
+_p = os.environ.get('AIDP_PARAMS')
+if _p and 'dbutils' in dir():
+    try:
+        _params = json.loads(_p)
+        if hasattr(dbutils, 'widgets') and hasattr(dbutils.widgets, '_values'):
+            dbutils.widgets._values.update(_params)
+        elif hasattr(dbutils, 'widgets') and hasattr(dbutils.widgets, '_data'):
+            if isinstance(dbutils.widgets._data, dict):
+                dbutils.widgets._data.update(_params)
+    except Exception:
+        pass
+""", timeout=15)
+
                     # In the saved notebook, keep %run with the migrated path
                     migrated_code = f'%run {child_path}'
                     migrated_cell = copy.deepcopy(cell)
@@ -1503,7 +1622,10 @@ async def process_notebook(
 
             # ── Rewrite notebook.run() paths to migrated locations ──
             if is_nb_run_cell and dep_path_map:
-                nb_run_match = re.search(r'(notebook\.run\s*\(\s*["\'])([^"\']+)(["\'])', migrated_code)
+                # Search only uncommented lines for the active notebook.run() call
+                _active_mig = "\n".join(l for l in migrated_code.splitlines()
+                                        if l.strip() and not l.strip().startswith("#"))
+                nb_run_match = re.search(r'(notebook\.run\s*\(\s*["\'])([^"\']+)(["\'])', _active_mig)
                 if nb_run_match:
                     orig_run_path = nb_run_match.group(2)
                     migrated_run_path = None
@@ -1556,6 +1678,7 @@ async def process_notebook(
                             await session_pool.release(session)
                             session = await session_pool.acquire()
                             await session.execute(bootstrap, timeout=30)
+                            await session.execute(AIDP_TOPANDAS_SAFETY, timeout=30)
                             if parameters:
                                 await session.execute(params_code, timeout=30)
                             for prev_code in executed_code[-5:]:
@@ -1585,6 +1708,7 @@ async def process_notebook(
                     log.log(f"Cell {i}/{total_cells}: WS reconnected — replaying bootstrap...")
                     try:
                         await session.execute(bootstrap, timeout=60)
+                        await session.execute(AIDP_TOPANDAS_SAFETY, timeout=30)
                         if parameters:
                             await session.execute(params_code, timeout=60)
                         for prev_code in executed_code[-5:]:
@@ -1703,6 +1827,8 @@ all cells from start_index forward). Use make_note to record migration concerns.
 WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream, prefer fixup_cell."""
                         eval_resp, eval_usage = await call_opus_with_tools(
                             eval_prompt,
+                                                        # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
+                            # Full catalog: f"...Catalog (available tables):\n{catalog_context}"
                             f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{_compact_output_for_llm(output)}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
                             session=session, max_tokens=4000, log_fn=log.log
                         )
@@ -1828,6 +1954,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                                 await session_pool.release(session)
                                 session = await session_pool.acquire()
                                 await session.execute(bootstrap, timeout=30)
+                                await session.execute(AIDP_TOPANDAS_SAFETY, timeout=30)
                                 if parameters: await session.execute(params_code, timeout=30)
                                 consecutive_failures = 0
                                 log.log("Reconnected - retrying")
@@ -1848,6 +1975,8 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         orig_context = f"\n\nOriginal Databricks output:\n```\n{orig_output[:2000]}\n```" if orig_output else ""
                         # Include bucket mapping context for path fixes
                         bucket_ctx = get_bucket_mapping_context()
+                        # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
+                        # Full catalog: fix_context = f"{bucket_ctx}\n\n{catalog_context}\n\n..."
                         fix_context = f"{bucket_ctx}\n\n{catalog_context[:5000]}\n\n{dependent_context[:5000]}\n\n{analysis[:3000]}{orig_context}"
                         if spark_logs:
                             fix_context += f"\n\n{spark_logs}"
@@ -2332,7 +2461,10 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
     for cell in nb.get("cells", []):
         if cell.get("cell_type") != "code":
             continue
-        source = "".join(cell.get("source", []))
+        raw_source = "".join(cell.get("source", []))
+        # Filter out commented lines — commented-out %run / notebook.run() is dead code
+        source = "\n".join(l for l in raw_source.splitlines()
+                           if l.strip() and not l.strip().startswith("#"))
 
         # %run /path $param1 $param2
         for match in re.finditer(r'%run\s+(/[^\n]+)', source):
@@ -2360,13 +2492,6 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
 
         # dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
         for match in re.finditer(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
-            path = match.group(1)
-            if not path.endswith(".ipynb"):
-                path += ".ipynb"
-            deps.append((path, {}))
-
-        # oidlUtils.notebook.run
-        for match in re.finditer(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
             path = match.group(1)
             if not path.endswith(".ipynb"):
                 path += ".ipynb"
@@ -2834,11 +2959,11 @@ else:
         job_report += "\n```\n"
 
     # Upload job report
+    job_report_path = f"{OUTPUT_BASE}/{job_name}/JOB_REPORT.md"
+    pkg_path = f"{OUTPUT_BASE}/{job_name}/REQUIRED_PACKAGES.txt"
     try:
-        session = await pool.acquire()
-        job_report_path = f"{OUTPUT_BASE}/{job_name}/JOB_REPORT.md"
         b64 = base64.b64encode(job_report.encode('utf-8')).decode('ascii')
-        await session.execute(f"""
+        await session.run_stateless(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{job_report_path}'), exist_ok=True)
 with builtins.open('{job_report_path}', 'wb') as f:
@@ -2852,9 +2977,8 @@ with builtins.open('{job_report_path}', 'wb') as f:
             pkg_content += f"# Generated: {datetime.now().isoformat()}\n"
             pkg_content += f"# Job: {job_name}\n\n"
             pkg_content += "\n".join(packages) + "\n"
-            pkg_path = f"{OUTPUT_BASE}/{job_name}/REQUIRED_PACKAGES.txt"
             pkg_b64 = base64.b64encode(pkg_content.encode('utf-8')).decode('ascii')
-            await session.execute(f"""
+            await session.run_stateless(f"""
 import base64, builtins, os
 os.makedirs(os.path.dirname('{pkg_path}'), exist_ok=True)
 with builtins.open('{pkg_path}', 'wb') as f:
@@ -2862,7 +2986,6 @@ with builtins.open('{pkg_path}', 'wb') as f:
 """, timeout=60)
             tprint(f"  [packages] Wrote {len(packages)} packages to {pkg_path}")
 
-        await pool.release(session)
     except Exception as jr_err:
         tprint(f"  Job report workspace upload failed: {str(jr_err)[:200]} — trying OCI Object Storage...")
         try:

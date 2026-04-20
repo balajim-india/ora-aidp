@@ -187,16 +187,26 @@ async def discover_run_deps_for_tasks(session, tasks):
 
         exists, child_runs = await scan_external_notebook(session, path)
 
-        # Try space/underscore variant if not found
+        # Try name variants if not found: space↔underscore, hyphen→underscore
         if not exists:
+            variants = set()
+            # space <-> underscore
             alt = path.replace(" ", "_") if " " in path else path.replace("_", " ")
-            alt = _normalize_ws_path(alt)
-            if alt != norm:
+            variants.add(_normalize_ws_path(alt))
+            # hyphen -> underscore
+            if "-" in path:
+                variants.add(_normalize_ws_path(path.replace("-", "_")))
+            # space->underscore AND hyphen->underscore combined
+            if " " in path or "-" in path:
+                variants.add(_normalize_ws_path(path.replace(" ", "_").replace("-", "_")))
+            variants.discard(norm)  # don't retry the original
+            for alt in variants:
                 alt_exists, alt_runs = await scan_external_notebook(session, alt)
                 if alt_exists:
                     print(f"    -> Resolved via variant: {norm} -> {alt}")
                     norm = alt
                     exists, child_runs = alt_exists, alt_runs
+                    break
 
         nested = []
         seen_children = set()
