@@ -746,14 +746,58 @@ async def analyze_notebook_cells(
                 pass
 
     if all_tables:
-        _log(f"Verifying {len(all_tables)} table references...")
+        _log(f"Verifying {len(all_tables)} table references on cluster...")
         for table in list(all_tables)[:15]:
             try:
-                from context_tools import check_table_exists
-                exists = await check_table_exists(session, table)
-                cell_context.tables_checked[table] = "EXISTS" if exists else "MISSING"
+                from context_tools import verify_table_schema
+                result = await verify_table_schema(session, table)
+                if result.startswith("EXISTS:"):
+                    cell_context.tables_checked[table] = result
+                elif result == "EMPTY_SCHEMA":
+                    cell_context.tables_checked[table] = "EMPTY_SCHEMA"
+                    # Flag every plan that references this table
+                    for plan in plans:
+                        if table in plan.get("table_refs", []):
+                            plan["changes_needed"].append(
+                                f"Table {table} exists but has EMPTY SCHEMA (0 columns) — "
+                                f"data not synced to AIDP. Add to "
+                                f"/Workspace/dbc/datafiles/tables_to_migrate.csv and wait "
+                                f"for hourly sync, or contact infra team."
+                            )
+                elif result == "MISSING":
+                    cell_context.tables_checked[table] = "MISSING"
+                    for plan in plans:
+                        if table in plan.get("table_refs", []):
+                            plan["changes_needed"].append(
+                                f"Table {table} NOT FOUND in AIDP catalog. "
+                                f"Add to /Workspace/dbc/datafiles/tables_to_migrate.csv "
+                                f"with its S3 source path and wait for hourly sync."
+                            )
+                else:
+                    cell_context.tables_checked[table] = result
             except Exception:
-                pass
+                # Fallback to offline catalog search if cluster check fails
+                try:
+                    from context_tools import search_catalog
+                    result = search_catalog(table)
+                    if "No tables matching" in result:
+                        cell_context.tables_checked[table] = "MISSING"
+                    else:
+                        cell_context.tables_checked[table] = "EXISTS"
+                except Exception:
+                    pass
+
+    # Table readiness summary
+    if all_tables:
+        missing = [t for t, s in cell_context.tables_checked.items() if s == "MISSING"]
+        empty = [t for t, s in cell_context.tables_checked.items() if s == "EMPTY_SCHEMA"]
+        healthy = [t for t, s in cell_context.tables_checked.items() if str(s).startswith("EXISTS:")]
+        if missing or empty:
+            _log(f"Table readiness: {len(healthy)} OK, {len(missing)} MISSING, {len(empty)} EMPTY_SCHEMA")
+            for t in missing:
+                _log(f"  ❌ {t} — NOT FOUND")
+            for t in empty:
+                _log(f"  ⚠️  {t} — EMPTY SCHEMA (0 columns, data not synced)")
 
     # Summary
     code_cells = sum(1 for p in plans if p["action"] not in ("skip_empty", "skip_markdown"))

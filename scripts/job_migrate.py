@@ -473,6 +473,23 @@ Two scenarios:
    path = translate_path(raw)
    AND call make_note("dbfs_path_from_config: path from DB — verify translation at runtime")
 
+CRITICAL - TABLE READINESS (cell_plan changes_needed: MISSING or EMPTY SCHEMA):
+If the cell_plan flags a table as MISSING or EMPTY_SCHEMA, the cell WILL fail at runtime.
+DO NOT attempt to fix this in code — it requires data infra action.
+
+For MISSING tables: Table not in AIDP catalog. Must be added to
+/Workspace/dbc/datafiles/tables_to_migrate.csv (format: ref_name,s3_source_path)
+and wait for the hourly scheduled sync job.
+
+For EMPTY_SCHEMA tables: Table shell registered but DESCRIBE returns 0 columns — data
+not synced from source catalog. Requires infra investigation.
+
+Action: call make_note("TABLE_BLOCKED: <table_name> is MISSING/EMPTY_SCHEMA — cannot
+proceed until registered in AIDP catalog"). If ALL table refs in the cell are blocked, raise:
+  RuntimeError("AIDP: Table <name> not available — add to tables_to_migrate.csv and re-run")
+If SOME table refs are available, migrate the code normally but wrap the blocked table access
+in a try/except with a clear error message so the notebook can be re-run after data sync.
+
 CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
 - All other paths (/FileStore/, /dbfs/, dbfs:/, /mnt/) are local DBFS paths — use translate_path()
