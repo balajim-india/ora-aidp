@@ -92,8 +92,8 @@ async def main():
                         help="Pre-built manifest JSON from build_dag_from_workflow.py (skips API fetch + validation)")
     parser.add_argument("--job-name",
                         help="Job name for output (default: from workflow/manifest)")
-    parser.add_argument("--cluster", required=True,
-                        help="AIDP cluster ID")
+    parser.add_argument("--cluster", default=None,
+                        help="AIDP cluster ID. If not specified, uses per-task cluster_id from workflow/manifest.")
 
     # Parameter overrides
     parser.add_argument("--param", action="append", default=[],
@@ -108,12 +108,18 @@ async def main():
     # Execution control
     parser.add_argument("--validate-only", action="store_true",
                         help="Only validate notebooks exist and print task graph")
-    parser.add_argument("--skip-migrated", action="store_true", default=True,
-                        help="Skip already-migrated notebooks (filesystem + registry check). Enabled by default.")
+    _skip_grp = parser.add_mutually_exclusive_group()
+    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=True,
+                           help="Skip already-migrated notebooks (default: enabled).")
+    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated",
+                           help="Force re-migration of all notebooks.")
     parser.add_argument("--start-task", default="",
                         help="Resume from this task_key (substring match)")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI migration, execute cells as-is")
+    parser.add_argument("--only-tasks", default="",
+                        help="Comma-separated task_key substrings — run ONLY matching tasks. "
+                             "Example: --only-tasks '11_2_hyperopt_GPU,11_3_gs'")
 
     # AIDP environment
     parser.add_argument("--aidp-base", default=AIDP_BASE)
@@ -179,10 +185,36 @@ async def main():
             print(f"  {t['task_key']}: {os.path.basename(t['notebook_path'])}{deps_str}")
 
         # ── Step 3: Pre-flight validation ──
-        tprint(f"\nConnecting to cluster {args.cluster} for validation...")
+        # Resolve validation cluster: CLI > first task > job default
+        _val_cluster = args.cluster
+        if not _val_cluster:
+            for t in tasks:
+                if t.get("cluster_id"):
+                    _val_cluster = t["cluster_id"]
+                    break
+        if not _val_cluster:
+            _jc = job_data.get("jobClusters", [])
+            if _jc:
+                _val_cluster = _jc[0].get("clusterKey")
+        if not _val_cluster:
+            print("ERROR: No --cluster specified and no cluster_id found in workflow tasks.")
+            print("       Specify --cluster or ensure workflow tasks have cluster assignments.")
+            sys.exit(1)
+
+        # Ensure validation cluster is running
+        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        import cluster_lifecycle as _cl
+        _cl.AIDP_BASE = args.aidp_base
+        _cl.DATALAKE_OCID = args.lake_ocid
+        _cl.WORKSPACE_ID = args.workspace_id
+        _cl.OCI_PROFILE = args.oci_profile
+        _cl._SIGNER = None  # reset cached signer after profile change
+        await ensure_cluster_running(_val_cluster)
+
+        tprint(f"\nConnecting to cluster {_val_cluster[:12]}... for validation...")
         val_session = AIDPSession(
             lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-            cluster_id=args.cluster, oci_profile=args.oci_profile)
+            cluster_id=_val_cluster, oci_profile=args.oci_profile)
         await val_session.connect()
 
         # Validate task notebooks exist
@@ -263,6 +295,7 @@ async def main():
         f"/workspaces/{jm.WORKSPACE_ID}/actions/downloadFileMeta")
     jm._SIGNER = None
     jm.START_TASK = args.start_task.strip()
+    jm.ONLY_TASKS = [t.strip() for t in args.only_tasks.split(",") if t.strip()] if args.only_tasks else []
     jm.SKIP_MIGRATED = args.skip_migrated
     jm.DIRECT_EXECUTE = args.direct_execute
 
@@ -282,25 +315,27 @@ async def main():
     tprint(f"Bucket mapping: {len(mapping)} entries loaded")
 
     # ── Step 7: Connect cluster & bootstrap ──
-    tprint(f"\nConnecting cluster for migration...")
+    # Propagate AIDP config into cluster_lifecycle module
+    import cluster_lifecycle as _cl
+    _cl.AIDP_BASE = jm.AIDP_BASE
+    _cl.DATALAKE_OCID = jm.DATALAKE_OCID
+    _cl.WORKSPACE_ID = jm.WORKSPACE_ID
+    _cl.OCI_PROFILE = jm.OCI_PROFILE
+    _cl._SIGNER = None  # reset cached signer after profile change
+
     from cluster_session import cluster
-    await cluster.connect(cluster_id=args.cluster, session_name=f"aidp_mig_{job_name}")
 
-    bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
-    await cluster.execute(bootstrap_1, timeout=30)
-    cluster.register_bootstrap(bootstrap_1)
-
-    bootstrap_2 = f"import os; os.makedirs('{args.output_base}', exist_ok=True)"
-    await cluster.execute(bootstrap_2, timeout=30)
-    cluster.register_bootstrap(bootstrap_2)
-
-    # Inject file-backed oidlUtils.parameters so taskValues persist across
-    # tasks and survive restarts. During normal AIDP workflow execution,
-    # oidlUtils.parameters stores values at the workflow engine level (in-memory).
-    # Our migration runs tasks outside the workflow engine, so we override with
-    # a disk-backed implementation that reads/writes a shared JSON file.
+    # Bootstrap snippets — replayed on every fresh connect / cluster switch
     tv_file = f"{args.output_base}/{job_name}/task_values.json"
-    bootstrap_3 = f"""
+    _bootstrap_snippets = [
+        "from aidp_compat import dbutils, displayHTML, sql, translate_path",
+        f"import os; os.makedirs('{args.output_base}', exist_ok=True)",
+        # Inject file-backed oidlUtils.parameters so taskValues persist across
+        # tasks and survive restarts. During normal AIDP workflow execution,
+        # oidlUtils.parameters stores values at the workflow engine level (in-memory).
+        # Our migration runs tasks outside the workflow engine, so we override with
+        # a disk-backed implementation that reads/writes a shared JSON file.
+        f"""
 import oidlUtils, json, os
 
 _TV_FILE = {json.dumps(tv_file)}
@@ -325,14 +360,29 @@ class _FileBackedParams:
         return default
 
 oidlUtils.parameters = _FileBackedParams()
-"""
-    await cluster.execute(bootstrap_3, timeout=30)
-    cluster.register_bootstrap(bootstrap_3)
+""",
+    ]
+
+    async def _connect_and_bootstrap(cluster_id: str):
+        """Connect to a cluster and run all bootstrap snippets."""
+        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        tprint(f"Connecting to cluster {cluster_id[:12]}...")
+        await ensure_cluster_running(cluster_id)
+        await ensure_aidp_compat_installed(cluster_id)
+        await cluster.connect(cluster_id=cluster_id, session_name=f"aidp_mig_{job_name}")
+        for snippet in _bootstrap_snippets:
+            await cluster.execute(snippet, timeout=30)
+            cluster.register_bootstrap(snippet)
+        await asyncio.sleep(2)
+        tprint(f"Cluster {cluster_id[:12]}... ready.")
+
+    if args.cluster:
+        # Explicit --cluster: connect immediately
+        await _connect_and_bootstrap(args.cluster)
+    else:
+        tprint("No --cluster specified — will connect per-task from manifest.")
 
     tprint(f"Task values file: {tv_file}")
-    # Brief pause — AIDP kernel can stall on rapid back-to-back requests
-    await asyncio.sleep(2)
-    tprint("Cluster ready.")
 
     session = cluster
 
@@ -340,7 +390,7 @@ oidlUtils.parameters = _FileBackedParams()
     tprint(f"\n{'='*60}")
     tprint(f"STARTING MIGRATION: {job_name}")
     tprint(f"{'='*60}")
-    tprint(f"Cluster: {args.cluster}")
+    tprint(f"Cluster: {args.cluster or '(per-task from manifest)'}")
     tprint(f"Output: {args.output_base}")
     tprint(f"Started: {datetime.now().isoformat()}")
 

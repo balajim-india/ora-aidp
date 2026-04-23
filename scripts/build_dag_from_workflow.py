@@ -87,7 +87,7 @@ def _get_region(lake_ocid):
 def extract_tasks_from_job(job_data):
     """Extract notebook tasks from job definition.
 
-    Returns list of dicts with: task_key, notebook_path, depends_on, parameters, timeout
+    Returns list of dicts with: task_key, notebook_path, depends_on, parameters, timeout, cluster_id
     Filters to NOTEBOOK_TASK type only.
     """
     tasks = []
@@ -101,9 +101,13 @@ def extract_tasks_from_job(job_data):
             print(f"  WARNING: Task {task.get('taskKey')} has no notebookPath, skipping")
             continue
 
+        # Per-task cluster from workflow definition (may be None)
+        task_cluster = task.get("cluster", {}).get("clusterKey") if isinstance(task.get("cluster"), dict) else None
+
         tasks.append({
             "task_key": task["taskKey"],
             "notebook_path": notebook_path,
+            "cluster_id": task_cluster,
             "depends_on": [d.get("taskKey", d) if isinstance(d, dict) else d
                            for d in task.get("dependsOn", [])],
             "parameters": task.get("parameters", []),
@@ -317,6 +321,9 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
             "timeout": task.get("timeout", 3600),
             "source": "aidp_workflow",
         }
+        # Per-task cluster from workflow definition
+        if task.get("cluster_id"):
+            task_entry["cluster_id"] = task["cluster_id"]
 
         if key in run_deps:
             task_entry["run_deps"] = run_deps[key]
@@ -342,7 +349,13 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
         if isinstance(p, dict):
             job_params[p.get("key", p.get("name", ""))] = p.get("value", "")
 
-    return {"jobs": [{
+    # Default cluster from jobClusters (first cluster if multiple)
+    job_clusters = job_data.get("jobClusters", [])
+    default_cluster = None
+    if job_clusters:
+        default_cluster = job_clusters[0].get("clusterKey")
+
+    job_entry = {
         "job_name": job_name,
         "job_id": job_data.get("key", 0),
         "root": strip_root,
@@ -352,7 +365,11 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
         "tasks": task_entries,
         "parameters": job_params,
         "execution_layers": layers,
-    }]}
+    }
+    if default_cluster:
+        job_entry["default_cluster"] = default_cluster
+
+    return {"jobs": [job_entry]}
 
 
 # ─── Main ───────────────────────────────────────────────────────────

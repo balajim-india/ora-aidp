@@ -99,6 +99,7 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
+ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); set via --only-tasks
 SKIP_MIGRATED = True  # skip notebooks already migrated (checked via migration registry)
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
@@ -251,7 +252,7 @@ from agent_migrate import (
     call_opus, call_fix, call_opus_with_tools,
     read_notebook as parse_notebook, _extract_code_from_response,
     _cell_history, _current_cell_notes, register_replay_fn, _summarize_cell_code,
-    set_current_task_key, set_job_manifest,
+    set_current_task_key, set_job_manifest, set_current_task_params,
     extract_pip_packages, _installed_packages, clear_installed_packages, get_installed_packages,
 )
 from context_tools import get_bucket_mapping_context
@@ -281,9 +282,11 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
         status = result.get("status", "error")
         output = format_outputs(result.get("outputs", []))
 
-        # Check for notebook.exit() — treat as successful early stop
+        # Check for notebook.exit() — treat as successful early stop.
+        # Only match the NotebookExit exception class, NOT function call strings
+        # like "dbutils.notebook.exit" which could appear in comments/logs in output.
         if status != "ok" and output:
-            _exit_pats = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+            _exit_pats = ["NotebookExit"]
             if any(p in output for p in _exit_pats):
                 if log_fn:
                     log_fn(f"  [replay] cell {entry['cell_idx']}: notebook.exit() called")
@@ -437,8 +440,20 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   Use the EXACT migrated path provided. Do NOT invent paths or guess.
 - dbutils.notebook.run() -> oidlUtils.notebook.run() (AIDP native equivalent)
 - dbutils.notebook.exit() -> oidlUtils.notebook.exit() (AIDP native equivalent)
+  CRITICAL: NEVER comment out or replace notebook.exit() with pass/print. notebook.exit() controls
+  execution flow — if disabled, all downstream cells execute in a code path that was supposed to be
+  unreachable, causing cascading failures that are expensive to debug. ALWAYS translate it.
 - dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
 - dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
+- oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
+  No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
+- COMMENTED-OUT CODE: Leave ALL commented-out code as-is. Do NOT uncomment, migrate, translate,
+  or call tools (suggest_oci_path, explore_path, etc.) on code inside comments:
+  Python: # line comments, triple-quoted strings (\"\"\"...\"\"\", '''...''')
+  Scala: // line comments, /* ... */ block comments
+  SQL: -- line comments
+  Commented-out s3:// paths, boto3 imports, dbutils calls are dead code from previous migrations.
+  Only migrate ACTIVE (uncommented) code. This saves significant time and money.
 - If a notebook path is NOT in the migrated dependency list, do NOT call it.
   Instead, use read_notebook_source tool to check what that notebook does,
   and inline the relevant logic or raise an error explaining the dependency is missing.
@@ -494,12 +509,22 @@ CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
 - All other paths (/FileStore/, /dbfs/, dbfs:/, /mnt/) are local DBFS paths — use translate_path()
   to convert to /Volumes/... as described above. Do NOT explore them in OCI object storage.
+- ALREADY-MIGRATED OCI PATHS: If code already contains oci:// paths (especially with migration comments
+  like "#Changed by oracle" or "// Changed by oracle"), these were set by a PREVIOUS migration run.
+  PRESERVE them exactly as-is. Do NOT call suggest_oci_path on existing oci:// paths.
+  Only call suggest_oci_path on s3:// or s3a:// paths that are in ACTIVE (uncommented) code.
+- COMMENT-AWARENESS: Only migrate paths in ACTIVE code. Ignore paths inside comments:
+  Python/PySpark: # line comments, triple-quoted strings (\"\"\"...\"\"\", '''...''')
+  Scala: // line comments, /* ... */ block comments
+  SQL: -- line comments
+  If the s3:// path is commented out and an oci:// path is already the active replacement, do NOT
+  re-map the oci:// path. The migration was already done.
 - S3 paths (s3://bucket/...) must be translated to OCI (oci://oci-bucket@namespace/...)
-- S3-to-OCI bucket naming: S3 bucket "xyz" → OCI bucket is typically "oci-xyz" or "xyz-oci"
-- Each OCI bucket has a specific namespace. Do NOT guess the namespace.
-  Use suggest_oci_path tool ONCE to get the correct OCI bucket name + namespace for any S3 path.
+- Use suggest_oci_path tool ONCE to get the correct OCI bucket name + namespace for any S3 path.
+  The suggest_oci_path result is authoritative — use it exactly as returned. Do NOT modify the
+  bucket name or namespace it returns.
 - OCI path format: oci://{oci_bucket}@{namespace}/{sub_path}
-- Known namespaces: bmhoofc0wv5e (workspace), bm5q8tugc2bl (data lake), bmowxc3o7dxz (NFS), bm3ajfgrgk6k (collections)
+- Do NOT guess namespaces. Each OCI bucket has one specific namespace from the mapping.
 - After mapping, validate the path exists using explore_path or run_on_cluster — data may not be migrated yet.
 - If a path is marked NOT FOUND with a suggested alternative that EXISTS, use the alternative
 - PATH NOT FOUND RULE: If the bucket exists but the sub-path does not, do NOT keep guessing other
@@ -518,10 +543,19 @@ CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
   in the catalog. Do not retry with name variations, different schemas, or partial names. Record the missing
   table with make_note and move on.
 
+KNOWN MIGRATION PATTERNS — fix these directly during migration, no investigation needed:
+- XGBoost gpu_hist: XGBoost 3.x removed 'gpu_hist'. Replace tree_method='gpu_hist' with
+  tree_method='hist', device='cuda' everywhere (dicts, function params, space definitions).
+- SparkTrials: Databricks-only. Replace SparkTrials(parallelism=N) with Trials().
+  Add "from hyperopt import Trials" if not already imported.
+- aidp_dbutils: Replace "from aidp_dbutils import _DBUtils" with
+  "from aidp_compat import dbutils, displayHTML, sql, translate_path".
+  Remove the companion "dbutils = _DBUtils(...)" line.
+
 Rules:
-- %pip install: Comment out original with "# AIDP: install via cluster libraries" comment,
-  BUT also run the install via subprocess so subsequent cells can use the library during migration testing:
-  import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+- %pip install: Comment out original with "# AIDP: installed via cluster libraries API" comment.
+  Do NOT run pip install via subprocess or run_on_cluster — packages are installed automatically
+  by the migration tool via the AIDP cluster libraries API.
 - Convert %sh to subprocess.run
 - Replace aidp_dbutils imports with: from aidp_compat import dbutils, displayHTML, sql, translate_path
 - display is available natively on AIDP — do NOT import it from aidp_compat
@@ -537,17 +571,18 @@ Examples:
   # spark.conf.set("spark.databricks.delta.optimizeWrite", "true")  # Oracle tool modification: Databricks-only config, commented out
   # from aidp_dbutils import _DBUtils  # Original
   from aidp_compat import dbutils, displayHTML, sql, translate_path  # Oracle tool modification: replaced Databricks dbutils
-  # df.toPandas()  # Original
-  df.limit(100000).toPandas()  # Oracle tool modification: added limit to prevent driver OOM
 This makes it easy to identify and review all migration changes in the output notebook.
 
 CRITICAL - MLFLOW:
-  AIDP may not have MLflow pre-installed. If a notebook uses MLflow:
-  1. Replace any version-pinned install (e.g. pip install mlflow==2.14.2) with: pip install mlflow
-     (no version pin — install latest available)
-  2. Add mlflow.set_tracking_uri() ONCE at the top of the first cell that uses MLflow:
+  AIDP may not have MLflow pre-installed. The migration tool auto-installs missing packages
+  via the cluster libraries API — do NOT run pip install yourself.
+  1. Comment out any pip install mlflow lines with "# AIDP: installed via cluster libraries API"
+  2. Add mlflow.set_tracking_uri() ONCE in the first cell that references mlflow in any way
+     (import mlflow, MlflowClient(), mlflow.start_run(), etc.). Databricks pre-imports mlflow
+     so notebooks may use it without an explicit import. If there is no `import mlflow`, add it:
        import mlflow
        mlflow.set_tracking_uri("https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in")
+     Do not repeat in later cells.
   3. Convert MLflow 2.x deprecated APIs to 3.x equivalents when they fail:
      - get_latest_versions(name, stages=['Production']) → get_model_version_by_alias(name, "production")
      - get_latest_versions(name, stages=['Staging']) → get_model_version_by_alias(name, "staging")
@@ -597,13 +632,6 @@ CRITICAL - MLFLOW:
 # sqlite3: connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
 # xgboost/lightgbm/catboost: add time.sleep(3) before model load
 # --- END FUSE WORKAROUNDS ---
-
-CRITICAL - toPandas() / collect() OOM PREVENTION:
-When code calls .toPandas() or .collect() on a DataFrame, add .limit(100000) BEFORE the call.
-Example: df.limit(100000).toPandas() instead of df.toPandas().
-The limit must be on the Spark DataFrame before conversion — otherwise the full dataset is pulled
-to driver memory and causes OOM. This is safe for migration validation; the production cluster
-will handle the full dataset.
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%%scala, %sql):
 %%scala and %sql cells are handled automatically — they are preserved as-is and will NOT be sent to you for migration.
@@ -685,8 +713,8 @@ IMPORTANT: Always keep original code as comments for reference, then add a print
 - navi-ppl.in / ds-internal-gateway HTTP calls (notifications/pings only):
   Comment out original code, add: print("AIDP: Skipped call to internal AWS endpoint: <url>")
   If the call FETCHES DATA: use run_on_cluster + explore_path to find that data in OCI first.
-- %pip install cells: Comment out original with "# AIDP: install via cluster libraries" comment.
-  Then run the install via run_on_cluster so the library is available for subsequent cells during migration testing.
+- %pip install cells: Comment out original with "# AIDP: installed via cluster libraries API" comment.
+  Do NOT run pip install via subprocess or run_on_cluster — the migration tool auto-installs packages.
 
 UNFIXABLE DATABRICKS INFRASTRUCTURE (stub on first attempt — do NOT retry):
 When a cell depends on Databricks-specific infrastructure that has NO AIDP equivalent,
@@ -725,13 +753,11 @@ CODE FIXES (direct replacements, no data loss):
 - datetime.now() / timedelta without import: Add from datetime import datetime, timedelta, date at cell top
 - spark_catalog.schema.table: Replace with schema.table (spark_catalog catalog does not exist on AIDP)
 - Table references: AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
-  If a table name is 2-part (schema.table), query it as default.schema.table.
-  Always preserve the full schema name — never strip schema prefixes from table names.
-  If a table appears in VERIFIED TABLES as EXISTS, trust it — do NOT re-check with
-  search_catalog or run_on_cluster. Use the table name exactly as verified.
-  If a table does NOT exist, do NOT spend more than 5 tool calls trying to find it.
-  After 5 attempts, use make_note to record the missing table and fail the cell — do NOT
-  try workarounds like reconstructing data from CSV files or alternative sources.
+  If a table name is 2-part (schema.table), try default.schema.table — that is the ONLY fix.
+  Tables match exactly or they don't exist — do NOT explore, search variations, or guess names.
+  If a table appears in VERIFIED TABLES as EXISTS, trust it — do NOT re-check.
+  If a table does NOT exist after the 3-part name fix, use make_note to record it and keep
+  original code. Do NOT try workarounds like CSV files or alternative sources.
 - DELETE FROM / UPDATE / MERGE statements: Keep code as-is — do NOT rewrite.
   These are customer logic and must be preserved exactly. Skip execution during migration
   (destructive operations can cause data loss). Validate syntax only.
@@ -778,25 +804,27 @@ for _k, _v in [
 AIDP_TOPANDAS_SAFETY = """\
 try:
     import pyspark.sql as _ps
-    _TOPANDAS_ROW_LIMIT = 500000
-    _TOPANDAS_MAX_CELLS = 100_000_000  # rows x cols — ~800MB at 8 bytes/cell, safe for 64GB driver
-    _original_toPandas = _ps.DataFrame.toPandas
-    def _safe_toPandas(self, *args, **kwargs):
-        try:
-            _ncols = len(self.columns)
-            _cnt = self.count()
-            _cells = _cnt * _ncols
-            if _cells > _TOPANDAS_MAX_CELLS:
-                _safe_rows = max(1000, _TOPANDAS_MAX_CELLS // max(_ncols, 1))
-                print(f"[AIDP] toPandas() on {_cnt:,} rows x {_ncols:,} cols ({_cells:,} cells) exceeds limit. Limiting to {_safe_rows:,} rows.")
-                return _original_toPandas(self.limit(_safe_rows), *args, **kwargs)
-            if _cnt > _TOPANDAS_ROW_LIMIT:
-                print(f"[AIDP] toPandas() on {_cnt:,} rows exceeds limit ({_TOPANDAS_ROW_LIMIT:,}). Auto-limiting to avoid OOM.")
-                return _original_toPandas(self.limit(_TOPANDAS_ROW_LIMIT), *args, **kwargs)
-        except Exception:
-            pass
-        return _original_toPandas(self, *args, **kwargs)
-    _ps.DataFrame.toPandas = _safe_toPandas
+    if not getattr(_ps.DataFrame, '_aidp_topandas_patched', False):
+        _TOPANDAS_ROW_LIMIT = 500000
+        _TOPANDAS_MAX_CELLS = 100_000_000  # rows x cols — ~800MB at 8 bytes/cell, safe for 64GB driver
+        _original_toPandas = _ps.DataFrame.toPandas
+        def _safe_toPandas(self, *args, **kwargs):
+            try:
+                _ncols = len(self.columns)
+                _cnt = self.count()
+                _cells = _cnt * _ncols
+                if _cells > _TOPANDAS_MAX_CELLS:
+                    _safe_rows = max(1000, _TOPANDAS_MAX_CELLS // max(_ncols, 1))
+                    print(f"[AIDP] toPandas() on {_cnt:,} rows x {_ncols:,} cols ({_cells:,} cells) exceeds limit. Limiting to {_safe_rows:,} rows.")
+                    return _original_toPandas(self.limit(_safe_rows), *args, **kwargs)
+                if _cnt > _TOPANDAS_ROW_LIMIT:
+                    print(f"[AIDP] toPandas() on {_cnt:,} rows exceeds limit ({_TOPANDAS_ROW_LIMIT:,}). Auto-limiting to avoid OOM.")
+                    return _original_toPandas(self.limit(_TOPANDAS_ROW_LIMIT), *args, **kwargs)
+            except Exception:
+                pass
+            return _original_toPandas(self, *args, **kwargs)
+        _ps.DataFrame.toPandas = _safe_toPandas
+        _ps.DataFrame._aidp_topandas_patched = True
 except Exception:
     pass
 """
@@ -1056,10 +1084,11 @@ print(src)
                 status = result.get("status", "error")
                 output = format_outputs(result.get("outputs", []))
 
-            # Check for notebook.exit() — treat as successful early stop
+            # Check for notebook.exit() — treat as successful early stop.
+            # Only match NotebookExit exception, not function call strings in comments/logs.
             _child_nb_exit = False
             if status != "ok" and output:
-                _exit_patterns = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+                _exit_patterns = ["NotebookExit"]
                 if any(p in output for p in _exit_patterns):
                     _child_nb_exit = True
             if _child_nb_exit:
@@ -1346,6 +1375,7 @@ async def process_notebook(
 
     tmpdir = tempfile.mkdtemp(prefix="aidp_job_")
     total_tokens = 0
+    _auto_installed_modules = set()  # track modules auto-installed to avoid retry loops
 
     try:
         # ── Download ──
@@ -1403,6 +1433,23 @@ async def process_notebook(
                 cells, session, cell_context, catalog_context, bucket_mapping_ctx, log_fn=log.log)
             analysis = "\n".join(render_cell_plan(p) for p in cell_plans if p["action"] != "skip_empty")
             log.log(f"Analysis complete: {len(cell_plans)} cell plans")
+
+        # ── Step 1b: Install missing Python packages upfront ──
+        if run_all and not DIRECT_EXECUTE:
+            all_imports = set()
+            for plan in cell_plans:
+                all_imports.update(plan.get("dependencies", []))
+            if all_imports:
+                try:
+                    from cluster_lifecycle import ensure_requirements_installed
+                    job_output_path = f"{OUTPUT_BASE}/{job_name}"
+                    installed = await ensure_requirements_installed(
+                        session.cluster_id, session, list(all_imports),
+                        job_output_path, timeout=600)
+                    if installed:
+                        log.log(f"Installed {len(installed)} missing packages: {', '.join(installed)}")
+                except Exception as e:
+                    log.log(f"Package install warning: {e}")
 
         # ── Step 2: Inject parameters + bootstrap (only if executing) ──
         if run_all:
@@ -1514,6 +1561,37 @@ async def process_notebook(
                 migrated_cells.append(cell)
                 continue
 
+            # ── Check if this is a %pip install cell — install via cluster libraries API ──
+            _pip_match = re.match(r'^\s*(?:%pip|!pip)\s+install\s+(.+)', stripped_source)
+            if _pip_match and run_all:
+                _pip_args = _pip_match.group(1).strip()
+                # Extract package names (skip flags like --quiet, -q, --upgrade, -U)
+                _pip_pkgs = [p for p in _pip_args.split()
+                             if not p.startswith("-") and not p.startswith("=")]
+                # Strip version pins (e.g. mlflow==2.14.2 → mlflow)
+                _pip_pkgs = [re.split(r'[>=<!\[]', p)[0] for p in _pip_pkgs if p]
+                if _pip_pkgs:
+                    log.log(f"Cell {i}/{total_cells}: %pip install — installing {', '.join(_pip_pkgs)} via cluster libraries API")
+                    for _pkg in _pip_pkgs:
+                        if _pkg not in _auto_installed_modules:
+                            _auto_installed_modules.add(_pkg)
+                            try:
+                                from cluster_lifecycle import install_missing_package
+                                job_output_path = f"{OUTPUT_BASE}/{job_name}"
+                                await install_missing_package(
+                                    session.cluster_id, session, _pkg,
+                                    job_output_path, timeout=600)
+                            except Exception as _e:
+                                log.log(f"  [auto-install] {_pkg} failed: {_e}")
+                # Comment out the original cell
+                commented_cell = copy.deepcopy(cell)
+                commented_cell["source"] = [f"# AIDP: installed via cluster libraries API\n# {stripped_source}\n"]
+                commented_cell["outputs"] = []
+                migrated_cells.append(commented_cell)
+                cells_ok += 1
+                cell_results.append({"cell": i, "status": "ok", "code": stripped_source[:120], "note": "%pip → cluster libraries API"})
+                continue
+
             # ── Check if this is a %run or dbutils/oidlUtils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
             # Check uncommented lines only — commented-out notebook.run() is dead code
@@ -1532,6 +1610,8 @@ async def process_notebook(
                 else:
                     run_path = run_line.split()[0]  # first token is the path
                 run_path = re.sub(r'\$\w+', '', run_path).strip()
+                # Strip any residual quotes (double-escaped paths in source)
+                run_path = run_path.strip('"').strip("'")
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
 
@@ -1557,6 +1637,9 @@ async def process_notebook(
                             break
 
                 child_path = migrated_run_path or run_path
+                # Ensure /Workspace prefix — cluster filesystem requires it
+                if not child_path.startswith("/Workspace/") and not child_path.startswith("/"):
+                    child_path = f"/Workspace/{child_path}"
                 # AIDP converts spaces to underscores in paths
                 child_path = child_path.replace(" ", "_")
 
@@ -1748,9 +1831,11 @@ if _p and 'dbutils' in dir():
                     log.log(f"  DEBUG status: {status}")
 
                 # ── Check for notebook.exit() — treat as successful early stop ──
+                # Only match NotebookExit exception, not function call strings
+                # like "dbutils.notebook.exit" which could appear in comments/logs.
                 _nb_exit = False
                 if status != "ok" and output:
-                    _exit_patterns = ["NotebookExit", "oidlUtils.notebook.exit", "dbutils.notebook.exit"]
+                    _exit_patterns = ["NotebookExit"]
                     if any(p in output for p in _exit_patterns):
                         _nb_exit = True
                 if _nb_exit:
@@ -1949,6 +2034,30 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     break
 
                 # ── Verification failed - fix with Opus ──
+
+                # Auto-install missing Python packages before handing to Opus (max 3 per notebook)
+                _MAX_AUTO_INSTALLS = 3
+                _mnf_match = re.search(r"No module named ['\"]?(\w+)['\"]?", output or "")
+                if _mnf_match and len(_auto_installed_modules) < _MAX_AUTO_INSTALLS:
+                    _missing_mod = _mnf_match.group(1)
+                    if _missing_mod not in _auto_installed_modules:
+                        _auto_installed_modules.add(_missing_mod)
+                        try:
+                            from cluster_lifecycle import install_missing_package
+                            job_output_path = f"{OUTPUT_BASE}/{job_name}"
+                            log.log(f"  [auto-install] Missing module '{_missing_mod}' — installing via cluster libraries API ({len(_auto_installed_modules)}/{_MAX_AUTO_INSTALLS})...")
+                            _installed = await install_missing_package(
+                                session.cluster_id, session, _missing_mod,
+                                job_output_path, timeout=600)
+                            if _installed:
+                                log.log(f"  [auto-install] {_missing_mod} installed — retrying cell")
+                                continue  # retry same attempt without incrementing
+                        except Exception as _install_err:
+                            log.log(f"  [auto-install] Failed: {_install_err}")
+                elif _mnf_match and len(_auto_installed_modules) >= _MAX_AUTO_INSTALLS:
+                    _missing_mod = _mnf_match.group(1)
+                    log.log(f"  [auto-install] Skipped '{_missing_mod}' — reached max auto-installs ({_MAX_AUTO_INSTALLS}). Add to cluster libraries manually.")
+
                 consecutive_failures += 1
                 issue_summary = "; ".join(verification_issues)
                 log.log(f"Cell {i}/{total_cells}: VERIFY FAIL (attempt {attempt+1}/{MAX_CELL_RETRIES}): {issue_summary[:300]}")
@@ -1984,6 +2093,27 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 
                 if DIRECT_EXECUTE:
                     # No AI fixing in direct-execute mode — just record the failure and move on
+                    break
+
+                # Early exit: if Opus confirmed table/data is missing via make_note,
+                # retrying won't help — the table won't appear between attempts.
+                _has_missing_data_note = any(
+                    "TABLE_BLOCKED" in n or "MISSING" in n.upper() or "does not exist" in n.lower()
+                    for n in _current_cell_notes
+                )
+                if _has_missing_data_note and attempt >= 1:
+                    log.log(f"Cell {i}/{total_cells}: table/data confirmed missing — skipping retries")
+                    cells_failed += 1
+                    cell_results.append({"cell": i, "status": "error", "code": current_code[:1000],
+                                         "output": (output or "")[:2000], "note": "missing data"})
+                    _cell_history.append({
+                        "index": len(_cell_history), "notebook_path": notebook_path,
+                        "cell_idx": i, "summary": f"FAILED: missing table/data",
+                        "final_code": current_code[:3000], "output_preview": (output or "")[:300],
+                        "status": "error", "is_child": False,
+                        "last_note": _current_cell_notes[-1] if _current_cell_notes else "",
+                    })
+                    _current_cell_notes.clear()
                     break
 
                 if attempt < MAX_CELL_RETRIES - 1:
@@ -2798,6 +2928,12 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                     task_results[task_key] = {"task": task_key, "status": "SKIPPED"}
                     continue
 
+            # --only-tasks: run only matching tasks
+            if ONLY_TASKS and not any(t in task_key for t in ONLY_TASKS):
+                tprint(f"  [--only-tasks] Skipping {task_key}")
+                task_results[task_key] = {"task": task_key, "status": "SKIPPED"}
+                continue
+
             task = tasks_by_key.get(task_key)
             if not task:
                 task_results[task_key] = {"task": task_key, "status": "MISSING_TASK"}
@@ -2805,6 +2941,34 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
 
             # Track current task for get_job_parameters tool
             set_current_task_key(task_key)
+
+            # ── Cluster switching: connect or switch if task needs a different cluster ──
+            task_cluster = (task.get("cluster_id")
+                            or job.get("default_cluster")
+                            or session.cluster_id)
+            if not task_cluster:
+                tprint(f"  ERROR {task_key}: no cluster_id in task/manifest and no --cluster default")
+                task_results[task_key] = {"task": task_key, "status": "ERROR",
+                                          "error": "No cluster_id available"}
+                continue
+            if session.cluster_id is None:
+                # First task, no cluster connected yet (--cluster not specified)
+                tprint(f"  Connecting to cluster {task_cluster[:12]}... for first task")
+                from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+                await ensure_cluster_running(task_cluster)
+                await ensure_aidp_compat_installed(task_cluster)
+                await session.connect(cluster_id=task_cluster,
+                                      session_name=f"aidp_mig_{job_name}_{task_key}")
+                for _bs in ["from aidp_compat import dbutils, displayHTML, sql, translate_path",
+                            f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)"]:
+                    await session.execute(_bs, timeout=30)
+                    session.register_bootstrap(_bs)
+                tprint(f"  Cluster {task_cluster[:12]}... ready.")
+            elif task_cluster != session.cluster_id:
+                tprint(f"  Switching cluster: {session.cluster_id[:12]}... -> {task_cluster[:12]}...")
+                await session.switch_cluster(task_cluster,
+                                             session_name=f"aidp_mig_{job_name}_{task_key}")
+                tprint(f"  Cluster {task_cluster[:12]}... ready.")
 
             nb_path = task.get("resolved_path", task.get("notebook_path", ""))
             if task.get("resolution_status") == "NOT_FOUND":
@@ -2832,9 +2996,10 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
                                           "missing_deps": missing_deps}
                 continue
 
-            # Merge task params with job params
-            merged_params = dict(parameters)
-            merged_params.update(task.get("base_parameters", {}))
+            # Merge task params with job params (job-level wins on conflict)
+            merged_params = dict(task.get("base_parameters", {}))
+            merged_params.update(parameters)
+            set_current_task_params(merged_params)
 
             # Check if already migrated — filesystem check then registry
             nb_norm_check = normalize_nb_path(nb_path)
@@ -3057,11 +3222,11 @@ with builtins.open('{pkg_path}', 'wb') as f:
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, SKIP_MIGRATED, DIRECT_EXECUTE
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, ONLY_TASKS, SKIP_MIGRATED, DIRECT_EXECUTE
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID (default: %(default)s)")
+    parser.add_argument("--cluster", default=None,
+                        help="AIDP cluster ID. If not specified, uses per-task cluster_id from manifest.")
     parser.add_argument("--jobs", help="Comma-separated job names to process (default: all)")
     parser.add_argument("--manifest", default=os.path.join(PROJECT_DIR, "reports", "job_manifest.json"))
     parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"),
@@ -3080,10 +3245,16 @@ async def main():
     parser.add_argument("--start-task", default="",
                         help="Skip all tasks before this task_key (substring match). "
                              "Useful for resuming a run that was interrupted mid-job.")
-    parser.add_argument("--skip-migrated", action="store_true", default=True,
-                        help="Skip notebooks already migrated (checked via migration registry). "
-                             "Works across jobs — if a notebook was migrated by any job, it is skipped. "
-                             "Enabled by default.")
+    parser.add_argument("--only-tasks", default="",
+                        help="Comma-separated task names to run (substring match on task_key). "
+                             "Only matching tasks are executed, all others are skipped. "
+                             "Example: --only-tasks '02_BaseData_UPI,05_UPI_Feature'")
+    _skip_grp = parser.add_mutually_exclusive_group()
+    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=True,
+                           help="Skip notebooks already migrated (default: enabled). "
+                                "Works across jobs — if a notebook was migrated by any job, it is skipped.")
+    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated",
+                           help="Force re-migration of all notebooks, even if already migrated.")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI analysis/migration and execute notebook cells as-is. "
                              "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")
@@ -3105,6 +3276,7 @@ async def main():
                          f"/actions/downloadFileMeta")
     _SIGNER = None  # reset so signer() picks up new OCI_PROFILE
     START_TASK = args.start_task.strip()
+    ONLY_TASKS = [t.strip() for t in args.only_tasks.split(",") if t.strip()] if args.only_tasks else []
     SKIP_MIGRATED = args.skip_migrated
     DIRECT_EXECUTE = args.direct_execute
     # Propagate into agent_migrate (separate module with its own copies)
@@ -3136,24 +3308,42 @@ async def main():
     tprint(f"Job Migration Orchestrator (serial)")
     tprint(f"{'='*60}")
     tprint(f"Jobs: {len(jobs)}")
-    tprint(f"Cluster: {args.cluster}")
+    tprint(f"Cluster: {args.cluster or '(per-task from manifest)'}")
     tprint(f"Output: {OUTPUT_BASE}")
     tprint(f"Started: {datetime.now().isoformat()}")
 
+    # Propagate AIDP config into cluster_lifecycle module
+    import cluster_lifecycle as _cl
+    _cl.AIDP_BASE = AIDP_BASE
+    _cl.DATALAKE_OCID = DATALAKE_OCID
+    _cl.WORKSPACE_ID = WORKSPACE_ID
+    _cl.OCI_PROFILE = OCI_PROFILE
+    _cl._SIGNER = None  # reset cached signer after profile change
+
     # Create singleton cluster session
     from cluster_session import cluster
-    _session_name = f"aidp_mig_{jobs[0]['job_name']}" if jobs else "aidp_mig_default"
-    await cluster.connect(cluster_id=args.cluster, session_name=_session_name)
 
-    bootstrap_1 = "from aidp_compat import dbutils, displayHTML, sql, translate_path"
-    await cluster.execute(bootstrap_1, timeout=30)
-    cluster.register_bootstrap(bootstrap_1)
+    # Define bootstrap snippets (replayed on every fresh connect / cluster switch)
+    _bootstrap_snippets = [
+        "from aidp_compat import dbutils, displayHTML, sql, translate_path",
+        f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)",
+    ]
 
-    bootstrap_2 = f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)"
-    await cluster.execute(bootstrap_2, timeout=30)
-    cluster.register_bootstrap(bootstrap_2)
+    async def _connect_and_bootstrap(cluster_id: str, job_name: str = "default"):
+        """Connect to a cluster and run bootstrap snippets."""
+        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        await ensure_cluster_running(cluster_id)
+        await ensure_aidp_compat_installed(cluster_id)
+        _session_name = f"aidp_mig_{job_name}"
+        await cluster.connect(cluster_id=cluster_id, session_name=_session_name)
+        for snippet in _bootstrap_snippets:
+            await cluster.execute(snippet, timeout=30)
+            cluster.register_bootstrap(snippet)
+        tprint(f"Session ready on cluster {cluster_id[:12]}...")
 
-    tprint("Session ready.")
+    if args.cluster:
+        # Explicit --cluster: connect immediately (original behavior)
+        await _connect_and_bootstrap(args.cluster, jobs[0]['job_name'] if jobs else "default")
 
     # 'session' is now the singleton - all functions that take 'session' use this
     session = cluster

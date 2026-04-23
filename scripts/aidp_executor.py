@@ -358,14 +358,37 @@ class AIDPSession:
                 "path": f"Workspace/{notebook_name}",
                 "cluster_id": self.cluster_id,
             })
-            print(f"[AIDP] POST {session_url}")
-            print(f"[AIDP] Request body: {body}")
-            resp = requests.post(session_url, data=body, auth=self.signer,
-                                 headers={"Content-Type": "application/json",
-                                          "Accept": "application/json"})
-            if not resp.ok:
-                print(f"[AIDP] Session create failed {resp.status_code}: {resp.text[:1000]}")
-            resp.raise_for_status()
+            print(f"[AIDP] POST {session_url}", flush=True)
+            print(f"[AIDP] Request body: {body}", flush=True)
+
+            # Retry session creation — after a cluster start, the execution context
+            # (dataflowdp) may need 30-90s to initialize even though lifecycleState
+            # is ACTIVE.  We retry up to 6 times with 15s backoff (~90s total).
+            max_create_retries = 6
+            for _create_attempt in range(max_create_retries):
+                resp = requests.post(session_url, data=body, auth=self.signer,
+                                     headers={"Content-Type": "application/json",
+                                              "Accept": "application/json"})
+                if resp.ok:
+                    break
+                err_text = resp.text[:1000]
+                print(f"[AIDP] Session create failed {resp.status_code}: {err_text}", flush=True)
+                # Retry on 400/404 when execution context isn't ready yet
+                if (resp.status_code in (400, 404)
+                        and _create_attempt < max_create_retries - 1
+                        and ("execution_context" in err_text.lower()
+                             or "NotAuthorizedOrNotFound" in err_text
+                             or "create_execution_context" in err_text)):
+                    wait = 15
+                    print(f"[AIDP] Cluster execution context not ready, "
+                          f"retrying in {wait}s ({_create_attempt + 1}/{max_create_retries})...",
+                          flush=True)
+                    await asyncio.sleep(wait)
+                else:
+                    resp.raise_for_status()
+            else:
+                # All retries exhausted
+                resp.raise_for_status()
             session_data = resp.json()
 
         self.session_id = session_data["id"]
@@ -757,6 +780,7 @@ class AIDPSession:
         self._pending.clear()
         self._outputs.clear()
 
+        await asyncio.sleep(1)
 
         # Reconnect to same kernel (same session_id, same kernel_id)
         request_id = str(uuid.uuid4())
@@ -809,17 +833,18 @@ class AIDPSession:
             except Exception:
                 pass
 
-        # Delete session via REST
-        # if self.session_id and self.signer:
-        #     try:
-        #         delete_url = (
-        #             f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
-        #             f"/workspaces/{self.workspace_id}/notebook/api/sessions/{self.session_id}"
-        #         )
-        #         requests.delete(delete_url, auth=self.signer)
-        #         print(f"[AIDP] Session {self.session_id} deleted")
-        #     except Exception as e:
-        #         print(f"[AIDP] Error deleting session: {e}")
+        # Delete session via REST — prevents orphaned kernels from accumulating
+        # on the cluster and consuming resources.
+        if self.session_id and self.signer:
+            try:
+                delete_url = (
+                    f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+                    f"/workspaces/{self.workspace_id}/notebook/api/sessions/{self.session_id}"
+                )
+                requests.delete(delete_url, auth=self.signer)
+                print(f"[AIDP] Session {self.session_id} deleted", flush=True)
+            except Exception as e:
+                print(f"[AIDP] Error deleting session: {e}", flush=True)
 
 
 # ─── High-level functions ─────────────────────────────────────────────

@@ -156,12 +156,15 @@ _current_cell_notes: list = []    # notes for the current cell being processed
 _replay_cell_fn = None            # registered from job_migrate.py (avoids circular import)
 _current_task_key: str = ""       # set by process_job() before each task
 _job_manifest: dict = {}          # set by job_migrate.py
+_current_task_params: dict = {}   # merged params (task + job override), set per task
 _current_compactor = None         # ContextCompactor for the active call_opus_with_tools call
 _compactor_history: list = []     # all compactors created this session (for cross-call file retrieval)
 
 # ─── Pip Install Tracking ────────────────────────────────────────────────────
 
 _installed_packages: set = set()  # package names installed via pip during migration, cleared per job
+_table_lookup_cache: dict = {}   # table name -> result, avoids repeated lookups within a run
+_path_explore_cache: dict = {}   # explored path -> result, avoids repeated explore_path calls
 
 # Regex patterns for detecting pip install commands
 _PIP_SHELL_RE = re.compile(
@@ -224,6 +227,8 @@ def _filter_pip_args(tokens: list) -> list:
 def clear_installed_packages():
     """Clear the set of tracked pip-installed packages. Called per job."""
     _installed_packages.clear()
+    _table_lookup_cache.clear()
+    _path_explore_cache.clear()
 
 
 def get_installed_packages() -> list:
@@ -246,6 +251,12 @@ def set_job_manifest(manifest: dict):
     """Set the job manifest for get_job_parameters tool."""
     global _job_manifest
     _job_manifest = manifest
+
+
+def set_current_task_params(params: dict):
+    """Set the merged parameters for the current task (called from process_job)."""
+    global _current_task_params
+    _current_task_params = dict(params) if params else {}
 
 
 async def _summarize_cell_code(code: str) -> str:
@@ -358,7 +369,14 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 8. **Migration Challenges**: Anything needing additional work beyond code changes
 9. **Migration Summary Table**: | Notebook | Status | Issues | Effort (Low/Medium/High/Very High) |
 
-Be EXHAUSTIVE. Check every cell, every import, every path, every API call."""
+COMMENT-AWARENESS: Only analyze ACTIVE (uncommented) code. Ignore patterns inside:
+- Python: # line comments, triple-quoted strings (\"\"\"...\"\"\", '''...''')
+- Scala: // line comments, /* ... */ block comments
+- SQL: -- line comments
+Commented-out code (e.g. "# import boto3", "# s3://old-bucket/data") is dead code from previous
+migrations or developer cleanup — do NOT flag it as incompatible or include it in your report.
+
+Be EXHAUSTIVE about ACTIVE code. Check every uncommented cell, import, path, and API call."""
 
 
 MIGRATION_PROMPT = """You are migrating a Databricks notebook to Oracle AIDP (Spark 3.5.0, Python 3.11).
@@ -392,6 +410,9 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - Mask sensitive tokens/passwords with placeholder comments
 - When you modify a line, comment out the original above it with "# Original", and tag the new line with "# Oracle tool modification:"
 - When you add a new line, tag it with "# Oracle tool modification:"
+- COMMENTED-OUT CODE: Do NOT migrate, modify, or translate code inside comments. Commented-out
+  s3:// paths, boto3 imports, dbutils calls, etc. are dead code — leave them as-is.
+  Only migrate ACTIVE (uncommented) code.
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
@@ -404,9 +425,16 @@ Key AIDP facts:
 - spark and sc are pre-initialized
 - /Workspace/ paths work for local file access
 - AIDP does not support spaces in paths — replace spaces with underscores in ALL /Workspace/ paths
+- dbutils.notebook.exit() -> oidlUtils.notebook.exit() — NEVER comment out or replace with pass
 - oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
 - Resource principal auth for OCI services
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
+- oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
+  No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
+- COMMENTED-OUT CODE: Leave ALL commented-out code as-is. Do NOT uncomment, translate, or fix
+  code inside comments (Python #, Scala //, /* */, SQL --, or triple-quoted strings).
+  Do NOT call suggest_oci_path or explore_path on paths inside comments.
+  Commented code is dead code from previous migrations — do NOT spend time on it.
 
 CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
@@ -433,9 +461,15 @@ CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
-- SEARCH_CATALOG IS DEFINITIVE: If search_catalog returns no results for a table, the table does NOT exist
-  in the catalog. Do not retry with name variations, different schemas, or partial names. Record the missing
-  table with make_note and move on.
+- SEARCH_CATALOG IS DEFINITIVE: If search_catalog returns no results, the table does NOT exist.
+  Do NOT retry with name variations, different schemas, partial names, or explore_path.
+  Tables match exactly or they don't exist. Record the missing table with make_note and move on.
+
+CRITICAL - ROOT CAUSE IN PREVIOUS CELL:
+If the error is caused by a PREVIOUS cell being incorrectly migrated (e.g. notebook.exit() was
+commented out or replaced with pass, causing downstream cells to execute in unreachable code paths),
+use fixup_cell to rewind to that cell and fix the root cause. Do NOT work around it in the current
+cell — that creates fragile patches and wastes fix attempts on cascading failures.
 
 CRITICAL - Do NOT:
 - Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
@@ -517,17 +551,19 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Replace spark_catalog.x.y with x.y throughout the cell
 - Table not found / AnalysisException on table lookup:
   AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
-  If a table name is 2-part (schema.table), query it as default.schema.table.
-  Always preserve the full schema name — never strip schema prefixes from table names.
-  If the table still does not exist after the 3-part name fix, do NOT spend more than 5 tool
-  calls searching for alternatives. Use make_note to record the missing table and fail the cell.
+  If a table name is 2-part (schema.table), try default.schema.table — that is the ONLY fix.
+  Do NOT explore, search, or guess alternative table names. Tables match exactly or they don't exist.
+  If the 3-part name also fails, use make_note to record the missing table and keep original code.
+- ModuleNotFoundError / No module named:
+  Do NOT run pip install via run_on_cluster — the cluster has no direct internet access (DNS fails).
+  Missing packages are auto-installed via the AIDP cluster libraries API by the migration tool.
+  If a module is still missing after auto-install, use make_note to record it and keep original code.
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
   Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
 - toPandas() OOM / driver memory exceeded on toPandas() / collect():
-  Add .limit(100000) BEFORE .toPandas() — e.g. df.limit(100000).toPandas(). The limit must be applied
-  on the Spark DataFrame before conversion to Pandas, otherwise the full dataset is pulled to driver memory.
-  This is safe for migration validation — the full dataset will be processed on the production cluster.
+  Do NOT modify the original code. A runtime safety patch auto-limits large DataFrames during
+  migration execution. If OOM still occurs, use make_note to record it and move on.
 - ConnectTimeout / ConnectionError on navi-ppl.in or ds-internal-gateway:
   Comment out original code (keep as reference), then:
   If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")
@@ -544,7 +580,24 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   client.get_latest_versions(name, stages=['Staging']) → client.get_model_version_by_alias(name, "staging")
 - ModuleNotFoundError: No module named 'mlflow':
   MLflow may not be pre-installed. Install with: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "mlflow"])
-  Do NOT pin a specific version."""
+  Do NOT pin a specific version.
+- XGBoost 'gpu_hist' / Invalid Input 'gpu_hist':
+  XGBoost 3.x removed 'gpu_hist'. Fix immediately — no investigation needed:
+  Replace tree_method='gpu_hist' with tree_method='hist', device='cuda' everywhere in the cell.
+  If GPU is not available on the cluster, use tree_method='hist' without device='cuda' (CPU fallback).
+  If the cell defines a function, fix inside the function. If gpu_hist is in a dict/space, fix the dict.
+  Use fixup_cell if gpu_hist appears in an earlier cell's function definition.
+- SparkTrials / NameError: name 'SparkTrials' is not defined:
+  SparkTrials is Databricks-only (distributed hyperopt). Fix immediately — no investigation needed:
+  Replace SparkTrials(parallelism=N) with Trials(). Add "from hyperopt import Trials" if not imported.
+  This runs hyperopt serially on the driver instead of distributed across Spark workers.
+- aidp_dbutils / ModuleNotFoundError: No module named 'aidp_dbutils':
+  Replace "from aidp_dbutils import _DBUtils" with "from aidp_compat import dbutils, displayHTML, sql, translate_path".
+  Remove the companion "dbutils = _DBUtils(...)" line — aidp_compat provides dbutils directly.
+
+INVESTIGATION LIMIT: Do NOT spend more than 3 run_on_cluster calls investigating the same error.
+If the error is in the KNOWN AIDP ERROR PATTERNS above, fix it directly on the first attempt — zero investigation needed.
+After 3 investigation rounds, you MUST submit a fix or use make_note. Do not keep inspecting."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -603,7 +656,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "search_catalog",
-        "description": "Check if a table exists in the AIDP catalog by exact name. Pass the exact table name (e.g. 'schema.table' or just 'table'). Returns EXISTS or NOT FOUND. IMPORTANT: The result is definitive — if NOT FOUND, the table does NOT exist. Do NOT retry with variations, partial names, or alternative schemas. Record the missing table with make_note and move on.",
+        "description": "Check if a table exists in the AIDP catalog by exact name. Pass the exact table name (e.g. 'schema.table'). Returns EXISTS or NOT FOUND. Result is DEFINITIVE — if NOT FOUND, the table does NOT exist. The ONLY alternative to try is 3-part name (default.schema.table). Do NOT retry with name variations, partial names, or explore_path. Record missing table with make_note.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -635,7 +688,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "describe_table",
-        "description": "Get the schema (columns, types) of a Spark table or view. Use this to understand what columns are available in a table before writing code that references specific column names.",
+        "description": "Get the schema (columns, types) of a Spark table or view. Only call on actual Spark table names (schema.table or default.schema.table), NOT Python module names. If the table was not found by search_catalog, do NOT call describe_table on it.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -946,31 +999,22 @@ print(json.dumps(sources))
     return _json.dumps(matches, indent=2)
 
 
-async def _handle_get_job_parameters(task_key: str, log_fn=None) -> str:
-    """Get job-level parameters from the manifest for a task."""
+async def _handle_get_job_parameters(log_fn=None) -> str:
+    """Return the merged parameters for the current task.
+
+    Parameters are pre-merged by process_job(): task-level base_parameters
+    first, then job-level parameters override (job wins on conflict).
+    """
     def _log(msg):
         if log_fn: log_fn(msg)
 
     import json as _json
 
-    manifest = _job_manifest if _job_manifest else {}
+    _log(f"get_job_parameters: task={_current_task_key!r}, params={bool(_current_task_params)}")
 
-    effective_key = task_key or _current_task_key
-    _log(f"get_job_parameters: task_key={effective_key!r}")
-
-    tasks = manifest.get("tasks", [])
-    for task in tasks:
-        if task.get("task_key") == effective_key:
-            # Merge both sources: notebook_task.base_parameters (common) and
-            # top-level parameters (job-level override). Neither may be present.
-            params = {}
-            params.update(task.get("notebook_task", {}).get("base_parameters", {}))
-            params.update(task.get("parameters", {}))
-            return _json.dumps(params, indent=2) if params else f"No parameters found for task {effective_key!r}"
-
-    # List available task keys
-    keys = [t.get("task_key", "") for t in tasks]
-    return f"Task key {effective_key!r} not found. Available keys: {keys[:20]}"
+    if _current_task_params:
+        return _json.dumps(_current_task_params, indent=2)
+    return "No job parameters found for the current task."
 
 
 def _handle_get_tool_output(filename: str, log_fn=None) -> str:
@@ -1036,14 +1080,35 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
     If session is provided, can run cluster-based tools (async)."""
     from context_tools import explore_oci_path, suggest_oci_path, search_catalog
 
+    _SKIP_MODULES = {
+        "os", "sys", "json", "re", "io", "math", "time", "datetime",
+        "collections", "functools", "itertools", "typing", "pathlib",
+        "hashlib", "base64", "copy", "csv", "logging", "traceback",
+        "subprocess", "tempfile", "shutil", "glob", "urllib", "http",
+        "concurrent", "threading", "multiprocessing", "abc",
+        "dataclasses", "enum", "struct", "pickle", "gzip", "zipfile",
+        "contextlib", "pyspark", "numpy", "pandas", "scipy", "sklearn",
+        "matplotlib", "seaborn", "plotly", "optuna", "xgboost",
+        "lightgbm", "tensorflow", "torch", "keras", "pil", "cv2",
+        "requests", "boto3", "botocore", "oci", "delta", "pytz",
+        "dateutil", "aidp_compat", "oidlutils", "pprint", "operator",
+        "decimal", "fractions", "warnings", "inspect", "ast", "textwrap",
+        "string", "random", "secrets", "uuid", "socket", "ssl",
+        "email", "html", "xml", "ctypes", "np", "pd", "spark",
+    }
+
     if tool_name == "submit_code":
         # This is handled specially in call_opus_with_tools - should not reach here
         return "Code submitted"
 
     if tool_name == "explore_path":
         path = tool_input.get("path", "")
+        if path in _path_explore_cache:
+            return _path_explore_cache[path] + "\n(cached — already explored this path)"
         if session:
-            return await explore_oci_path(session, path)
+            result = await explore_oci_path(session, path)
+            _path_explore_cache[path] = result
+            return result
         else:
             return f"No cluster session available. Path: {path}"
 
@@ -1057,7 +1122,36 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "search_catalog":
         query = tool_input.get("query", "")
-        return search_catalog(query)
+        _q_first = query.split(".")[0].lower()
+        if _q_first in _SKIP_MODULES:
+            return f"'{query}' is a Python module, not a table. Skip."
+        # Normalize cache key: lowercase + strip default. prefix — so
+        # "dream_pipeline.FOO", "default.dream_pipeline.foo", "dream_pipeline.foo"
+        # all hit the same cache entry.
+        _cache_key = query.lower().strip()
+        if _cache_key.startswith("default."):
+            _cache_key = _cache_key[len("default."):]
+        # Check run-level cache first — avoid repeated lookups for the same table
+        if _cache_key in _table_lookup_cache:
+            return _table_lookup_cache[_cache_key] + " (cached — already searched, do NOT retry)"
+        result = search_catalog(query)
+        # If offline catalog unavailable, try live cluster check
+        if "No catalog available" in result and session:
+            try:
+                run = getattr(session, 'run_stateless', session.execute)
+                _check_code = (
+                    f"try:\n"
+                    f"    cols = spark.sql('DESCRIBE TABLE {query}').collect()\n"
+                    f"    print(f'Table EXISTS: {query} ({{len(cols)}} cols)')\n"
+                    f"except Exception as e:\n"
+                    f"    print(f'Table NOT FOUND: {query}')\n"
+                )
+                live_result = await run(_check_code, timeout=60)
+                result = _extract_output(live_result)
+            except Exception:
+                result = f"Table NOT FOUND: '{query}' — catalog unavailable, cluster check failed"
+        _table_lookup_cache[_cache_key] = result
+        return result
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
@@ -1085,6 +1179,16 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "describe_table":
         table_name = tool_input.get("table_name", "")
+        _first_part = table_name.split(".")[0].lower()
+        if _first_part in _SKIP_MODULES:
+            return f"'{table_name}' is a Python module, not a Spark table. Skip."
+        # Don't DESCRIBE a table we already know is missing
+        _desc_key = table_name.lower().strip()
+        if _desc_key.startswith("default."):
+            _desc_key = _desc_key[len("default."):]
+        _cached = _table_lookup_cache.get(_desc_key)
+        if _cached and "NOT FOUND" in _cached:
+            return f"'{table_name}' was already confirmed NOT FOUND. Do not retry."
         if session:
             try:
                 run = getattr(session, 'run_stateless', session.execute)
@@ -1099,6 +1203,9 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "list_schemas_and_tables":
         schema = tool_input.get("schema", "")
+        _schema_cache_key = f"_schema_:{schema.lower()}"
+        if _schema_cache_key in _table_lookup_cache:
+            return _table_lookup_cache[_schema_cache_key] + " (cached — already listed, do NOT retry)"
         if session:
             try:
                 run = getattr(session, 'run_stateless', session.execute)
@@ -1110,7 +1217,9 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
                     result = await run(
                         "for s in spark.sql('SHOW SCHEMAS').collect()[:50]: print(f'{s[0]}')",
                         timeout=60)
-                return _extract_output(result)
+                _output = _extract_output(result)
+                _table_lookup_cache[_schema_cache_key] = _output
+                return _output
             except Exception as e:
                 return f"Error listing: {str(e)[:300]}"
         else:
@@ -1303,8 +1412,7 @@ print('patched')
         return await _handle_scan_sensitive_info(notebook_path, session, log_fn)
 
     elif tool_name == "get_job_parameters":
-        task_key = tool_input.get("task_key", "")
-        return await _handle_get_job_parameters(task_key, log_fn)
+        return await _handle_get_job_parameters(log_fn)
 
     elif tool_name == "get_tool_output":
         filename = tool_input.get("filename", "")

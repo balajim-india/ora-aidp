@@ -517,10 +517,18 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
 
     if "oci://" in s3_or_oci_path:
         # oci://bucket@namespace/sub/path
+        # If the bucket already exists in the index with matching namespace,
+        # return as-is — it's already a valid OCI path from a previous migration.
         m = re.match(r'oci://([^@]+)@([^/]+)(/.*)?', s3_or_oci_path)
         if m:
-            bucket_name = m.group(1)
+            existing_bucket = m.group(1)
+            existing_ns = m.group(2)
             sub_path = m.group(3) or "/"
+            if _BUCKET_NS_INDEX and existing_bucket in _BUCKET_NS_INDEX:
+                if _BUCKET_NS_INDEX[existing_bucket] == existing_ns:
+                    # Exact match — path is already correct
+                    return [s3_or_oci_path]
+            bucket_name = existing_bucket
     elif "s3://" in s3_or_oci_path or "s3a://" in s3_or_oci_path:
         # s3://bucket/sub/path
         m = re.match(r's3a?://([^/]+)(/.*)?', s3_or_oci_path)

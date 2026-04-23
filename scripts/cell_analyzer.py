@@ -98,7 +98,7 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"%run\b", "action": "Will be inlined by migration engine"},
     {"pattern": r"%pip\b", "action": "Convert to subprocess.check_call"},
     {"pattern": r"%sh\b", "action": "Convert to subprocess.run"},
-    {"pattern": r"aidp_dbutils|_DBUtils|oidlUtils", "action": "Replace with from aidp_compat import dbutils"},
+    {"pattern": r"aidp_dbutils|_DBUtils", "action": "Replace with from aidp_compat import dbutils"},
     {"pattern": r"spark\.databricks\.", "action": "Comment out (Databricks-specific config)"},
     # dbfs:/ URI format (Databricks colon notation)
     {"pattern": r"dbfs:/", "action": "Translate dbfs:/path → /Volumes/default/default/dbfs/path using translate_path() from aidp_compat"},
@@ -486,6 +486,33 @@ def detect_double_read_risks(all_sources: List[str]) -> Dict[int, List[dict]]:
     return dict(risks)
 
 
+def _strip_comments(source: str) -> str:
+    """Strip comments from source for active-code-only pattern matching.
+
+    Handles Python (#), Scala (// and /* */), SQL (--), and Python
+    triple-quoted strings used as block comments. Used so that pattern
+    detection only flags active code — commented-out s3:// paths, boto3
+    imports, etc. are dead code and should not trigger tool calls or
+    migration actions.
+    """
+    # Phase 1: Remove triple-quoted string contents (Python docstrings/block comments)
+    result = re.sub(r'"""[\s\S]*?"""', '""""""', source)
+    result = re.sub(r"'''[\s\S]*?'''", "''''''", result)
+
+    # Phase 2: Remove /* ... */ block comments (Scala/Java)
+    result = re.sub(r'/\*[\s\S]*?\*/', '', result)
+
+    # Phase 3: Remove full-line comments (Python #, Scala //, SQL --)
+    lines = []
+    for line in result.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('#') or stripped.startswith('//') or stripped.startswith('--'):
+            continue
+        lines.append(line)
+
+    return '\n'.join(lines)
+
+
 def analyze_cell_static(cell_index: int, cell_source: str,
                         all_cells: List[str], prior_plans: List[dict]) -> dict:
     """Static analysis of a single cell - no API calls needed.
@@ -523,52 +550,79 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         plan["changes_needed"].append(f"Inline %run target: {run_path}")
         return plan
 
-    # Check uncommented lines only — commented-out notebook.run() is dead code
-    _active_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
-    _active_source = "\n".join(_active_lines)
-    if "dbutils.notebook.run(" in _active_source or "notebook.run(" in _active_source:
+    # Strip comments for pattern matching — only analyze active code.
+    # Avoids wasting tool calls/tokens on commented-out s3:// paths, boto3, etc.
+    active_source = _strip_comments(source)
+
+    if "dbutils.notebook.run(" in active_source or "notebook.run(" in active_source:
         plan["action"] = "inline_run"
         plan["is_run_cell"] = True
-        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', _active_source)
+        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', active_source)
         if m:
             plan["changes_needed"].append(f"Inline notebook.run target: {m.group(1)}")
         return plan
 
-    # Extract storage paths
+    # Extract storage paths (active code only)
     for pattern in [
         r'oci://[\w\-\.]+@[\w]+/[\w\-\./]*',
         r's3[a]?://[\w\-\.]+/[\w\-\./]*',
         r'dbfs:/[\w\-\./]+',
         r'/mnt/[\w\-\./]+',
     ]:
-        for match in re.findall(pattern, source):
+        for match in re.findall(pattern, active_source):
             plan["storage_paths"].append(match)
 
-    # Extract table references
+    # Extract table references (active code only)
+    # Strip import lines first — "from X.Y import Z" triggers the SQL FROM regex
+    _non_import_source = "\n".join(
+        ln for ln in active_source.splitlines()
+        if not ln.strip().startswith(("import ", "from "))
+    )
+    _PYTHON_MODULES = {
+        "os", "sys", "json", "re", "io", "math", "time", "datetime", "collections",
+        "functools", "itertools", "typing", "pathlib", "hashlib", "base64", "copy",
+        "csv", "logging", "traceback", "subprocess", "tempfile", "shutil", "glob",
+        "urllib", "http", "concurrent", "threading", "multiprocessing", "abc",
+        "dataclasses", "enum", "struct", "pickle", "gzip", "zipfile", "contextlib",
+        "spark", "pyspark", "dbutils", "np", "pd", "numpy", "pandas", "scipy",
+        "sklearn", "matplotlib", "seaborn", "plotly", "optuna", "xgboost",
+        "lightgbm", "tensorflow", "torch", "keras", "PIL", "cv2", "requests",
+        "boto3", "botocore", "oci", "self", "delta", "pytz", "dateutil",
+        "aidp_compat", "oidlUtils", "pprint", "operator", "decimal", "fractions",
+        "warnings", "inspect", "ast", "textwrap", "string", "random", "secrets",
+        "uuid", "socket", "ssl", "email", "html", "xml", "ctypes",
+    }
+    # Patterns return 2-part or 3-part dotted names; we normalise to schema.table
     for pattern in [
-        r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\s+(\w+\.\w+)',
-        r'spark\.(?:sql|table|read\.table)\s*\(\s*[\'"](\w+\.\w+)',
+        r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\s+(\w+\.\w+(?:\.\w+)?)',
+        r'spark\.(?:sql|table|read\.table)\s*\(\s*[\'"](\w+\.\w+(?:\.\w+)?)',
     ]:
-        for match in re.findall(pattern, source, re.IGNORECASE):
-            # Filter out Python module refs
-            if match.split(".")[0] not in ("os", "sys", "json", "re", "spark", "dbutils", "np", "pd", "self", "optuna"):
-                plan["table_refs"].append(match)
+        # Use import-stripped source for SQL keyword regex, original for spark.table
+        src = _non_import_source if "FROM|JOIN" in pattern else active_source
+        for match in re.findall(pattern, src, re.IGNORECASE):
+            parts = match.split(".")
+            if parts[0].lower() in _PYTHON_MODULES:
+                continue
+            # 3-part name (catalog.schema.table) → keep schema.table only
+            if len(parts) == 3:
+                match = f"{parts[1]}.{parts[2]}"
+            plan["table_refs"].append(match)
 
-    # Populate dependencies (imports used in this cell)
-    plan["dependencies"] = extract_imports(source)
+    # Populate dependencies (from active code only)
+    plan["dependencies"] = extract_imports(active_source)
 
-    # Detect FUSE risks from explicit write/read patterns
+    # Detect FUSE risks from explicit write/read patterns (active code only)
     for fuse in FUSE_PATTERNS:
-        if re.search(fuse["pattern"], source):
+        if re.search(fuse["pattern"], active_source):
             risk = {"name": fuse["name"], "fix": fuse["fix"]}
             # Check followup pattern (e.g., write then read in same cell)
-            if "followup" in fuse and re.search(fuse["followup"], source):
+            if "followup" in fuse and re.search(fuse["followup"], active_source):
                 risk["severity"] = "LOW"
             else:
                 risk["severity"] = "LOW"
             plan["fuse_risks"].append(risk)
 
-    # Detect FUSE risks from risky package imports
+    # Detect FUSE risks from risky package imports (active code only)
     seen_risky_pkgs: set[str] = set()
     for imp in plan["dependencies"]:
         pkg_key = _FUSE_IMPORT_INDEX.get(imp)
@@ -577,7 +631,7 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         seen_risky_pkgs.add(pkg_key)
         pkg_info = FUSE_RISKY_PACKAGES[pkg_key]
         # Only flag if at least one risky call pattern is present in this cell
-        matched = any(re.search(pat, source) for pat in pkg_info.get("patterns", []))
+        matched = any(re.search(pat, active_source) for pat in pkg_info.get("patterns", []))
         if matched:
             plan["fuse_risks"].append({
                 "type": "risky_package",
@@ -588,20 +642,20 @@ def analyze_cell_static(cell_index: int, cell_source: str,
             })
             # Informational only — do not add to changes_needed (FUSE issues resolved)
 
-    # Detect Databricks patterns
+    # Detect Databricks patterns (active code only)
     for db_pat in DATABRICKS_PATTERNS:
-        if re.search(db_pat["pattern"], source, re.IGNORECASE):
+        if re.search(db_pat["pattern"], active_source, re.IGNORECASE):
             plan["databricks_patterns"].append(db_pat["action"])
             if "Skip" in db_pat["action"]:
                 plan["action"] = "skip_notification"
             elif db_pat["action"] not in plan["changes_needed"]:
                 plan["changes_needed"].append(db_pat["action"])
 
-    # Detect additional risk patterns (AIDP-specific: DELETE DML, boto3, spark_catalog, etc.)
+    # Detect additional risk patterns (active code only)
     if "risks" not in plan:
         plan["risks"] = []
     for risk_pat in RISK_PATTERNS:
-        if re.search(risk_pat["pattern"], source, re.IGNORECASE | re.MULTILINE):
+        if re.search(risk_pat["pattern"], active_source, re.IGNORECASE | re.MULTILINE):
             plan["risks"].append({
                 "type": risk_pat["name"],
                 "severity": risk_pat["severity"],
