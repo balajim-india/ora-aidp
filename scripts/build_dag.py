@@ -168,6 +168,7 @@ print(json.dumps(deps))
 
 def _normalize_ws_path(path):
     """Normalize workspace paths: ensure /Workspace/ prefix, .ipynb suffix, resolve '..' segments."""
+    path = path.rstrip("/")
     if not path.endswith(".ipynb"):
         path += ".ipynb"
     if path.startswith("/Workspace/"):
@@ -512,7 +513,8 @@ async def main():
         args.root = os.path.dirname(args.root)
 
     session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-                          cluster_id=args.cluster, oci_profile=args.oci_profile)
+                          cluster_id=args.cluster, oci_profile=args.oci_profile,
+                          session_name=f"dag_{args.job_name or 'build'}")
     await session.connect()
 
     if _single_notebook:

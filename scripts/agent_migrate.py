@@ -291,7 +291,7 @@ def _format_history_context() -> str:
     ]
     for e in entries:
         child_tag = "[child] " if e.get("is_child") else ""
-        nb = os.path.basename(e["notebook_path"])
+        nb = e["notebook_path"]
         note_tag = f" | note: {e['last_note'][:60]}" if e.get("last_note") else ""
         lines.append(
             f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
@@ -558,6 +558,10 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Do NOT run pip install via run_on_cluster — the cluster has no direct internet access (DNS fails).
   Missing packages are auto-installed via the AIDP cluster libraries API by the migration tool.
   If a module is still missing after auto-install, use make_note to record it and keep original code.
+- NEVER run recursive filesystem scans via run_on_cluster:
+  No glob.glob(..., recursive=True) on /Workspace or /aidp — FUSE mounts, hangs forever.
+  No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
+  Use read_notebook_source or explore_path for targeted lookups instead.
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
   Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
@@ -597,7 +601,13 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 
 INVESTIGATION LIMIT: Do NOT spend more than 3 run_on_cluster calls investigating the same error.
 If the error is in the KNOWN AIDP ERROR PATTERNS above, fix it directly on the first attempt — zero investigation needed.
-After 3 investigation rounds, you MUST submit a fix or use make_note. Do not keep inspecting."""
+After 3 investigation rounds, you MUST submit a fix or use make_note. Do not keep inspecting.
+
+NEVER run recursive filesystem scans on the cluster:
+- No glob.glob(..., recursive=True) on /Workspace or /aidp — these are FUSE mounts and will hang forever.
+- No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
+- If you need a notebook path, use read_notebook_source with the known path. If it fails, check the cell history
+  or use explore_path on the specific directory — do NOT scan the entire workspace."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -1155,6 +1165,16 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
+        # Block recursive filesystem scans — these hang indefinitely on FUSE-mounted
+        # /Workspace and /aidp. Opus falls back to these when read_notebook_source fails.
+        import re as _re_scan
+        if _re_scan.search(r'glob\.glob\s*\([^)]*recursive\s*=\s*True', code) and \
+           _re_scan.search(r'["\']/(Workspace|aidp)', code):
+            return ("BLOCKED: Recursive glob on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+                    "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
+        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp))', code):
+            return ("BLOCKED: os.walk on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+                    "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
         # Track any pip install commands
         for pkg in extract_pip_packages(code):
             _installed_packages.add(pkg)
@@ -1306,7 +1326,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         lines = [f"Cell history (indices {from_idx}-{from_idx+len(slice_)-1} of {n} total):"]
         for e in slice_:
             child_tag = "[child] " if e.get("is_child") else ""
-            nb = os.path.basename(e["notebook_path"])
+            nb = e["notebook_path"]
             lines.append(
                 f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
                 f"{e['summary'][:120]} | out: {e['output_preview'][:80]}"
@@ -1497,7 +1517,7 @@ def _extract_output(result: dict) -> str:
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 128000, max_tool_rounds: int = 60,
+                                max_tokens: int = 128000, max_tool_rounds: int = 20,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.6 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
@@ -1681,9 +1701,11 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     if tool_results:
         messages.append({"role": "user", "content": tool_results})
 
+    # Ensure max_tokens > thinking.budget_tokens (API requirement)
+    _final_max = max(max_tokens, 16000)
     final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
         model="claude-opus-4-6",
-        max_tokens=max_tokens,
+        max_tokens=_final_max,
         timeout=600,
         system=system,
         messages=messages,
@@ -1698,12 +1720,16 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
 
 
 async def call_fix(code: str, error: str, context: List[str], attempt: int,
-                   extra_context: str = "", session=None, log_fn=None) -> str:
+                   extra_context: str = "", session=None, log_fn=None,
+                   notebook_path: str = "") -> str:
     """Call Claude Opus 4.6 to fix a cell. Uses full 1M context window.
     If session is provided, enables tool use for path exploration on cluster."""
     import asyncio
     # Send ALL previously executed code - we have 1M tokens
     ctx = ""
+    if notebook_path:
+        ctx += f"\n\nSource notebook path: {notebook_path}\n"
+        ctx += f"(Use this path with read_notebook_source if you need to check the original cell content.)\n"
     if extra_context:
         ctx += f"\n\n{extra_context}\n"
     if context:
@@ -1733,7 +1759,23 @@ The code field must contain ONLY valid executable Python."""
     if session:
         # Tool-enabled path: call_opus_with_tools extracts code via submit_code,
         # so the returned string is already clean Python — no further processing needed.
-        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, log_fn=log_fn)
+        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, max_tool_rounds=25, log_fn=log_fn)
+        # Safety check: if tool rounds exhausted, Opus may return prose instead of code.
+        # Detect this and try to extract code, or fall back to original code.
+        if resp and not resp.strip().startswith(("#", "import ", "from ", "def ", "class ",
+                                                  "if ", "for ", "while ", "try:", "with ",
+                                                  "spark.", "print(", "display(", "dbutils.",
+                                                  "oidlUtils.", "result", "return")):
+            # Looks like prose, not code — try extracting code from it
+            extracted = _extract_code_from_response(resp)
+            if extracted and extracted != resp:
+                if log_fn:
+                    log_fn("  [fix] Forced answer was prose — extracted code from response")
+                return extracted
+            # Still prose — return original code unchanged so it doesn't execute garbage
+            if log_fn:
+                log_fn(f"  [fix] WARNING: Forced answer is prose, not code — keeping original code")
+            return code  # return the ORIGINAL code, not the prose
         return resp
     else:
         loop = asyncio.get_event_loop()

@@ -314,7 +314,7 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
             "notebook_path": path,
             "depends_on": task["depends_on"],
             "base_parameters": {p.get("key", p.get("name", "")): p.get("value", "")
-                                for p in task.get("parameters", [])
+                                for p in (task.get("parameters") or [])
                                 if isinstance(p, dict)},
             "resolved_path": path.replace("/Workspace/", "", 1) if path.startswith("/Workspace/") else path,
             "resolution_status": "workflow",
@@ -421,7 +421,7 @@ async def main():
     # ── Step 3: Connect to cluster and validate all notebooks exist ──
     print(f"\nConnecting to cluster {args.cluster}...")
     session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-                          cluster_id=args.cluster, oci_profile=args.oci_profile)
+                          cluster_id=args.cluster, oci_profile=args.oci_profile, session_name=job_data.get("job_key"))
     await session.connect()
 
     print("Validating notebook paths...")

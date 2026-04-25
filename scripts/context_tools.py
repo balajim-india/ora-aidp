@@ -237,10 +237,14 @@ print(json.dumps(catalog))
 def extract_notebook_dependencies(source: str) -> List[str]:
     """Extract %run and dbutils.notebook.run paths from source."""
     deps = []
-    # %run magic
-    for match in re.findall(r'%run\s+(/[^\s$]+)', source):
+    # %run magic (absolute and relative paths)
+    for match in re.findall(r'%run\s+([^\s$]+)', source):
         clean = re.sub(r'\$\w+', '', match).strip()
-        deps.append(clean)
+        # Strip surrounding quotes
+        if clean and clean[0] in ('"', "'") and clean[-1] == clean[0]:
+            clean = clean[1:-1]
+        if clean:
+            deps.append(clean)
     # dbutils.notebook.run
     for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
         deps.append(match)
@@ -377,10 +381,10 @@ def _normalize_bucket_name(name: str) -> str:
 
 
 def _load_bucket_ns_json() -> Dict[str, List[Dict[str, str]]]:
-    """Load oci_bucket_namespace.json and build mapping in the same format
+    """Load oci_bucket_tenancy_mapping.json and build mapping in the same format
     as the CSV loader: {bucket_name: [{oci_bucket, oci_namespace}]}.
     Each OCI bucket maps to itself so suggest_oci_path can find it."""
-    json_path = os.path.join(PROJECT_DIR, "reports", "oci_bucket_namespace.json")
+    json_path = os.path.join(PROJECT_DIR, "reports", "oci_bucket_tenancy_mapping.json")
     if not os.path.exists(json_path):
         return {}
     with open(json_path) as f:
@@ -446,7 +450,7 @@ def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]
     if csv_path is None:
         csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
     if not os.path.exists(csv_path):
-        # Fallback: build mapping from oci_bucket_namespace.json
+        # Fallback: build mapping from oci_bucket_tenancy_mapping.json
         _BUCKET_MAPPING = _load_bucket_ns_json()
         return _BUCKET_MAPPING
 

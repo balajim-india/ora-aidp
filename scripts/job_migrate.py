@@ -319,7 +319,8 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                 current_code = await call_fix(
                     current_code, _compact_output_for_llm(output) or "error",
                     [], attempt + 1,
-                    extra_context=rewind_ctx, session=session, log_fn=log_fn
+                    extra_context=rewind_ctx, session=session, log_fn=log_fn,
+                    notebook_path=entry.get("notebook_path", "")
                 )
             except Exception:
                 break
@@ -694,11 +695,40 @@ DATA SOURCE REPLACEMENTS (must produce equivalent data):
 - get_glue_table_s3_location(db, tbl): Use spark.sql(f"DESCRIBE FORMATTED {db}.{tbl}").collect()
   to extract the Location field. Or: from aidp_compat import get_glue_table_s3_location (drop-in shim).
   First use describe_table tool to verify the table exists in the AIDP catalog.
-- boto3.client('s3').get_object(Bucket=b, Key=k): Use suggest_oci_path to find OCI equivalent,
-  then read via spark.read or oci.object_storage. Or: from aidp_compat import read_s3_object.
-  Use explore_path to verify the data exists before committing to a path.
+- boto3.client('s3') — ONLY when code uses boto3/botocore directly for S3 object access
+  (get_object, put_object, list_objects, download_file, upload_file, etc.).
+  Do NOT convert if the S3 path is accessed via Spark (spark.read), pandas, or other libraries
+  that can use oci:// paths directly — for those, just change the path to oci://.
+
+  AWS S3 is NOT accessible from AIDP — no AWS credentials. Convert direct boto3 S3 calls to
+  OCI SDK with API key auth. The OCI bucket name = 'oci-' + S3 bucket name,
+  namespace = 'bmhoofc0wv5e'. Use suggest_oci_path to confirm.
+
+  Setup (once per notebook):
+    import oci, os
+    _config_path = '/Workspace/testing/param/ai_notebook_migration/config'
+    if not os.path.exists(_config_path):
+        _config_path = '/Workspace/dbc/config'
+    _oci_config = oci.config.from_file(file_location=_config_path)
+    _os_client = oci.object_storage.ObjectStorageClient(_oci_config)
+
+  READ pattern (boto3 get_object → OCI get_object):
+    response = _os_client.get_object('bmhoofc0wv5e', f'oci-{bucket_name}', s3_key)
+    content = response.data.content.decode('utf-8')
+
+  WRITE pattern (boto3 put_object → OCI put_object):
+    _os_client.put_object('bmhoofc0wv5e', f'oci-{bucket_name}', s3_key, data)
+
+  LIST pattern (boto3 list_objects_v2 → OCI list_objects):
+    resp = _os_client.list_objects('bmhoofc0wv5e', f'oci-{bucket_name}', prefix=prefix)
+    objects = resp.data.objects  # list of ObjectSummary
+
+  IMPORTANT: When a function wraps boto3 (e.g. read_data_from_s3, dump_data_in_s3), rewrite the
+  ENTIRE function body — do not just change the caller. The function itself must use OCI SDK.
+  Also replace boto3/botocore imports with oci imports.
 - boto3.client('glue').get_table(...): Use spark.sql('DESCRIBE FORMATTED db.table') or describe_table tool.
-- s3a:// paths in spark.read: Use suggest_oci_path to translate to oci://bucket@namespace/key.
+- s3a:// or s3:// paths in spark.read/spark.write: Use suggest_oci_path to translate to oci://bucket@namespace/key.
+  These do NOT need OCI SDK — Spark can read/write oci:// paths natively.
 - spark.read.format("org.apache.spark.sql.cassandra"): Use explore_path/describe_table to check
   if data was pre-exported to OCI or a Spark table. If found, read from there. If NOT found, raise
   RuntimeError("AIDP: Cassandra source not migrated — data at <source> not found in OCI catalog").
@@ -975,7 +1005,14 @@ print(src)
         run_path_to_inline = None
 
         if stripped.startswith("%run"):
-            run_path_to_inline = stripped[4:].strip().split()[0]
+            _run_line = stripped[4:].strip()
+            # Handle quoted paths (e.g. %run "/path/with spaces/Utils")
+            if _run_line.startswith('"') or _run_line.startswith("'"):
+                _q = _run_line[0]
+                _end = _run_line.find(_q, 1)
+                run_path_to_inline = _run_line[1:_end] if _end > 0 else _run_line[1:].rstrip(_q)
+            else:
+                run_path_to_inline = _run_line.split()[0]
         else:
             # Check uncommented lines only — commented-out notebook.run() is dead code
             _active = "\n".join(l.strip() for l in stripped.splitlines() if l.strip() and not l.strip().startswith("#"))
@@ -1001,11 +1038,18 @@ print(src)
             if not run_path_to_inline.startswith("/"):
                 child_dir = os.path.dirname(child_path)
                 run_path_to_inline = os.path.normpath(os.path.join(child_dir, run_path_to_inline))
-            # Look up migrated path
+            # Look up migrated path (with space/underscore variants)
             resolved = None
+            _rp_variants = {run_path_to_inline, run_path_to_inline.replace(" ", "_"), run_path_to_inline.replace("_", " ")}
             for orig, mig in dep_path_map.items():
-                if mig and (orig == run_path_to_inline or run_path_to_inline.endswith(orig) or orig.endswith(run_path_to_inline.lstrip("/"))):
-                    resolved = mig
+                if not mig:
+                    continue
+                for _rpv in _rp_variants:
+                    # Exact match or suffix match anchored at directory boundary
+                    if orig == _rpv or _rpv.endswith("/" + orig) or orig.endswith("/" + _rpv.lstrip("/")):
+                        resolved = mig
+                        break
+                if resolved:
                     break
             # Also check if the path itself is already a migrated path
             if not resolved and run_path_to_inline.startswith("/Workspace/sid-rao-oracle/"):
@@ -1143,7 +1187,8 @@ print(src)
                     fix_context = f"{bucket_ctx}\n\n{catalog_context[:3000]}\n\nChild notebook: {child_path}\nThis cell runs in the PARENT notebook's namespace - all parent variables are available.{fix_history}"
                     prev_code = exec_code
                     current_code = await call_fix(exec_code, _compact_output_for_llm(output), [], attempt + 1,
-                                                  extra_context=fix_context, session=session, log_fn=log.log)
+                                                  extra_context=fix_context, session=session, log_fn=log.log,
+                                                  notebook_path=child_path)
                     # Record what changed
                     if current_code != prev_code:
                         # Generate a brief diff description
@@ -1630,12 +1675,19 @@ async def process_notebook(
                         if not mig:
                             continue
                         for rp_variant in run_path_variants:
-                            if orig == rp_variant or rp_variant.endswith(orig) or orig.endswith(rp_variant.lstrip("/")):
+                            # Exact match or suffix match anchored at directory boundary
+                            if orig == rp_variant or rp_variant.endswith("/" + orig) or orig.endswith("/" + rp_variant.lstrip("/")):
                                 migrated_run_path = mig
                                 break
                         if migrated_run_path:
                             break
 
+                # Fall back: construct migrated path under MIGRATED_BASE (same as notebook.run fallback)
+                if not migrated_run_path:
+                    nb_norm = normalize_nb_path(run_path)
+                    if not nb_norm.endswith(".ipynb"):
+                        nb_norm += ".ipynb"
+                    migrated_run_path = f"{MIGRATED_BASE}/{nb_norm}"
                 child_path = migrated_run_path or run_path
                 # Ensure /Workspace prefix — cluster filesystem requires it
                 if not child_path.startswith("/Workspace/") and not child_path.startswith("/"):
@@ -1734,7 +1786,8 @@ if _p and 'dbutils' in dir():
                         if not mig:
                             continue
                         for rp_variant in run_path_variants:
-                            if orig == rp_variant or rp_variant.endswith(orig) or orig.endswith(rp_variant.lstrip("/")):
+                            # Exact match or suffix match anchored at directory boundary
+                            if orig == rp_variant or rp_variant.endswith("/" + orig) or orig.endswith("/" + rp_variant.lstrip("/")):
                                 migrated_run_path = mig
                                 break
                         if migrated_run_path:
@@ -1888,7 +1941,23 @@ if _p and 'dbutils' in dir():
                         except:
                             pass
 
-                    # Check 3: Fetch Spark logs for silent errors
+                    # Check 3a: OCI permission / infrastructure errors in output (unfixable by Opus)
+                    _oci_fatal_patterns = [
+                        "NotAuthorizedOrNotFound",
+                        "User does not have required privileges",
+                        "BucketNotFound",
+                        "GeneratePar operation in LakeSharing",
+                        "404, NotAuthorizedOrNotFound",
+                    ]
+                    for _ofp in _oci_fatal_patterns:
+                        if _ofp in (output or ""):
+                            verification_issues.append(
+                                f"OCI PERMISSION ERROR (unfixable): '{_ofp}' — "
+                                f"cluster lacks access to the target bucket/path. "
+                                f"Fix IAM/bucket policies, do NOT retry with Opus.")
+                            break
+
+                    # Check 3b: Fetch Spark logs for silent errors
                     spark_errors = fetch_recent_spark_errors(session.cluster_id, minutes_back=1)
                     if spark_errors and "BucketNotFound" in spark_errors:
                         verification_issues.append(f"Spark log error: {spark_errors[:300]}")
@@ -1907,6 +1976,11 @@ You have tools to verify paths and data availability. If the error involves a mi
 use explore_path or suggest_oci_path to check if the data exists elsewhere (different namespace).
 Use run_on_cluster to test fixes before recommending them.
 
+AIDP CONTEXT:
+- oidlUtils is a NATIVE AIDP module, pre-loaded in every kernel. Do NOT flag oidlUtils.notebook.exit(),
+  oidlUtils.notebook.run(), or oidlUtils.parameters.* as wrong — these are the correct AIDP equivalents
+  of dbutils.notebook.exit(), dbutils.notebook.run(), and dbutils.jobs.taskValues.
+
 IMPORTANT - these are NOT issues (reply PASS):
 - Spark warnings like "spark.sql.shuffle.partitions should be int, but was auto"
 - Deprecation warnings, FutureWarnings, UserWarnings
@@ -1915,6 +1989,7 @@ IMPORTANT - these are NOT issues (reply PASS):
 - Different timestamps, dates, or row counts (data may have changed between Databricks and AIDP)
 - Missing original output to compare against
 - Data count differences when the data exists but has different volume on AIDP
+- "Compute cluster is not running" — transient infrastructure error, not a code bug
 
 These ARE issues (reply ISSUE with FIX suggestion):
 - Python exceptions (NameError, TypeError, FileNotFoundError, etc.)
@@ -1932,7 +2007,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                                                         # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
                             # Full catalog: f"...Catalog (available tables):\n{catalog_context}"
                             f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{_compact_output_for_llm(output)}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
-                            session=session, max_tokens=4000, log_fn=log.log
+                            session=session, max_tokens=4000, max_tool_rounds=10, log_fn=log.log
                         )
                         total_tokens += eval_usage["input"] + eval_usage["output"]
                         eval_line = eval_resp.strip().split("\n")[0]
@@ -2095,6 +2170,23 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     # No AI fixing in direct-execute mode — just record the failure and move on
                     break
 
+                # Early exit: OCI permission errors are unfixable by Opus — skip retries immediately
+                _has_oci_perm_error = any("OCI PERMISSION ERROR" in v for v in verification_issues)
+                if _has_oci_perm_error:
+                    log.log(f"Cell {i}/{total_cells}: OCI permission error — cannot be fixed by migration tool. Check cluster IAM/bucket policies.")
+                    cells_failed += 1
+                    cell_results.append({"cell": i, "status": "error", "code": current_code[:1000],
+                                         "output": (output or "")[:2000], "note": "OCI permission error"})
+                    _cell_history.append({
+                        "index": len(_cell_history), "notebook_path": notebook_path,
+                        "cell_idx": i, "summary": "FAILED: OCI permission error (unfixable)",
+                        "final_code": current_code[:3000], "output_preview": (output or "")[:300],
+                        "status": "error", "is_child": False,
+                        "last_note": issue_summary[:500],
+                    })
+                    _current_cell_notes.clear()
+                    break
+
                 # Early exit: if Opus confirmed table/data is missing via make_note,
                 # retrying won't help — the table won't appear between attempts.
                 _has_missing_data_note = any(
@@ -2132,7 +2224,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         eval_fix = locals().get('eval_fix_suggestion', '')
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
-                        current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log)
+                        current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
                         total_tokens += 500
                     except:
                         break
@@ -2214,6 +2306,8 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                 continue
 
             test_report += f"\n### Cell {ci} - {st.upper()}\n"
+            if cr.get("note"):
+                test_report += f"\n> **Note:** {cr['note']}\n"
             if cr.get("fixed"):
                 test_report += f"*Auto-fixed on attempt {cr.get('attempts')}*\n"
             if cr.get("code"):
@@ -2405,6 +2499,7 @@ with builtins.open('{remote_target}', 'ab') as f:
             "total_cells": total_cells, "code_cells": code_cells,
             "tokens": total_tokens, "job_should_stop": job_should_stop,
             "monitor_decisions": monitor_decisions,
+            "cell_results": [cr for cr in cell_results if cr.get("note")],
         }
 
     finally:
@@ -2613,9 +2708,11 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
         source = "\n".join(l for l in raw_source.splitlines()
                            if l.strip() and not l.strip().startswith("#"))
 
-        # %run /path $param1 $param2
-        for match in re.finditer(r'%run\s+(/[^\n]+)', source):
+        # %run /path $param1 $param2  (also matches relative: %run ../foo, %run ./foo)
+        for match in re.finditer(r'%run\s+([^\n]+)', source):
             run_line = match.group(1).strip()
+            if not run_line:
+                continue
             # Handle quoted paths (e.g. %run "/path/with spaces/Utils")
             if run_line.startswith('"') or run_line.startswith("'"):
                 q = run_line[0]
@@ -2689,6 +2786,13 @@ async def ensure_migrated(
         normalized += ".ipynb"
     indent = "  " * depth
 
+    # download_path: strip /Workspace/ only, keep JOB_ROOT (API needs full workspace-relative path)
+    download_path = notebook_path.lstrip("/")
+    if download_path.startswith("Workspace/"):
+        download_path = download_path[len("Workspace/"):]
+    if not download_path.endswith(".ipynb"):
+        download_path += ".ipynb"
+
     # The migrated path is where the notebook will be saved
     migrated_path = f"{MIGRATED_BASE}/{normalized}"
 
@@ -2739,21 +2843,29 @@ else:
     tprint(f"{indent}[dep] Migrating dependency: {normalized}")
 
     # Download (no lock needed - uses AIDP REST API, not cluster session)
-    content = download_notebook(normalized)
+    # Use download_path (full workspace-relative) not normalized (JOB_ROOT stripped)
+    content = download_notebook(download_path)
     if not content:
-        tprint(f"{indent}[dep] CANNOT DOWNLOAD: {normalized}")
+        tprint(f"{indent}[dep] CANNOT DOWNLOAD: {normalized} (tried: {download_path})")
         _migration_cache[normalized] = None
         return None
 
     # Scan for sub-dependencies
     sub_deps = scan_for_run_deps(content)
-    if sub_deps:
-        tprint(f"{indent}[dep] {normalized} has {len(sub_deps)} sub-deps: {[d[0] for d in sub_deps]}")
+    # Resolve relative paths against this notebook's directory
+    nb_dir = os.path.dirname(notebook_path) or os.path.dirname(normalized)
+    resolved_sub_deps = []
+    for dep_path, dep_params in sub_deps:
+        if not dep_path.startswith("/"):
+            dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
+        resolved_sub_deps.append((dep_path, dep_params))
+    if resolved_sub_deps:
+        tprint(f"{indent}[dep] {normalized} has {len(resolved_sub_deps)} sub-deps: {[d[0] for d in resolved_sub_deps]}")
 
     # Deduplicate sub-deps
     seen = set()
     unique_sub_deps = []
-    for dep_path, dep_params in sub_deps:
+    for dep_path, dep_params in resolved_sub_deps:
         if dep_path not in seen:
             seen.add(dep_path)
             unique_sub_deps.append((dep_path, dep_params))
@@ -2769,7 +2881,7 @@ else:
         async with _dep_semaphore:
             dep_normalized = normalize_nb_path(dep_path)
             return dep_path, dep_normalized, await ensure_migrated(
-                dep_normalized, session, depth + 1, job_name)
+                dep_path, session, depth + 1, job_name)
 
     if len(unique_sub_deps) > 3:  # Parallel safe: callers use singleton, not session refs
         # Parallel: first batch-check which deps already exist (one cluster call),
@@ -2838,7 +2950,7 @@ else:
         for dep_path, dep_params in unique_sub_deps:
             dep_normalized = normalize_nb_path(dep_path)
             migrated_dep = await ensure_migrated(
-                dep_normalized, session, depth + 1, job_name)
+                dep_path, session, depth + 1, job_name)
             if migrated_dep:
                 dep_path_map[dep_path] = migrated_dep
                 dep_path_map[dep_normalized] = migrated_dep
@@ -2849,8 +2961,11 @@ else:
 
     # Now migrate this notebook - deps are code-only (no execution)
     # They'll be executed in the parent's namespace via oidlUtils.notebook.run()
+    # Pass download_path (full workspace-relative) so process_notebook can
+    # download via the AIDP API.  normalized has JOB_ROOT stripped which the
+    # downloadFileMeta endpoint doesn't recognise.
     result = await process_notebook(
-        normalized, session, job_name, f"dep_{os.path.basename(normalized)}",
+        download_path, session, job_name, f"dep_{os.path.basename(normalized)}",
         parameters={}, run_all=False, session_pool=None,
         dep_path_map=dep_path_map,
     )
@@ -2874,6 +2989,19 @@ def _collect_missing_run_deps(deps_list: list) -> list:
         if rd.get("location") == "external" and rd.get("exists") is False:
             result.append(rd["path"])
         result.extend(_collect_missing_run_deps(rd.get("nested_deps", [])))
+    return result
+
+
+def _flatten_manifest_run_deps(deps_list: list) -> list:
+    """Recursively flatten manifest run_deps into a list of paths (depth-first).
+    Includes nested deps so the full dependency tree is migrated."""
+    result = []
+    for rd in deps_list:
+        path = rd.get("path")
+        if path and rd.get("exists") is not False:
+            # Depth-first: migrate nested deps before the parent
+            result.extend(_flatten_manifest_run_deps(rd.get("nested_deps", [])))
+            result.append(path)
     return result
 
 
@@ -3047,10 +3175,17 @@ else:
             dep_path_map = {}
             if nb_content:
                 run_deps = scan_for_run_deps(nb_content)
+                # Resolve relative paths against the notebook's directory
+                nb_dir = os.path.dirname(nb_path)
+                resolved_deps = []
+                for dep_path, dep_params in run_deps:
+                    if not dep_path.startswith("/"):
+                        dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
+                    resolved_deps.append((dep_path, dep_params))
                 # Deduplicate
                 seen = set()
                 unique_deps = []
-                for dep_path, dep_params in run_deps:
+                for dep_path, dep_params in resolved_deps:
                     if dep_path not in seen:
                         seen.add(dep_path)
                         unique_deps.append((dep_path, dep_params))
@@ -3071,6 +3206,33 @@ else:
                     tprint(f"  [{task_key}] Dep migration complete: {len(dep_path_map)} paths mapped")
                 else:
                     tprint(f"  [{task_key}] No %run dependencies")
+
+            # Use manifest run_deps to fill gaps — migrate any deps that scan_for_run_deps missed
+            manifest_deps = _flatten_manifest_run_deps(task.get("run_deps", []))
+            manifest_extra = 0
+            for mdep_path in manifest_deps:
+                # Normalize for comparison against what scan already found
+                mdep_norm = normalize_nb_path(mdep_path)
+                already_mapped = any(
+                    mdep_path == k or mdep_norm == k or
+                    mdep_path == v or mdep_norm == normalize_nb_path(v or "")
+                    for k, v in dep_path_map.items()
+                )
+                if not already_mapped:
+                    tprint(f"  [{task_key}] Manifest dep not found by scan — migrating: {mdep_path}")
+                    migrated = await ensure_migrated(
+                        mdep_path, session, depth=1, job_name=job_name)
+                    if migrated:
+                        dep_path_map[mdep_path] = migrated
+                        dep_norm = normalize_nb_path(mdep_path)
+                        dep_path_map[dep_norm] = migrated
+                        if mdep_path.endswith(".ipynb"):
+                            dep_path_map[mdep_path[:-6]] = migrated
+                        if not mdep_path.startswith("/Workspace/"):
+                            dep_path_map[f"/Workspace/{dep_norm}"] = migrated
+                        manifest_extra += 1
+            if manifest_extra:
+                tprint(f"  [{task_key}] Manifest filled {manifest_extra} deps missed by scan")
 
             # Enrich dep_path_map with corrected paths from manifest (e.g. space <-> underscore)
             for rd in task.get("run_deps", []):
@@ -3121,6 +3283,7 @@ else:
     job_report += "## Task Results\n\n"
     job_report += "| Task | Status | OK | Failed | Fixed |\n|------|--------|-----|--------|-------|\n"
 
+    failed_notes = []  # collect error notes for summary
     for task in job["tasks"]:
         tk = task["task_key"]
         r = task_results.get(tk, {})
@@ -3129,6 +3292,16 @@ else:
         fail = r.get("failed", "-")
         fix = r.get("fixed", "-")
         job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} |\n"
+        # Collect per-cell failure notes for this task
+        for cr in r.get("cell_results", []):
+            if cr.get("note") and cr.get("status") == "error":
+                failed_notes.append(f"- **{tk}** cell {cr['cell']}: {cr['note']}")
+
+    # Errors & warnings section (surfaces notes that would otherwise be silent)
+    if failed_notes:
+        job_report += "\n## Errors & Warnings\n\n"
+        job_report += "The following cells failed with actionable notes:\n\n"
+        job_report += "\n".join(failed_notes) + "\n"
 
     # Append required packages section
     packages = get_installed_packages()

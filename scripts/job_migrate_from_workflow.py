@@ -214,7 +214,8 @@ async def main():
         tprint(f"\nConnecting to cluster {_val_cluster[:12]}... for validation...")
         val_session = AIDPSession(
             lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-            cluster_id=_val_cluster, oci_profile=args.oci_profile)
+            cluster_id=_val_cluster, oci_profile=args.oci_profile,
+            session_name=f"val_{job_name}")
         await val_session.connect()
 
         # Validate task notebooks exist

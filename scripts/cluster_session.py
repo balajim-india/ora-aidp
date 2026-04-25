@@ -153,7 +153,7 @@ class ClusterSession:
 
         # Start stateless pool (3 concurrent sessions)
         pool_prefix = kwargs.get("session_name", "aidp_pool").replace("aidp_mig_", "aidp_pool_")
-        self._pool = StatelessPool(cluster_id=cluster_id, size=3, session_prefix=pool_prefix)
+        self._pool = StatelessPool(cluster_id=cluster_id, size=1, session_prefix=pool_prefix)
         await self._pool.start()
 
         # Start async recycle task (replaces threading.Thread)
