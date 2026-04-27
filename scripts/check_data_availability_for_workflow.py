@@ -723,9 +723,9 @@ for mod in missing_py:
     top = mod.split(".")[0]
     # Map common import names to pip package names
     pip_name = {{"sklearn": "scikit-learn", "cv2": "opencv-python",
-                "PIL": "Pillow", "yaml": "pyyaml", "attr": "attrs",
+                "pil": "Pillow", "yaml": "pyyaml", "attr": "attrs",
                 "dateutil": "python-dateutil", "bs4": "beautifulsoup4",
-                "Crypto": "pycryptodome"}}.get(top, top)
+                "crypto": "pycryptodome"}}.get(top.lower(), top)
     try:
         r = subprocess.run(["pip", "install", "--quiet", pip_name],
                            capture_output=True, text=True, timeout=120)

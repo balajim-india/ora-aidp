@@ -205,28 +205,43 @@ def fallback_upload_to_ocs(local_files: list, output_dir: str,
     return all_ok
 
 
-def download_notebook(path: str) -> Optional[bytes]:
-    """Download a notebook from AIDP workspace."""
+def download_notebook(path: str, max_retries: int = 3) -> Optional[bytes]:
+    """Download a notebook from AIDP workspace with retry + backoff."""
     for attempt_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
-        try:
-            headers = {"Content-Type": "application/json", "path": attempt_path, "type": "NOTEBOOK"}
-            print(f"[download] POST {DOWNLOAD_META_URL} path={attempt_path!r}")
-            resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="",
-                                      timeout=30)
-            print(f"[download] downloadFileMeta status={resp.status_code} body={resp.text[:300]!r}")
-            if resp.status_code != 200:
+        for retry in range(max_retries):
+            try:
+                headers = {"Content-Type": "application/json", "path": attempt_path, "type": "NOTEBOOK"}
+                print(f"[download] POST {DOWNLOAD_META_URL} path={attempt_path!r} (attempt {retry+1}/{max_retries})")
+                resp = http_requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="",
+                                          timeout=60)
+                print(f"[download] downloadFileMeta status={resp.status_code} body={resp.text[:300]!r}")
+                if resp.status_code == 429:
+                    wait = min(10 * (retry + 1), 30)
+                    print(f"[download] rate limited (429), waiting {wait}s before retry")
+                    time.sleep(wait)
+                    continue
+                if resp.status_code != 200:
+                    break  # not retryable, try next path variant
+                par_url = resp.json().get("parUrl")
+                if not par_url:
+                    print(f"[download] no parUrl in response")
+                    break
+                resp = http_requests.get(par_url, timeout=60)
+                print(f"[download] PAR GET status={resp.status_code} content_len={len(resp.content)}")
+                if resp.status_code == 429:
+                    wait = min(10 * (retry + 1), 30)
+                    print(f"[download] PAR rate limited (429), waiting {wait}s before retry")
+                    time.sleep(wait)
+                    continue
+                if resp.status_code == 200 and len(resp.content) > 10:
+                    return resp.content
+            except Exception as e:
+                print(f"[download] exception for path={attempt_path!r} (attempt {retry+1}/{max_retries}): {e}")
+                if retry < max_retries - 1:
+                    wait = min(5 * (retry + 1), 15)
+                    print(f"[download] retrying in {wait}s...")
+                    time.sleep(wait)
                 continue
-            par_url = resp.json().get("parUrl")
-            if not par_url:
-                print(f"[download] no parUrl in response")
-                continue
-            resp = http_requests.get(par_url, timeout=30)
-            print(f"[download] PAR GET status={resp.status_code} content_len={len(resp.content)}")
-            if resp.status_code == 200 and len(resp.content) > 10:
-                return resp.content
-        except Exception as e:
-            print(f"[download] exception for path={attempt_path!r}: {e}")
-            continue
     return None
 
 
@@ -667,6 +682,9 @@ CRITICAL - CODE QUALITY:
   (EXCEPTION: unfixable Databricks infrastructure — see UNFIXABLE DATABRICKS INFRASTRUCTURE section above)
 - No fallback/hack workarounds - fix the root cause
 - No try/except that silently swallows errors without logging
+- Do NOT add migration debug comments, fix-log annotations, or notes about the migration process
+  into the submitted code. Use the make_note tool instead. The delivered code must look like
+  production code, not migration output.
 
 You MUST call the submit_code tool to return your migrated Python code. Do NOT return code as text.
 The code field must contain ONLY valid executable Python. No markdown, no prose.
@@ -905,44 +923,177 @@ async def _inline_child_notebook(
     Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N, "error": "..."}
     """
     # Read the child notebook cells.
-    # First get the count, then read each cell individually to avoid
-    # large JSON serialization through the AIDP output wrapper.
+    # Strategy: in-memory cache → cluster filesystem → AIDP source API download.
+    # The in-memory cache bypasses FUSE entirely — os.path.exists() on AIDP's
+    # /Workspace NFS/FUSE mount can return False even seconds after a verified upload
+    # (observed: file verified at 12:53:28, os.path.exists False at 12:53:52,
+    # same kernel, same session, no reconnects — not a cache timeout issue).
     from context_tools import _unwrap_aidp_text
 
-    # Step 1: Get cell count
-    safe_path = child_path.replace("'", "\\'")
-    count_result = await session.execute(f"""
-import json, os
+    child_cells = None  # will be set by whichever source succeeds
+
+    # --- Source 1: In-memory cache (fastest, most reliable) ---
+    # Check for exact path and common variants (with/without .ipynb)
+    cache_candidates = [child_path]
+    if not child_path.endswith('.ipynb'):
+        cache_candidates.append(child_path + '.ipynb')
+    for cpath in cache_candidates:
+        cached_content = _notebook_content_cache.get(cpath)
+        if cached_content:
+            try:
+                nb = json.loads(cached_content)
+                child_cells = []
+                for cell in nb.get("cells", []):
+                    if cell.get("cell_type") == "code":
+                        src = "".join(cell.get("source", []))
+                        if src.strip():
+                            child_cells.append(src)
+                log.log(f"    [child:{child_path.split('/')[-1]}] Loaded from in-memory cache ({len(child_cells)} code cells)")
+                break
+            except Exception as e:
+                log.log(f"    [child:{child_path.split('/')[-1]}] In-memory cache parse error: {e}")
+
+    # --- Source 2: Cluster filesystem (os.path.exists with FUSE retry) ---
+    if child_cells is None:
+        safe_path = child_path.replace("'", "\\'")
+        count_data = {"error": "not_tried"}
+        for _fuse_attempt in range(1):
+            count_result = await session.execute(f"""
+import json, os, time
 path = '{safe_path}'
 if not path.endswith('.ipynb'):
     path += '.ipynb'
-# Try original path, then space/underscore variants
 found_path = None
 for p in [path, path.replace(' ', '_'), path.replace('_', ' ')]:
     if os.path.exists(p):
         found_path = p
         break
+if not found_path:
+    parent = os.path.dirname(path)
+    if os.path.isdir(parent):
+        _listing = os.listdir(parent)
+        time.sleep(1)
+        for p in [path, path.replace(' ', '_'), path.replace('_', ' ')]:
+            if os.path.exists(p):
+                found_path = p
+                break
+        if not found_path:
+            print(json.dumps({{'error': 'not_found', 'parent_listing': _listing[:20]}}))
+    else:
+        print(json.dumps({{'error': 'not_found', 'parent_exists': False, 'parent': parent}}))
 if found_path:
     with open(found_path) as f:
         nb = json.load(f)
     code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
     print(json.dumps({{'count': len(code_cells), 'indices': code_cells, 'resolved_path': found_path}}))
-else:
-    print(json.dumps({{'error': 'not_found'}}))
 """, timeout=30)
-    count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
+            count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
 
-    try:
-        count_data = json.loads(count_output)
-    except:
-        # Fallback: try downloading via AIDP API
-        count_data = {"error": "parse_failed"}
+            try:
+                count_data = json.loads(count_output)
+            except:
+                count_data = {"error": "parse_failed"}
 
-    if count_data.get("error"):
-        # Try downloading from AIDP API
+            if not count_data.get("error"):
+                break  # found it
+            # Log diagnostic info from the cluster
+            parent_listing = count_data.get("parent_listing")
+            if parent_listing is not None:
+                log.log(f"    [child:{child_path.split('/')[-1]}] FUSE miss (attempt {_fuse_attempt+1}), parent has {len(parent_listing)} files: {parent_listing[:5]}")
+            elif count_data.get("parent_exists") is False:
+                log.log(f"    [child:{child_path.split('/')[-1]}] FUSE miss (attempt {_fuse_attempt+1}), parent dir does not exist: {count_data.get('parent')}")
+            else:
+                log.log(f"    [child:{child_path.split('/')[-1]}] FUSE miss (attempt {_fuse_attempt+1})")
+            if _fuse_attempt < 2:
+                await asyncio.sleep(5)
+
+        if not count_data.get("error"):
+            # Read each cell individually from the cluster filesystem
+            cell_indices = count_data.get("indices", [])
+            child_cells = []
+            for idx in cell_indices:
+                cell_result = await session.execute(f"""
+import json
+with open('{safe_path}') as f:
+    nb = json.load(f)
+src = ''.join(nb['cells'][{idx}].get('source', []))
+print(src)
+""", timeout=30)
+                cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
+                if cell_src.strip():
+                    child_cells.append(cell_src)
+
+    # --- Source 3: Try migrated copy via direct open() (bypass FUSE os.path.exists) ---
+    # FUSE's os.path.exists() is unreliable on AIDP — returns False even for files that
+    # were just uploaded. But open() often succeeds. Try child_path directly first (it's
+    # typically already a MIGRATED_BASE path), then fall back to _migration_cache lookups.
+    if child_cells is None:
+        migrated_paths_to_try = []
+        # Try child_path itself first — it's usually MIGRATED_BASE/relative and the file
+        # was uploaded to exactly this path by ensure_migrated().
+        _cp = child_path if child_path.endswith(".ipynb") else child_path + ".ipynb"
+        migrated_paths_to_try.append(_cp)
+
+        # Check _migration_cache for normalized form of child_path.
+        # When child_path starts with MIGRATED_BASE, normalize_nb_path() can't strip
+        # JOB_ROOT (different prefix), so also try stripping MIGRATED_BASE directly
+        # to get the relative key that ensure_migrated() used.
+        _norm_keys_to_try = [
+            normalize_nb_path(child_path),
+            child_path.replace("/Workspace/", "").replace(" ", "_"),
+        ]
+        # Strip MIGRATED_BASE prefix to get the relative key (e.g. "Optimiser_Utils/0_Imports.ipynb")
+        _migrated_prefix = MIGRATED_BASE.rstrip("/") + "/"
+        if child_path.startswith(_migrated_prefix):
+            _rel_key = child_path[len(_migrated_prefix):]
+            _norm_keys_to_try.insert(0, _rel_key)
+        for _norm_key in _norm_keys_to_try:
+            if not _norm_key.endswith(".ipynb"):
+                _norm_key += ".ipynb"
+            cached_migrated = _migration_cache.get(_norm_key)
+            if cached_migrated and cached_migrated not in migrated_paths_to_try:
+                migrated_paths_to_try.append(cached_migrated)
+        # Only construct MIGRATED_BASE path if child_path is NOT already under it
+        # (otherwise we'd create a double-nested path)
+        if not child_path.startswith(MIGRATED_BASE):
+            _mb_path = f"{MIGRATED_BASE}/{normalize_nb_path(child_path)}"
+            if not _mb_path.endswith(".ipynb"):
+                _mb_path += ".ipynb"
+            if _mb_path not in migrated_paths_to_try:
+                migrated_paths_to_try.append(_mb_path)
+
+        for mig_path in migrated_paths_to_try:
+            safe_mig = mig_path.replace("'", "\\'")
+            try:
+                read_result = await session.execute(f"""
+import json
+try:
+    with open('{safe_mig}') as f:
+        nb = json.load(f)
+    cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    print(json.dumps({{'ok': True, 'count': len(cells), 'cells': [{{'src': ''.join(nb['cells'][i].get('source', []))}} for i in cells]}}))
+except FileNotFoundError:
+    print(json.dumps({{'ok': False}}))
+except Exception as e:
+    print(json.dumps({{'ok': False, 'error': str(e)[:200]}}))
+""", timeout=30)
+                read_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
+                read_data = json.loads(read_output)
+                if read_data.get("ok"):
+                    child_cells = [c["src"] for c in read_data["cells"] if c["src"].strip()]
+                    log.log(f"    [child:{child_path.split('/')[-1]}] Loaded migrated copy from {os.path.basename(mig_path)} ({len(child_cells)} code cells)")
+                    break
+            except Exception:
+                pass
+
+    # --- Source 4: AIDP source API download (original — last resort) ---
+    if child_cells is None:
         nb_rel = child_path.replace("/Workspace/", "")
         if MIGRATED_BASE.startswith("/Workspace"):
             nb_rel = child_path.replace(MIGRATED_BASE + "/", "")
+        if JOB_ROOT and not nb_rel.startswith(JOB_ROOT) and not nb_rel.startswith("Users/"):
+            nb_rel = f"{JOB_ROOT.rstrip('/')}/{nb_rel}"
+        log.log(f"    [child:{child_path.split('/')[-1]}] Falling back to original API download: {nb_rel}")
         content = await download_notebook_async(nb_rel)
         if content:
             try:
@@ -957,21 +1108,6 @@ else:
                 return {"status": "error", "error": f"Child notebook parse failed: {child_path}"}
         else:
             return {"status": "error", "error": f"Child notebook not found: {child_path}"}
-    else:
-        # Step 2: Read each cell individually
-        cell_indices = count_data.get("indices", [])
-        child_cells = []
-        for idx in cell_indices:
-            cell_result = await session.execute(f"""
-import json
-with open('{safe_path}') as f:
-    nb = json.load(f)
-src = ''.join(nb['cells'][{idx}].get('source', []))
-print(src)
-""", timeout=30)
-            cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
-            if cell_src.strip():
-                child_cells.append(cell_src)
     child_name = os.path.basename(child_path)
     log.log(f"    [child:{child_name}] {child_path}: {len(child_cells)} code cells")
 
@@ -1051,8 +1187,8 @@ print(src)
                         break
                 if resolved:
                     break
-            # Also check if the path itself is already a migrated path
-            if not resolved and run_path_to_inline.startswith("/Workspace/sid-rao-oracle/"):
+            # Also check if the path itself is already under MIGRATED_BASE
+            if not resolved and MIGRATED_BASE and run_path_to_inline.startswith(MIGRATED_BASE):
                 resolved = run_path_to_inline
             # Fall back: check if a migrated version exists under MIGRATED_BASE.
             # This handles transitive deps (e.g. run.ipynb inside 0_Config.ipynb) that
@@ -1061,17 +1197,29 @@ print(src)
             if not resolved:
                 nb_norm = normalize_nb_path(run_path_to_inline)
                 migrated_candidate = f"{MIGRATED_BASE}/{nb_norm}"
+                # Check both the constructed candidate and the original path on cluster.
+                # When run_path_to_inline is already under MIGRATED_BASE (relative %run
+                # resolved against child_dir), candidate may equal run_path_to_inline —
+                # still need to verify it exists.
+                paths_to_try = []
                 if migrated_candidate != run_path_to_inline:
-                    safe_cand = migrated_candidate.replace("'", "\\'")
-                    exists_result = await session.run_stateless(
-                        f"import os; print('yes' if os.path.exists('{safe_cand}') else 'no')",
-                        timeout=15,
-                    )
-                    from context_tools import _unwrap_aidp_text
-                    exists_out = _unwrap_aidp_text(format_outputs(exists_result.get("outputs", []))).strip()
-                    if exists_out == "yes":
-                        resolved = migrated_candidate
-                        log.log(f"    [child:{child_name}] Resolved transitive dep to migrated path: {os.path.basename(migrated_candidate)}")
+                    paths_to_try.append(migrated_candidate)
+                paths_to_try.append(run_path_to_inline)
+                for candidate in paths_to_try:
+                    safe_cand = candidate.replace("'", "\\'")
+                    try:
+                        exists_result = await session.run_stateless(
+                            f"import os; print('yes' if os.path.exists('{safe_cand}') else 'no')",
+                            timeout=15,
+                        )
+                        from context_tools import _unwrap_aidp_text
+                        exists_out = _unwrap_aidp_text(format_outputs(exists_result.get("outputs", []))).strip()
+                        if exists_out == "yes":
+                            resolved = candidate
+                            log.log(f"    [child:{child_name}] Resolved transitive dep to: {os.path.basename(candidate)}")
+                            break
+                    except Exception:
+                        pass
             target = resolved or run_path_to_inline
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: run -> inlining nested: {os.path.basename(target)}")
             nested = await _inline_child_notebook(
@@ -1286,6 +1434,17 @@ print(src)
             return {"status": "error", "error": f"Child cell {ci} did not pass",
                     "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
+    # Always cache the child cells in memory so subsequent %run hits Source 1.
+    # Without this, FUSE misses cause API re-download of the original unmigrated notebook.
+    if child_path not in _notebook_content_cache:
+        cache_nb = {"cells": []}
+        for _mc in migrated_child_cells:
+            clean = _mc.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            cache_nb["cells"].append({"cell_type": "code", "source": [clean]})
+        _notebook_content_cache[child_path] = json.dumps(cache_nb)
+        if not child_path.endswith(".ipynb"):
+            _notebook_content_cache[child_path + ".ipynb"] = _notebook_content_cache[child_path]
+
     # Save the migrated child notebook back to AIDP (only if we fixed something)
     if cells_fixed == 0:
         log.log(f"    [child:{child_name}] No fixes needed, keeping existing file")
@@ -1304,8 +1463,10 @@ print(src)
         fixes_map = {}
         outputs_map = {}
         for i, (new_code, orig_code) in enumerate(zip(migrated_child_cells, child_cells)):
-            if new_code != orig_code:
-                fixes_map[str(i)] = new_code
+            # Strip fix-log comments before saving to delivered notebook
+            clean_code = new_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            if clean_code != orig_code:
+                fixes_map[str(i)] = clean_code
             # Always set outputs (even for unfixed cells)
             if i < len(child_cell_outputs):
                 outputs_map[str(i)] = child_cell_outputs[i]
@@ -2313,7 +2474,10 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             if cr.get("code"):
                 test_report += f"\n```python\n{cr['code']}\n```\n"
             if cr.get("output"):
-                test_report += f"\n**Output:**\n```\n{cr['output']}\n```\n"
+                out = cr['output']
+                if len(out) > 1000:
+                    out = out[:500] + f"\n\n... [{len(out) - 1000:,} chars truncated] ...\n\n" + out[-500:]
+                test_report += f"\n**Output:**\n```\n{out}\n```\n"
             if cr.get("original_output"):
                 test_report += f"\n**Original output:** `{cr['original_output'][:300]}`\n"
             if cr.get("output_match"):
@@ -2346,7 +2510,23 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                 "metadata": {},
                 "execution_count": None,
             }
-            final_nb["cells"] = [config_cell] + migrated_cells
+            # Strip cell outputs before saving — execution outputs (e.g. Optuna trial
+            # logs) can bloat the notebook to 100+ MB, causing multi-hour uploads via
+            # base64 chunks over WebSocket.  The migrated notebook only needs correct code;
+            # the customer will produce their own outputs when they run it.
+            stripped_cells = []
+            for cell in migrated_cells:
+                cell = dict(cell)
+                cell["outputs"] = []
+                cell["execution_count"] = None
+                # Strip internal fix-log comments — these are migration debug
+                # artifacts and should not appear in the delivered notebook.
+                if cell.get("cell_type") == "code":
+                    src = "".join(cell.get("source", []))
+                    src = src.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+                    cell["source"] = [src]
+                stripped_cells.append(cell)
+            final_nb["cells"] = [config_cell] + stripped_cells
             with open(final_nb_path, 'w') as f:
                 json.dump(final_nb, f, indent=1)
 
@@ -2361,6 +2541,11 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             if not nb_norm.endswith(".ipynb"):
                 nb_norm += ".ipynb"
             migrated_nb_path = f"{MIGRATED_BASE}/{nb_norm}"
+
+            # Cache notebook content in memory so _inline_child_notebook can read it
+            # without relying on FUSE (os.path.exists can fail even seconds after upload).
+            with open(final_nb_path, 'r') as f:
+                _notebook_content_cache[migrated_nb_path] = f.read()
 
             # Upload to both the job output dir AND the migrated-notebooks dir
             upload_targets = [
@@ -2512,6 +2697,12 @@ with builtins.open('{remote_target}', 'ab') as f:
 MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
+# In-memory cache of migrated notebook content: migrated_path -> notebook JSON string.
+# Bypasses FUSE entirely for _inline_child_notebook — files written to /Workspace via
+# builtins.open() can become invisible to os.path.exists() within seconds on AIDP's
+# NFS/FUSE mount (verified: file uploaded and confirmed at 12:53:28, os.path.exists
+# returned False at 12:53:52 — same kernel, same session, 24 seconds apart).
+_notebook_content_cache: Dict[str, str] = {}
 
 # ─── Migration Registry (cross-job skip) ─────────────────────────────
 # Per-job registry file at {OUTPUT_BASE}/{job_name}/migration_registry.json.
@@ -3040,7 +3231,14 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     # --start-task: skip tasks until we find the one matching START_TASK (substring match on task_key)
     _skipping = bool(START_TASK)
 
+    _job_halted = None  # None = running; str = halt reason ("circuit_breaker" or "job_stopped")
+
     for layer_idx, layer in enumerate(layers):
+        if _job_halted:
+            for tk in layer:
+                task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": _job_halted}
+            continue
+
         tprint(f"\n  Layer {layer_idx}: {layer}")
 
         for task_key in layer:
@@ -3156,6 +3354,8 @@ else:
                         task_results[task_key] = {"path": nb_path, "task": task_key,
                                                   "status": "ALREADY_MIGRATED",
                                                   "migrated_path": target_path}
+                        # Ensure skipped notebooks are recorded in registry
+                        await registry_update(session, nb_norm_check, target_path, job_name, "PASS")
                         continue
                 except Exception:
                     pass  # fall through to registry check
@@ -3167,6 +3367,8 @@ else:
                     task_results[task_key] = {"path": nb_path, "task": task_key,
                                               "status": "ALREADY_MIGRATED",
                                               "migrated_path": registry_hit}
+                    # Ensure cross-job hits are recorded in this job's registry too
+                    await registry_update(session, nb_norm_check, registry_hit, job_name, "PASS")
                     continue
 
             # Step 1: Scan and migrate deps (depth-first, serial)
@@ -3244,6 +3446,30 @@ else:
                         dep_path_map[orig] = migrated
                         tprint(f"  [{task_key}] Path correction from manifest: {orig} -> {corrected}")
 
+            # Enrich dep_path_map with ALL transitive deps from _migration_cache.
+            # ensure_migrated() recursively migrates sub-deps and caches them in
+            # _migration_cache, but only returns the top-level migrated path.
+            # Without this, _inline_child_notebook can't resolve nested %run paths
+            # (e.g. 00_Parameters.ipynb -> %run ./Job_Slack_Utils) because they're
+            # not direct deps of the task notebook.
+            transitive_added = 0
+            for cached_norm, cached_path in _migration_cache.items():
+                if cached_path and cached_norm not in dep_path_map:
+                    dep_path_map[cached_norm] = cached_path
+                    # Also add /Workspace/ prefixed variant
+                    if not cached_norm.startswith("/Workspace/"):
+                        ws_key = f"/Workspace/{cached_norm}"
+                        if ws_key not in dep_path_map:
+                            dep_path_map[ws_key] = cached_path
+                    # Also add without .ipynb
+                    if cached_norm.endswith(".ipynb"):
+                        bare = cached_norm[:-6]
+                        if bare not in dep_path_map:
+                            dep_path_map[bare] = cached_path
+                    transitive_added += 1
+            if transitive_added:
+                tprint(f"  [{task_key}] Added {transitive_added} transitive deps from cache ({len(dep_path_map)} total paths)")
+
             # Step 2: Migrate this notebook with dep paths mapped
             numbered_key = f"{task_counter:02d}_{task_key}"
             try:
@@ -3264,16 +3490,13 @@ else:
 
             if consecutive_nb_failures >= CONSECUTIVE_NB_FAIL_THRESHOLD:
                 tprint(f"  CIRCUIT BREAKER: {consecutive_nb_failures} consecutive failures in {job_name}")
-                for future_layer in layers[layer_idx + 1:]:
-                    for tk in future_layer:
-                        task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": "circuit_breaker"}
-                break
+                _job_halted = "circuit_breaker"
+                break  # stop current layer too — cascading failures
 
             if result.get("job_should_stop"):
-                for future_layer in layers[layer_idx + 1:]:
-                    for tk in future_layer:
-                        task_results[tk] = {"task": tk, "status": "BLOCKED", "blocked_by": "job_stopped"}
-                break
+                tprint(f"  [{task_key}] job_should_stop — remaining same-layer tasks will still run, future layers blocked")
+                _job_halted = _job_halted or "job_stopped"
+                # NO break — same-layer tasks are independent and should continue
 
     # Generate job report
     job_report = f"# Job Report: {job_name}\n\n"

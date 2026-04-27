@@ -29,6 +29,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 
 import oci
 import requests as http_requests
@@ -421,7 +422,7 @@ async def main():
     # ── Step 3: Connect to cluster and validate all notebooks exist ──
     print(f"\nConnecting to cluster {args.cluster}...")
     session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-                          cluster_id=args.cluster, oci_profile=args.oci_profile, session_name=job_data.get("job_key"))
+                          cluster_id=args.cluster, oci_profile=args.oci_profile, session_name=job_data.get("key") or f"dag_{uuid.uuid4().hex[:8]}")
     await session.connect()
 
     print("Validating notebook paths...")

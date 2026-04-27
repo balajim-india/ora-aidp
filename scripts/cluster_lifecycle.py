@@ -244,17 +244,103 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
 
 # ─── Requirements.txt Management ──────────────────────────────────────
 
-# Map import name → pip package name (where they differ)
+# Fallback map: import name (lowercased) → pip package name.
+# Used only when PyPI lookup fails or is unavailable.
 _IMPORT_TO_PIP = {
     "sklearn": "scikit-learn",
     "cv2": "opencv-python",
-    "PIL": "Pillow",
+    "pil": "Pillow",
     "yaml": "PyYAML",
     "bs4": "beautifulsoup4",
     "attr": "attrs",
     "dateutil": "python-dateutil",
     "google": "google-cloud-storage",
 }
+
+# Cache for PyPI lookups within a single run (avoids repeated HTTP calls)
+_pypi_cache: dict = {}
+_pypi_available: bool | None = None  # None = not tested yet
+
+
+def _pypi_reachable() -> bool:
+    """Quick one-time check if PyPI is reachable (cached for the process)."""
+    global _pypi_available
+    if _pypi_available is not None:
+        return _pypi_available
+    import urllib.request
+    import urllib.error
+    try:
+        req = urllib.request.Request("https://pypi.org/pypi/pip/json", method="HEAD")
+        urllib.request.urlopen(req, timeout=5)
+        _pypi_available = True
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        _pypi_available = False
+        print("[cluster-lifecycle] WARNING: PyPI unreachable — using fallback mapping only", flush=True)
+    return _pypi_available
+
+
+def _pypi_exists(name: str) -> bool:
+    """Check if a package name exists on PyPI. Returns False on any error."""
+    import urllib.request
+    import urllib.error
+    try:
+        req = urllib.request.Request(
+            f"https://pypi.org/pypi/{name}/json",
+            method="HEAD",
+        )
+        urllib.request.urlopen(req, timeout=5)
+        return True
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        return False
+
+
+def _resolve_pip_name(import_name: str) -> str:
+    """Resolve an import name to a pip package name.
+
+    Strategy:
+      1. Check known mapping first (pil→Pillow, cv2→opencv-python, etc.)
+         These override PyPI because some stale/wrong packages exist under
+         the import name (e.g. 'pil' on PyPI is the ancient PIL 1.1.6).
+      2. If PyPI is reachable, validate the mapped/direct name exists
+      3. If PyPI is unreachable, use the mapping or pass through as-is
+         (same as old behavior — never blocks installs due to network)
+    """
+    lowered = import_name.strip().lower()
+
+    if lowered in _pypi_cache:
+        return _pypi_cache[lowered]
+
+    # 1. Known mapping takes priority (authoritative overrides)
+    mapped = _IMPORT_TO_PIP.get(lowered)
+
+    if not _pypi_reachable():
+        # Network down — use mapping if available, else pass through as-is
+        result = mapped or lowered
+        _pypi_cache[lowered] = result
+        return result
+
+    # 2. If mapped, validate mapped name on PyPI
+    if mapped:
+        if _pypi_exists(mapped):
+            _pypi_cache[lowered] = mapped
+            return mapped
+        # Mapped name invalid on PyPI — warn but still use it (mapping is curated)
+        print(f"[cluster-lifecycle] WARNING: mapped package '{mapped}' for import "
+              f"'{import_name}' not found on PyPI — using anyway", flush=True)
+        _pypi_cache[lowered] = mapped
+        return mapped
+
+    # 3. No mapping — validate import name directly on PyPI
+    if _pypi_exists(lowered):
+        _pypi_cache[lowered] = lowered
+        return lowered
+
+    # 4. Not on PyPI either — pass through with warning (let pip fail explicitly
+    #    rather than silently skipping, which could mask a mapping we need to add)
+    print(f"[cluster-lifecycle] WARNING: no PyPI package found for import "
+          f"'{import_name}' — passing through as-is", flush=True)
+    _pypi_cache[lowered] = lowered
+    return lowered
 
 # Standard library modules — never install these
 _STDLIB = {
@@ -305,12 +391,13 @@ async def ensure_requirements_installed(
     # Filter to third-party packages only
     candidates = set()
     for name in import_names:
-        name = name.strip().lower()
-        if name in _STDLIB or name in _SPARK_BUILTIN or name in _AIDP_PROVIDED:
+        stripped = name.strip()
+        lowered = stripped.lower()
+        if lowered in _STDLIB or lowered in _SPARK_BUILTIN or lowered in _AIDP_PROVIDED:
             continue
-        if not name or name.startswith("_"):
+        if not stripped or stripped.startswith("_"):
             continue
-        candidates.add(name)
+        candidates.add(stripped)  # preserve original case for importlib
 
     if not candidates:
         return []
@@ -348,20 +435,57 @@ async def ensure_requirements_installed(
     if not missing_imports:
         return []
 
-    # Convert import names to pip package names (deduplicate)
+    # Resolve import names to validated PyPI package names
     pip_packages = []
     _seen_pkgs = set()
     for imp in missing_imports:
-        pip_name = _IMPORT_TO_PIP.get(imp, imp)
+        pip_name = _resolve_pip_name(imp)
         if pip_name not in _seen_pkgs:
             _seen_pkgs.add(pip_name)
             pip_packages.append(pip_name)
 
+    if not pip_packages:
+        return []
+
     print(f"[cluster-lifecycle] Missing packages: {', '.join(pip_packages)}", flush=True)
 
-    # Write requirements.txt
-    req_content = "\n".join(sorted(pip_packages)) + "\n"
     req_workspace_path = f"{job_output_path}/requirements.txt"
+
+    # Read existing requirements.txt to build cumulative set
+    read_code = (
+        f"try:\n"
+        f"    with open('{req_workspace_path}') as f:\n"
+        f"        print(f.read())\n"
+        f"except FileNotFoundError:\n"
+        f"    print('EMPTY')\n"
+    )
+    from aidp_executor import format_outputs
+    read_result = await session.execute(read_code, timeout=30)
+    existing_content = format_outputs(read_result.get("outputs", []))
+    try:
+        import json as _json
+        parsed = _json.loads(existing_content)
+        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
+            existing_content = parsed[0]["value"]
+    except Exception:
+        pass
+    existing_packages = set()
+    if existing_content.strip() and existing_content.strip() != "EMPTY":
+        for line in existing_content.strip().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                existing_packages.add(line)
+
+    # Check if all missing packages are already in requirements.txt —
+    # they were installed previously, no need to re-install
+    new_packages = [p for p in pip_packages if p not in existing_packages]
+    if not new_packages:
+        print(f"[cluster-lifecycle] All missing packages already in requirements.txt — skipping install", flush=True)
+        return []
+
+    # Merge: existing + new (cumulative)
+    all_packages = sorted(existing_packages | set(pip_packages))
+    req_content = "\n".join(all_packages) + "\n"
 
     # Upload via session (workspace is writable from cluster)
     upload_code = (
@@ -372,7 +496,7 @@ async def ensure_requirements_installed(
         f"print('OK')\n"
     )
     await session.execute(upload_code, timeout=30)
-    print(f"[cluster-lifecycle] Wrote {req_workspace_path} ({len(pip_packages)} packages)", flush=True)
+    print(f"[cluster-lifecycle] Wrote {req_workspace_path} ({len(all_packages)} total, {len(new_packages)} new: {', '.join(new_packages)})", flush=True)
 
     # Install via cluster libraries API
     install_library(cluster_id, req_workspace_path)
@@ -398,7 +522,7 @@ async def install_missing_package(
 
     Returns True if install succeeded.
     """
-    pip_name = _IMPORT_TO_PIP.get(module_name, module_name)
+    pip_name = _resolve_pip_name(module_name)
     req_workspace_path = f"{job_output_path}/requirements.txt"
 
     # Read existing requirements from cluster

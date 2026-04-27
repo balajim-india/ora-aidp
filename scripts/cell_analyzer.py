@@ -686,7 +686,7 @@ def render_cell_plan(plan: dict) -> str:
     if plan["fuse_risks"]:
         parts.append("  FUSE/IO patterns detected (informational — FUSE issues resolved, no workaround needed):")
         for risk in plan["fuse_risks"]:
-            parts.append(f"    - [{risk['severity']}] {risk['name']}: {risk['fix']}")
+            parts.append(f"    - [{risk['severity']}] {risk.get('name', risk.get('type', 'unknown'))}: {risk['fix']}")
 
     return "\n".join(parts)
 

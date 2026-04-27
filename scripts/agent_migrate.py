@@ -521,6 +521,8 @@ over continuing to accumulate workarounds for this cell.
 CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
 The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations.
+Do NOT add migration debug comments, fix-log annotations, or notes about cluster issues into the
+submitted code. Use make_note for that. The delivered code must look like production code.
 
 UNFIXABLE DATABRICKS INFRASTRUCTURE — stub immediately, do NOT keep retrying:
 If the error is caused by Databricks-specific infrastructure with NO AIDP equivalent,
