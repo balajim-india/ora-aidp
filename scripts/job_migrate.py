@@ -272,6 +272,40 @@ from agent_migrate import (
 )
 from context_tools import get_bucket_mapping_context
 
+# Optional throttle / rate-limit hardening modules. Imported defensively so
+# the validator runs even when the new modules are missing (e.g. a partial
+# upgrade where job_migrate.py is updated but the new files are not yet
+# deployed to the migration host).
+try:
+    from migration_429_detector import detect as _detect_rate_limit
+except ImportError:  # pragma: no cover -- soft dependency
+    _detect_rate_limit = None
+try:
+    from throttle_coordinator import ThrottleCoordinator as _ThrottleCoordinator
+except ImportError:  # pragma: no cover -- soft dependency
+    _ThrottleCoordinator = None
+
+# Lazily-built process-global coordinator. Constructed on first 429/CB
+# detection so unit tests of process_notebook do not require an env file.
+_THROTTLE_COORD = None
+
+
+def _get_throttle_coord():
+    """Return a lazily-constructed ThrottleCoordinator if the module is available."""
+    global _THROTTLE_COORD
+    if _ThrottleCoordinator is None:
+        return None
+    if _THROTTLE_COORD is None:
+        try:
+            budget = int(os.environ.get("AIDP_THROTTLE_BUDGET", "48"))
+        except ValueError:
+            budget = 48
+        try:
+            _THROTTLE_COORD = _ThrottleCoordinator(budget=budget)
+        except Exception:
+            _THROTTLE_COORD = None
+    return _THROTTLE_COORD
+
 
 # ─── Cell History Replay ──────────────────────────────────────────────
 
@@ -844,6 +878,26 @@ for _k, _v in [
         spark.conf.set(_k, _v)
     except Exception:
         pass  # static config — set at cluster level
+"""
+
+# Object Storage hardening cell — applies CircuitBreaker + retry tuning to the
+# active SparkSession so OCI Object Storage 429 bursts during bulk migration
+# do not cascade to a 30-second total stall. The wave size is read from the
+# AIDP_WAVE_SIZE env var and dictates which throttle profile is selected
+# (conservative <=8, balanced 9-200, aggressive >200). Failures are swallowed
+# silently so notebooks still run on clusters where aidp_compat is older.
+AIDP_THROTTLE_HARDENING_CELL = """\
+# AIDP Object Storage hardening — applied automatically by migration tool
+try:
+    import os as _os
+    _wave = int(_os.environ.get("AIDP_WAVE_SIZE", "48"))
+    from aidp_compat.oci_throttle import tune_for_parallel_migration as _tpm
+    _tpm(spark, concurrent_jobs=_wave, verbose=False)
+except Exception as _e:
+    # aidp_compat<0.5.0 or other init failure -- fall back to no-op so cells
+    # still run. The Spark cluster's default CB will still trip on 429 bursts;
+    # log so operators see the gap.
+    print(f"[AIDP] OCI throttle hardening unavailable ({type(_e).__name__}): {_e}")
 """
 
 # Runtime-only toPandas() safety limit — prevents driver OOM during migration execution.
@@ -1670,6 +1724,10 @@ async def process_notebook(
                 # Spark performance configs — also prepended as the first artifact cell (see below)
                 # so they apply both during migration testing and when customers run the artifact.
                 + AIDP_SPARK_CONFIG_CELL
+                # Object Storage CircuitBreaker + retry hardening — runtime-only.
+                # NOT prepended to the migrated artifact (operator decides per-deploy
+                # what concurrency profile to apply via AIDP_WAVE_SIZE env var).
+                + AIDP_THROTTLE_HARDENING_CELL
             )
             await session.execute(bootstrap, timeout=30)
             # Runtime-only toPandas() safety — prevents driver OOM during execution.
@@ -2270,6 +2328,40 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     break
 
                 # ── Verification failed - fix with Opus ──
+
+                # Rate-limit / CircuitBreaker pre-check
+                # ----------------------------------------
+                # If the failure is OCI Object Storage 429 / SDK CircuitBreaker
+                # OPEN, it is almost always TRANSIENT -- the cluster is fine,
+                # the bucket is just rate-limiting. Burning a fix attempt on
+                # this guarantees Opus rewrites code that was correct. Sleep
+                # past the CB open-state window and retry without incrementing
+                # ``attempt``. Capped to ``_MAX_RATE_LIMIT_RETRIES`` per cell.
+                _MAX_RATE_LIMIT_RETRIES = 5
+                if _detect_rate_limit is not None and not DIRECT_EXECUTE:
+                    rl_attempts = locals().get("_rl_attempts", 0)
+                    rl_directive = _detect_rate_limit(output or "", attempt=rl_attempts + 1)
+                    if rl_directive.detected and rl_attempts < _MAX_RATE_LIMIT_RETRIES:
+                        coord = _get_throttle_coord()
+                        if coord is not None:
+                            try:
+                                snap = coord.record_cb_event(label=f"{job_name}/{notebook_path}")
+                                log.log(
+                                    f"  [throttle] CB event recorded: budget={snap.get('budget')} "
+                                    f"in_flight={snap.get('in_flight')} "
+                                    f"events_in_window={snap.get('cb_events_in_window')}"
+                                )
+                            except Exception as _exc:
+                                log.log(f"  [throttle] failed to record CB event: {_exc}")
+                        log.log(
+                            f"Cell {i}/{total_cells}: {rl_directive.reason} detected "
+                            f"(bucket={rl_directive.bucket or 'unknown'}) "
+                            f"-- sleeping {rl_directive.backoff_sec}s and retrying "
+                            f"(rl_retry {rl_attempts + 1}/{_MAX_RATE_LIMIT_RETRIES})"
+                        )
+                        await asyncio.sleep(rl_directive.backoff_sec)
+                        _rl_attempts = rl_attempts + 1
+                        continue  # retry same attempt without incrementing fix counter
 
                 # Auto-install missing Python packages before handing to Opus (max 3 per notebook)
                 _MAX_AUTO_INSTALLS = 3
@@ -3199,7 +3291,40 @@ def _flatten_manifest_run_deps(deps_list: list) -> list:
 # ─── Job Processing ──────────────────────────────────────────────────
 
 async def process_job(job: dict, session: AIDPSession) -> dict:
-    """Process one job, respecting DAG layer ordering."""
+    """Process one job, respecting DAG layer ordering.
+
+    Acquires a wave-concurrency lease via ``ThrottleCoordinator`` before
+    starting real work. The lease is process-level and file-locked, so
+    multiple concurrent ``run_migration.sh`` invocations share a single
+    wave budget (``AIDP_THROTTLE_BUDGET`` / ``AIDP_WAVE_SIZE``, default
+    48). Soft-fails to no-op if the coordinator module is unavailable.
+    """
+    global MIGRATED_BASE, JOB_ROOT
+    job_name = job["job_name"]
+
+    # Acquire wave-concurrency lease BEFORE doing any per-job setup or
+    # logging so blocked jobs accumulate quietly. Released on completion
+    # via try/finally below.
+    _wave_coord = _get_throttle_coord()
+    _lease_id = None
+    if _wave_coord is not None:
+        try:
+            _lease_id = _wave_coord.acquire(label=job_name)
+        except Exception as _e:
+            tprint(f"[throttle] lease acquire failed ({_e}) -- proceeding without wave cap")
+            _lease_id = None
+    try:
+        return await _process_job_inner(job, session)
+    finally:
+        if _wave_coord is not None and _lease_id is not None:
+            try:
+                _wave_coord.release(_lease_id)
+            except Exception:
+                pass
+
+
+async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
+    """Inner per-job logic. Wrapped by ``process_job`` for concurrency control."""
     global MIGRATED_BASE, JOB_ROOT
     job_name = job["job_name"]
     layers = job.get("execution_layers", [])
@@ -3654,7 +3779,20 @@ async def main():
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI analysis/migration and execute notebook cells as-is. "
                              "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")
+    parser.add_argument("--wave-size", type=int, default=None,
+                        help="Max concurrent migration processes per wave (cross-process via "
+                             "ThrottleCoordinator). Drives the OCI Object Storage hardening "
+                             "profile injected into each notebook's bootstrap: <=8 conservative, "
+                             "9-200 balanced, >200 aggressive. Default: AIDP_WAVE_SIZE env "
+                             "(48 if unset). Set to 0 to disable wave-concurrency capping.")
     args = parser.parse_args()
+
+    # Wave size: explicit flag overrides env. Propagate to env so the
+    # hardening cell injected into each notebook bootstrap picks the same
+    # profile, and ThrottleCoordinator uses the same budget.
+    if args.wave_size is not None:
+        os.environ["AIDP_WAVE_SIZE"] = str(args.wave_size)
+        os.environ["AIDP_THROTTLE_BUDGET"] = str(max(1, args.wave_size)) if args.wave_size > 0 else "999999"
 
     # Apply environment config — must happen before any code uses these globals
     DATALAKE_OCID   = args.datalake_ocid
