@@ -495,6 +495,11 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   unreachable, causing cascading failures that are expensive to debug. ALWAYS translate it.
 - dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
 - dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+  Comment out the original dbutils.widgets.get line and add the oidlUtils replacement below it.
+  This works in both PySpark and Scala (oidlUtils is a JVM object exposed via Py4J).
+- dbutils.widgets.text/dropdown/combobox/multiselect: Comment out these widget registration calls.
+  They are not needed in AIDP — workflow parameters come through oidlUtils.parameters.
 - oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
   No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
 - COMMENTED-OUT CODE: Leave ALL commented-out code as-is. Do NOT uncomment, migrate, translate,
@@ -1509,23 +1514,23 @@ except Exception as e:
         log.log(f"    [child:{child_name}] WARNING: child_path not under MIGRATED_BASE, skipping save-back to protect original: {child_path}")
         return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
-    # Read the original notebook, replace only the fixed cells, save back
-    # This preserves formatting for unfixed cells
+    # Rewrite ALL code cells in the notebook — not just diffs.
+    # The file on disk may have an AIDP_SPARK_CONFIG_CELL prepended by dep
+    # migration, which shifts code_idx by 1.  If child_cells were loaded from
+    # the original (Source 4, no config cell), a diff-only overlay would apply
+    # fixes to the wrong cells (off-by-one).  Sending ALL cells and skipping
+    # the config cell on the cluster side eliminates index alignment issues.
     try:
         safe_path = child_path.replace("'", "\\'")
-        # Build mappings: code_cell_index -> fixed_code, code_cell_index -> outputs
-        fixes_map = {}
+        all_cells_map = {}
         outputs_map = {}
-        for i, (new_code, orig_code) in enumerate(zip(migrated_child_cells, child_cells)):
-            # Strip fix-log comments before saving to delivered notebook
-            clean_code = new_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
-            if clean_code != orig_code:
-                fixes_map[str(i)] = clean_code
-            # Always set outputs (even for unfixed cells)
+        for i, code in enumerate(migrated_child_cells):
+            clean_code = code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            all_cells_map[str(i)] = clean_code
             if i < len(child_cell_outputs):
                 outputs_map[str(i)] = child_cell_outputs[i]
 
-        payload = json.dumps({"fixes": fixes_map, "outputs": outputs_map})
+        payload = json.dumps({"cells": all_cells_map, "outputs": outputs_map})
         payload_b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
 
         await session.execute(f"""
@@ -1533,31 +1538,43 @@ import json, base64, builtins, os
 
 path = '{safe_path}'
 payload = json.loads(base64.b64decode('{payload_b64}').decode('utf-8'))
-fixes = payload.get('fixes', {{}})
+all_cells = payload.get('cells', {{}})
 outputs = payload.get('outputs', {{}})
 
-# Read existing notebook
 with open(path) as f:
     nb = json.load(f)
 
-# Replace code cells with fixed versions and add outputs
-code_idx = 0
+# Detect config cell offset: dep migration prepends AIDP_SPARK_CONFIG_CELL
+# which shifts all code_idx by 1. child_cells don't include it.
+CONFIG_MARKER = '# AIDP performance configuration'
+config_offset = 0
 for cell in nb.get('cells', []):
     if cell.get('cell_type') == 'code':
         src = ''.join(cell.get('source', []))
-        if src.strip():
-            idx_str = str(code_idx)
-            if idx_str in fixes:
-                cell['source'] = [fixes[idx_str]]
-            if idx_str in outputs:
-                cell['outputs'] = outputs[idx_str]
-            code_idx += 1
+        if src.strip() and CONFIG_MARKER in src:
+            config_offset = 1
+        break  # only check first code cell
 
-# Save back
+code_idx = 0
+replaced = 0
+for cell in nb.get('cells', []):
+    if cell.get('cell_type') != 'code':
+        continue
+    src = ''.join(cell.get('source', []))
+    if not src.strip():
+        continue
+    child_idx = str(code_idx - config_offset)
+    if child_idx in all_cells:
+        cell['source'] = [all_cells[child_idx]]
+        replaced += 1
+    if child_idx in outputs:
+        cell['outputs'] = outputs[child_idx]
+    code_idx += 1
+
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with builtins.open(path, 'w') as f:
     json.dump(nb, f, indent=1)
-print(f'Saved {{code_idx}} cells')
+print(f'Replaced {{replaced}}/{{code_idx}} cells (config_offset={{config_offset}})')
 """, timeout=60)
         log.log(f"    [child:{child_name}] Saved {cells_fixed} fixed cells back to: {child_path}")
     except Exception as e:
@@ -1804,24 +1821,41 @@ async def process_notebook(
             if is_scala or is_sql:
                 magic = "%scala" if is_scala else "%sql"
                 # Execute on cluster — AIDP kernel supports %scala and %sql natively
-                try:
-                    result = await session.execute(source, timeout=14400)
-                    out = format_outputs(result.get("outputs", []))
-                    has_error = result.get("outputs") and any(
-                        o.get("type") == "error" for o in result.get("outputs", []))
-                    if has_error:
-                        log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — execution error)")
-                        log.log(f"  Output: {out[:300]}")
+                # Retry up to 2 times for transient failures (WS drops, kernel restarts)
+                _scala_ok = False
+                for _scala_attempt in range(2):
+                    try:
+                        result = await session.execute(source, timeout=14400)
+                        out = format_outputs(result.get("outputs", []))
+                        has_error = result.get("outputs") and any(
+                            o.get("type") == "error" for o in result.get("outputs", []))
+                        if has_error:
+                            if _scala_attempt < 1:
+                                log.log(f"Cell {i}/{total_cells}: {magic} error, retrying...")
+                                await asyncio.sleep(2)
+                                continue
+                            log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — execution error)")
+                            log.log(f"  Output: {out[:300]}")
+                            cells_failed += 1
+                            cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} execution error"})
+                        else:
+                            cells_ok += 1
+                            cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell executed"})
+                            if _scala_attempt > 0:
+                                log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is, retry {_scala_attempt})")
+                            else:
+                                log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is)")
+                            _scala_ok = True
+                        break
+                    except Exception as e:
+                        if _scala_attempt < 1:
+                            log.log(f"Cell {i}/{total_cells}: {magic} exception, retrying ({str(e)[:80]})")
+                            await asyncio.sleep(5)
+                            continue
+                        log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — {str(e)[:100]})")
                         cells_failed += 1
-                        cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} execution error"})
-                    else:
-                        cells_ok += 1
-                        cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell executed"})
-                        log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is)")
-                except Exception as e:
-                    log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — {str(e)[:100]})")
-                    cells_failed += 1
-                    cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} error: {str(e)[:80]}"})
+                        cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} error: {str(e)[:80]}"})
+                        break
                 migrated_cells.append(cell)
                 continue
 
@@ -3356,7 +3390,7 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
     # --start-task: skip tasks until we find the one matching START_TASK (substring match on task_key)
     _skipping = bool(START_TASK)
 
-    _job_halted = None  # None = running; str = halt reason ("circuit_breaker" or "job_stopped")
+    _job_halted = None  # None = running; str = halt reason ("circuit_breaker")
 
     for layer_idx, layer in enumerate(layers):
         if _job_halted:
@@ -3619,9 +3653,9 @@ else:
                 break  # stop current layer too — cascading failures
 
             if result.get("job_should_stop"):
-                tprint(f"  [{task_key}] job_should_stop — remaining same-layer tasks will still run, future layers blocked")
-                _job_halted = _job_halted or "job_stopped"
-                # NO break — same-layer tasks are independent and should continue
+                tprint(f"  [{task_key}] job_should_stop — cell exhausted retries, but migration continues for remaining tasks")
+                # Don't block future layers — migration should attempt all notebooks.
+                # Only circuit_breaker (consecutive FAIL notebooks) halts the job.
 
     # Generate job report
     job_report = f"# Job Report: {job_name}\n\n"

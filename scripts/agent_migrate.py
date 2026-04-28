@@ -347,7 +347,7 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Structured Streaming Databricks-specific sources/sinks
 
 ### LOW severity:
-- dbutils.widgets (available via aidp_compat)
+- dbutils.widgets -> oidlUtils.parameters.getParameter (comment out original, add replacement)
 - Custom utility notebook references (available in workspace)
 - get_glue_table_s3_location
 - DBFS paths (work after Volume migration)
@@ -357,6 +357,8 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - dbutils.notebook.run -> oidlUtils.notebook.run
 - dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
 - dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+- dbutils.widgets.text/dropdown/combobox/multiselect -> comment out (not needed in AIDP)
 
 ## REPORT FORMAT:
 1. **Compatibility Status**: GREEN / YELLOW / RED
@@ -404,6 +406,9 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+  Comment out the original line and add the oidlUtils replacement below it.
+- dbutils.widgets.text/dropdown/combobox/multiselect: Comment out (not needed in AIDP).
 - Comment out spark.databricks.* configs
 - spark and sc are pre-initialized on AIDP
 - /Workspace/ paths work as-is
@@ -426,6 +431,8 @@ Key AIDP facts:
 - /Workspace/ paths work for local file access
 - AIDP does not support spaces in paths — replace spaces with underscores in ALL /Workspace/ paths
 - dbutils.notebook.exit() -> oidlUtils.notebook.exit() — NEVER comment out or replace with pass
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+  Comment out the original line and add the oidlUtils replacement below it.
 - oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
 - Resource principal auth for OCI services
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
@@ -1224,7 +1231,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
             return "No cluster session available"
 
     elif tool_name == "list_schemas_and_tables":
-        schema = tool_input.get("schema", "")
+        schema = tool_input.get("schema") or ""
         _schema_cache_key = f"_schema_:{schema.lower()}"
         if _schema_cache_key in _table_lookup_cache:
             return _table_lookup_cache[_schema_cache_key] + " (cached — already listed, do NOT retry)"

@@ -317,19 +317,29 @@ for nb_path in notebook_paths:
                 for m in re.findall(r'/Volumes/[\\w\\-\\./]+', src):
                     nb_data["paths"].append(m)
 
-                # Tables: schema.table in SQL (skip Python import lines)
+                # Tables: look for table references in SQL keywords and Spark API calls only.
+                # Scanning all dotted identifiers picks up too much noise (method calls,
+                # email addresses, Java API calls, column references, etc.)
+                _qt = chr(39) + chr(34)
                 _SKIP_LINE = ("self", "spark", "dbutils", "sc", "np", "pd", "plt")
+
                 for line in src.splitlines():
                     stripped = line.strip()
                     # Skip Python imports: "from X.Y import ..." or "import X.Y"
                     if re.match(r'^(?:from|import)\\s+', stripped, re.IGNORECASE) and 'import' in stripped:
                         continue
+                    # SQL keywords: FROM, JOIN, INTO, TABLE, OVERWRITE
                     for m in re.findall(r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\\s+(\\w+\\.\\w+)', line, re.IGNORECASE):
                         if m.split(".")[0] not in _SKIP_LINE:
                             nb_data["tables"].append(m)
-                # Tables: spark.table/read.table
-                _qt = chr(39) + chr(34)  # quotes: ' and "
+                # Spark API: spark.table("schema.table"), spark.read.table("schema.table")
                 for m in re.findall(r"spark\\.(?:sql|table|read\\.table)\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
+                    nb_data["tables"].append(m)
+                # saveAsTable("schema.table")
+                for m in re.findall(r"\\.saveAsTable\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
+                    nb_data["tables"].append(m)
+                # insertInto("schema.table")
+                for m in re.findall(r"\\.insertInto\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
                     nb_data["tables"].append(m)
 
                 # Detect unresolved/parameterized paths (f-strings with variables)
