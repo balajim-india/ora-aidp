@@ -226,6 +226,129 @@ def safe_read_modify_write_parquet(spark, path: str, transform_fn, **write_kwarg
     return spark.read.parquet(path)
 
 
+# Default target Parquet file size in MB. 256 MB matches Delta's
+# tuneFileSizesForRewrites guidance and is large enough that a 2,500-job
+# wave does not flood Object Storage with thousands of <1 MB part files.
+DEFAULT_TARGET_FILE_MB = 256
+
+
+def _estimate_target_partitions(df, target_mb: int = DEFAULT_TARGET_FILE_MB) -> int:
+    """Estimate the partition count that yields ~``target_mb`` per output file.
+
+    Uses Spark's logical-plan stats when available (Catalyst's
+    ``optimizedPlan().stats().sizeInBytes()``). Falls back to the current
+    partition count if stats are unavailable. Always returns at least 1.
+
+    This is a heuristic -- compressed Parquet output is typically 5-10x
+    smaller than the in-memory size Catalyst reports, so the result is a
+    safe upper bound on file count, not an exact match. The goal is to
+    eliminate the 100s-of-tiny-files pattern, not hit a precise size.
+    """
+    target_bytes = max(1, target_mb) * 1024 * 1024
+    try:
+        plan = df._jdf.queryExecution().optimizedPlan()  # type: ignore[attr-defined]
+        size_bytes = plan.stats().sizeInBytes()
+        if size_bytes and size_bytes > 0:
+            est = max(1, int((size_bytes + target_bytes - 1) // target_bytes))
+            # Clamp to current partition count -- coalesce can shrink but
+            # not safely grow without a full repartition shuffle, which is
+            # the wrong tool here.
+            current = df.rdd.getNumPartitions()
+            return min(est, current) if current > 0 else est
+    except Exception:
+        pass
+    try:
+        current = df.rdd.getNumPartitions()
+        return max(1, current)
+    except Exception:
+        return 1
+
+
+def safe_write_parquet_coalesced(
+    df,
+    path: str,
+    mode: str = "append",
+    target_file_mb: int = DEFAULT_TARGET_FILE_MB,
+    partition_by: Optional[list] = None,
+    **kwargs,
+):
+    """Write a Spark DataFrame to Parquet, coalescing first to control file count.
+
+    Designed to prevent the small-file write storm that triggers OCI
+    Object Storage 429s + CircuitBreaker trips during parallel migration.
+
+    Coalesce is preferred over repartition because it avoids a shuffle.
+    For small DataFrames (1-2 partitions already) this is effectively a
+    no-op. For DataFrames partitioned hundreds-of-ways from upstream
+    operators it collapses to ~``target_file_mb`` per output file.
+
+    Args:
+        df: Spark DataFrame.
+        path: Target path (oci://, /Volumes, etc.).
+        mode: Write mode -- ``append`` (default) or ``overwrite``. For
+            ``overwrite`` against the SAME source path, prefer
+            ``safe_write_parquet`` which has the temp-swap dance.
+        target_file_mb: Target file size in MB. Default 256.
+        partition_by: Optional list of column names for partitioned writes.
+        **kwargs: Forwarded to ``df.write.parquet(...)``.
+
+    Returns:
+        The path written to.
+    """
+    n = _estimate_target_partitions(df, target_mb=target_file_mb)
+    out = df.coalesce(n) if n >= 1 else df
+
+    writer = out.write.mode(mode)
+    if partition_by:
+        writer = writer.partitionBy(*partition_by)
+    writer.parquet(path, **kwargs)
+    return path
+
+
+def safe_save_as_table_coalesced(
+    df,
+    table_name: str,
+    mode: str = "append",
+    format: str = "parquet",
+    target_file_mb: int = DEFAULT_TARGET_FILE_MB,
+    partition_by: Optional[list] = None,
+    **kwargs,
+):
+    """Save a DataFrame as a Spark table with coalesce-before-write.
+
+    Same intent as :func:`safe_write_parquet_coalesced` but routes through
+    ``saveAsTable`` so the catalog (HMS / Unity Catalog) is updated.
+
+    Args:
+        df: Spark DataFrame.
+        table_name: Target table (``schema.table`` or 3-part).
+        mode: Write mode. For ``overwrite``, the DataFrame is cached and
+            counted to break read-write dependency on the same files.
+        format: Table format (``parquet``, ``delta``, ``orc``).
+        target_file_mb: Target output file size in MB.
+        partition_by: Optional list of partition columns.
+        **kwargs: Forwarded to ``saveAsTable``.
+    """
+    if mode == "overwrite":
+        df = df.cache()
+        df.count()
+
+    n = _estimate_target_partitions(df, target_mb=target_file_mb)
+    out = df.coalesce(n) if n >= 1 else df
+
+    writer = out.write.mode(mode).format(format)
+    if partition_by:
+        writer = writer.partitionBy(*partition_by)
+    try:
+        writer.saveAsTable(table_name, **kwargs)
+    finally:
+        if mode == "overwrite":
+            try:
+                df.unpersist()
+            except Exception:
+                pass
+
+
 def safe_pandas_to_csv(df_pandas, filepath: str, delay: float = FUSE_WRITE_DELAY, **kwargs):
     """Write a pandas DataFrame to CSV with FUSE consistency handling.
 
