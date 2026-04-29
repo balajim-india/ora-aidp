@@ -1674,6 +1674,25 @@ async def process_notebook(
         empty_code = total_cells - code_cells - markdown_cells - raw_cells
         log.log(f"Downloaded: {total_cells} cells ({code_cells} code, {markdown_cells} markdown, {raw_cells} raw, {empty_code} empty)")
 
+        # ── Detect native Scala/SQL/R notebooks — AIDP supports Scala & SQL natively, no conversion needed ──
+        _first_code = ""
+        for _c in cells:
+            if _c.get("cell_type") == "code":
+                _first_code = "".join(_c.get("source", [])).strip()
+                break
+        # Check notebook metadata (kernelspec / language_info)
+        _nb_meta = nb.get("metadata", {})
+        _kernel_lang = _nb_meta.get("kernelspec", {}).get("language", "").lower()
+        _lang_info = _nb_meta.get("language_info", {}).get("name", "").lower()
+        # Check first cell marker: // = Scala, -- = SQL
+        _marker_scala = _first_code.startswith("// Databricks notebook source")
+        _marker_sql = _first_code.startswith("-- Databricks notebook source")
+        is_native_scala = _marker_scala or _kernel_lang == "scala" or _lang_info == "scala"
+        is_native_sql = _marker_sql or _kernel_lang == "sql" or _lang_info == "sql"
+        if is_native_scala or is_native_sql:
+            _native_lang = "Scala" if is_native_scala else "SQL"
+            log.log(f"Native {_native_lang} notebook detected — cells will be preserved as-is (no Opus migration)")
+
         # ── Step 0: Gather context for Opus ──
         catalog_context = load_catalog_snapshot()
         deps = extract_notebook_dependencies(readable)
@@ -2009,8 +2028,8 @@ if _p and 'dbutils' in dir():
                     log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
 
             else:
-                if DIRECT_EXECUTE:
-                    # Skip AI migration — execute cell as-is
+                if DIRECT_EXECUTE or is_native_scala or is_native_sql:
+                    # Skip AI migration — preserve cell as-is
                     migrated_code = source
                 else:
                     # ── Migrate this cell with Opus (with tool use for path exploration) ──

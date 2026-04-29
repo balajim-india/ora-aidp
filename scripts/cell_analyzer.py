@@ -542,6 +542,12 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         plan["is_empty"] = True
         return plan
 
+    # Detect %scala/%%scala and %sql cells — AIDP supports these natively.
+    # Skip dependency extraction: Scala imports (org.*, java.*, scala.*) are
+    # not Python packages and must NOT be fed to ensure_requirements_installed.
+    _is_scala = source.startswith("%scala") or source.startswith("%%scala")
+    _is_sql = source.startswith("%sql") or source.startswith("%%sql")
+
     # Detect %run / notebook.run
     if source.startswith("%run"):
         plan["action"] = "inline_run"
@@ -608,8 +614,11 @@ def analyze_cell_static(cell_index: int, cell_source: str,
                 match = f"{parts[1]}.{parts[2]}"
             plan["table_refs"].append(match)
 
-    # Populate dependencies (from active code only)
-    plan["dependencies"] = extract_imports(active_source)
+    # Populate dependencies (from active code only).
+    # Skip for %scala/%%scala/%sql cells — their imports (org.*, java.*, scala.*)
+    # are JVM packages, not Python pip packages.
+    if not (_is_scala or _is_sql):
+        plan["dependencies"] = extract_imports(active_source)
 
     # Detect FUSE risks from explicit write/read patterns (active code only)
     for fuse in FUSE_PATTERNS:
