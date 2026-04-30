@@ -162,7 +162,7 @@ def analyze_single_notebook(notebook_path: str, relative_path: str, report_dir: 
 
     try:
         message = client.messages.create(
-            model="claude-opus-4-6",
+            model="claude-opus-4-7",
             max_tokens=16000,
             system=SYSTEM_PROMPT,
             messages=[
@@ -212,7 +212,7 @@ def analyze_single_notebook(notebook_path: str, relative_path: str, report_dir: 
         analysis["api_usage"] = {
             "input_tokens": message.usage.input_tokens,
             "output_tokens": message.usage.output_tokens,
-            "model": "claude-opus-4-6"
+            "model": "claude-opus-4-7"
         }
 
         return analysis
