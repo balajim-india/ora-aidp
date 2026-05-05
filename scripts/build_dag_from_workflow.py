@@ -34,7 +34,21 @@ import uuid
 import oci
 import requests as http_requests
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_scripts_dir = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _scripts_dir)
+
+# Only evict build_dag from the kernel cache — it was the one missing 'unwrap'.
+# Do NOT evict context_tools / aidp_executor / cluster_session etc.: the kernel
+# loaded those at start-up with correct content; forcing a disk re-read hits the
+# FUSE page-cache which may still show an older file version.
+import glob as _glob
+sys.modules.pop('build_dag', None)
+for _pyc in _glob.glob(os.path.join(_scripts_dir, "__pycache__", "build_dag.cpython-*.pyc")):
+    try:
+        os.remove(_pyc)
+    except OSError:
+        pass
+
 from aidp_executor import AIDPSession, get_oci_signer
 
 # Reuse helpers from build_dag

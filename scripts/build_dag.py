@@ -28,6 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession
+from context_tools import _unwrap_aidp_text
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
@@ -37,7 +38,6 @@ MAX_RECURSION_DEPTH = 10
 
 def unwrap(outputs):
     """Extract text from AIDP session outputs, handling JSON wrapping."""
-    from context_tools import _unwrap_aidp_text
     text = ""
     seen = set()
     for o in outputs:
