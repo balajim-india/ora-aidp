@@ -51,66 +51,11 @@ for _pyc in _glob.glob(os.path.join(_scripts_dir, "__pycache__", "build_dag.cpyt
 
 from aidp_executor import AIDPSession, get_oci_signer
 
-# Reuse helpers from build_dag.
-# 'unwrap' was added after the initial workspace deploy — fall back to an
-# inline copy so this script works against older build_dag.py on disk.
+# Reuse helpers from build_dag
 from build_dag import (
-    run, scan_external_notebook, _normalize_ws_path,
+    unwrap, run, scan_external_notebook, _normalize_ws_path,
     collect_missing_external, MAX_RECURSION_DEPTH,
 )
-try:
-    from build_dag import unwrap
-except ImportError:
-    import json as _json_u, re as _re_u
-
-    def unwrap(outputs):
-        def _unwrap(raw):
-            if not raw:
-                return ""
-            try:
-                items = _json_u.loads(raw, strict=False)
-                if isinstance(items, list):
-                    parts = [i["value"] for i in items if isinstance(i, dict) and "value" in i]
-                    if parts:
-                        return "".join(parts)
-            except Exception:
-                pass
-            if "][" in raw:
-                extracted = []
-                for chunk in _re_u.split(r'\]\s*\[', raw):
-                    chunk = chunk.strip()
-                    if not chunk.startswith("["):
-                        chunk = "[" + chunk
-                    if not chunk.endswith("]"):
-                        chunk = chunk + "]"
-                    try:
-                        items = _json_u.loads(chunk, strict=False)
-                        if isinstance(items, list):
-                            for item in items:
-                                if isinstance(item, dict) and "value" in item:
-                                    extracted.append(item["value"])
-                    except Exception:
-                        pass
-                if extracted:
-                    deduped = []
-                    for e in extracted:
-                        if not deduped or e != deduped[-1]:
-                            deduped.append(e)
-                    return "".join(deduped)
-            return raw
-
-        text, seen = "", set()
-        for o in outputs:
-            if o.get("type") == "stream":
-                val = _unwrap(o.get("text", ""))
-            elif o.get("type") == "execute_result":
-                val = _unwrap(o.get("data", {}).get("text/plain", ""))
-            else:
-                continue
-            if val not in seen:
-                text += val
-                seen.add(val)
-        return text
 
 # ─── AIDP Environment Defaults ──────────────────────────────────────
 
