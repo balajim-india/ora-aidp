@@ -265,7 +265,7 @@ async def _summarize_cell_code(code: str) -> str:
     loop = asyncio.get_event_loop()
     try:
         resp = await loop.run_in_executor(None, lambda: claude().messages.create(
-            model="claude-sonnet-4-6",
+            model="claude-opus-4-7",
             max_tokens=80,
             timeout=30,
             messages=[{"role": "user", "content":
@@ -624,7 +624,7 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
     text_parts = []
 
     with claude().messages.stream(
-        model="claude-opus-4-6",
+        model="claude-opus-4-7",
         max_tokens=max_tokens,
         timeout=600,  # 10 min timeout for the API call itself
         system=system,
@@ -1306,7 +1306,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
             # Call Sonnet for summary
             summary_resp = claude().messages.create(
-                model="claude-sonnet-4-6",
+                model="claude-opus-4-7",
                 max_tokens=1000,
                 timeout=60,
                 messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
@@ -1572,7 +1572,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # Run the sync API call in a thread to not block the event loop
         try:
             response = await loop.run_in_executor(None, lambda: claude().messages.create(
-                model="claude-opus-4-6",
+                model="claude-opus-4-7",
                 max_tokens=max_tokens,
                 timeout=600,
                 system=system,
@@ -1588,7 +1588,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                     messages = messages[:1] + messages[-2:]
                     try:
                         response = await loop.run_in_executor(None, lambda: claude().messages.create(
-                            model="claude-opus-4-6",
+                            model="claude-opus-4-7",
                             max_tokens=max_tokens,
                             timeout=600,
                             system=system,
@@ -1713,7 +1713,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     # Ensure max_tokens > thinking.budget_tokens (API requirement)
     _final_max = max(max_tokens, 16000)
     final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
-        model="claude-opus-4-6",
+        model="claude-opus-4-7",
         max_tokens=_final_max,
         timeout=600,
         system=system,
@@ -1791,7 +1791,7 @@ The code field must contain ONLY valid executable Python."""
         def _call_streaming():
             text_parts = []
             with claude().messages.stream(
-                model="claude-opus-4-6",
+                model="claude-opus-4-7",
                 max_tokens=128000,
                 system=FIX_PROMPT,
                 messages=[{"role": "user", "content": fix_input}]

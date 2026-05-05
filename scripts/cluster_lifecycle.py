@@ -363,6 +363,12 @@ _SPARK_BUILTIN = {
     "pyspark", "spark", "py4j", "dbutils",
 }
 
+# JVM package roots from Scala/Java imports — NOT Python packages.
+# These leak in when %scala cells aren't filtered by the cell analyzer.
+_JVM_ROOTS = {
+    "java", "javax", "org", "scala", "com", "net", "io",
+}
+
 # Packages provided by aidp_compat — already installed
 _AIDP_PROVIDED = {
     "aidp_compat", "aidp_dbutils", "oidlUtils",
@@ -393,7 +399,7 @@ async def ensure_requirements_installed(
     for name in import_names:
         stripped = name.strip()
         lowered = stripped.lower()
-        if lowered in _STDLIB or lowered in _SPARK_BUILTIN or lowered in _AIDP_PROVIDED:
+        if lowered in _STDLIB or lowered in _SPARK_BUILTIN or lowered in _AIDP_PROVIDED or lowered in _JVM_ROOTS:
             continue
         if not stripped or stripped.startswith("_"):
             continue
@@ -473,7 +479,7 @@ async def ensure_requirements_installed(
     if existing_content.strip() and existing_content.strip() != "EMPTY":
         for line in existing_content.strip().splitlines():
             line = line.strip()
-            if line and not line.startswith("#"):
+            if line and not line.startswith("#") and line != "EMPTY":
                 existing_packages.add(line)
 
     # Check if all missing packages are already in requirements.txt —

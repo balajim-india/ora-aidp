@@ -390,7 +390,7 @@ def _load_bucket_ns_json() -> Dict[str, List[Dict[str, str]]]:
     """Load oci_bucket_tenancy_mapping.json and build mapping in the same format
     as the CSV loader: {bucket_name: [{oci_bucket, oci_namespace}]}.
     Each OCI bucket maps to itself so suggest_oci_path can find it."""
-    json_path = os.path.join(PROJECT_DIR, "reports", "oci_bucket_tenancy_mapping.json")
+    json_path = os.path.join(PROJECT_DIR, "config", "oci_bucket_tenancy_mapping.json")
     if not os.path.exists(json_path):
         return {}
     with open(json_path) as f:

@@ -59,7 +59,7 @@ def load_bucket_ns_mapping(json_path: str = None):
     """Load {bucket_name: namespace} from oci_bucket_tenancy_mapping.json."""
     global _BUCKET_NS
     if json_path is None:
-        json_path = os.path.join(PROJECT_DIR, "reports", "oci_bucket_tenancy_mapping.json")
+        json_path = os.path.join(PROJECT_DIR, "config", "oci_bucket_tenancy_mapping.json")
     if not os.path.exists(json_path):
         print(f"WARNING: {json_path} not found — S3→OCI mapping unavailable")
         return
@@ -1053,7 +1053,7 @@ async def main():
     parser.add_argument("--output",
                         help="Save JSON report to file (optional)")
     parser.add_argument("--bucket-mapping",
-                        default=os.path.join(PROJECT_DIR, "reports", "oci_bucket_tenancy_mapping.json"),
+                        default=os.path.join(PROJECT_DIR, "config", "oci_bucket_tenancy_mapping.json"),
                         help="Path to bucket→namespace JSON (default: %(default)s)")
 
     # AIDP environment
