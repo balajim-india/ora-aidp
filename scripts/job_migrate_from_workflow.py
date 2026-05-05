@@ -51,20 +51,25 @@ import os
 import sys
 from datetime import datetime
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_scripts_dir = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _scripts_dir)
+
+# Only evict build_dag from the kernel cache — it was the one missing 'unwrap'.
+# Do NOT evict context_tools / cell_analyzer / cluster_session / agent_migrate
+# etc.: the kernel loaded those at start-up with correct content; forcing a
+# disk re-read hits the FUSE page-cache which may still show older file versions.
+import glob as _glob
+sys.modules.pop('build_dag', None)
+for _pyc in _glob.glob(os.path.join(_scripts_dir, "__pycache__", "build_dag.cpython-*.pyc")):
+    try:
+        os.remove(_pyc)
+    except OSError:
+        pass
 
 from aidp_executor import AIDPSession
 
-# Workflow functions (fetch, validate, build manifest)
-from build_dag_from_workflow import (
-    fetch_job_definition,
-    extract_tasks_from_job,
-    validate_notebooks_exist,
-    discover_run_deps_for_tasks,
-    build_execution_layers,
-    build_manifest,
-)
-from build_dag import collect_missing_external
+# build_dag_from_workflow and build_dag are imported lazily inside main()
+# (only when --job-key is used, not when --manifest is given).
 
 # ─── Defaults ───────────────────────────────────────────────────────
 
@@ -164,6 +169,14 @@ async def main():
         tprint(f"Parameters: {json.dumps(job.get('parameters', {}))}")
 
     else:
+        # Lazy imports — only needed when --job-key is used
+        from build_dag_from_workflow import (
+            fetch_job_definition, extract_tasks_from_job,
+            validate_notebooks_exist, discover_run_deps_for_tasks,
+            build_execution_layers, build_manifest,
+        )
+        from build_dag import collect_missing_external
+
         # ── Step 1: Fetch workflow definition ──
         tprint(f"Fetching workflow: {args.job_key}")
         job_data = fetch_job_definition(
@@ -311,7 +324,23 @@ async def main():
     am.SIGNER = None
 
     # ── Step 6: Load bucket mapping ──
-    from context_tools import load_bucket_mapping
+    try:
+        from context_tools import load_bucket_mapping
+    except ImportError:
+        import csv as _csv_bm
+        def load_bucket_mapping(csv_path=None):
+            if csv_path is None or not os.path.exists(csv_path):
+                return {}
+            mapping = {}
+            with open(csv_path) as _f:
+                for row in _csv_bm.DictReader(_f):
+                    s3 = row.get("s3_bucket", "").strip()
+                    oci_bucket = row.get("oci_bucket", "").strip()
+                    ns = row.get("oci_namespace", "").strip()
+                    if s3 and oci_bucket and ns:
+                        mapping.setdefault(s3, []).append(
+                            {"oci_bucket": oci_bucket, "oci_namespace": ns})
+            return mapping
     mapping = load_bucket_mapping(args.bucket_mapping)
     tprint(f"Bucket mapping: {len(mapping)} entries loaded")
 
@@ -324,7 +353,54 @@ async def main():
     _cl.OCI_PROFILE = jm.OCI_PROFILE
     _cl._SIGNER = None  # reset cached signer after profile change
 
-    from cluster_session import cluster
+    # Clear stale .pyc so Python re-reads the .py source from FUSE.
+    for _pyc in _glob.glob(os.path.join(_scripts_dir, "__pycache__", "cluster_session*.pyc")):
+        try:
+            os.remove(_pyc)
+        except OSError:
+            pass
+    sys.modules.pop("cluster_session", None)
+
+    try:
+        from cluster_session import cluster
+    except ImportError:
+        try:
+            from cluster_session import ClusterSession
+            cluster = ClusterSession()
+        except ImportError:
+            # FUSE page-cache still serving old cluster_session.py that pre-dates
+            # ClusterSession. Fetch the current content from OCI Object Storage
+            # via the AIDP downloadFileMeta API (bypasses FUSE entirely) and exec().
+            import types
+            import requests as _req_cs
+            from aidp_executor import get_oci_signer
+            _cfg_cs, _sig_cs = get_oci_signer(args.oci_profile)
+            _dl_url = (
+                f"{args.aidp_base}/dataLakes/{args.lake_ocid}"
+                f"/workspaces/{args.workspace_id}/actions/downloadFileMeta"
+            )
+            _cs_remote = os.path.join(_scripts_dir, "cluster_session.py").replace("\\", "/")
+            _r_cs = _req_cs.post(
+                _dl_url, auth=_sig_cs,
+                headers={"Content-Type": "application/json",
+                         "path": _cs_remote, "type": "FILE"},
+                data='{"action": "DOWNLOAD"}', timeout=30)
+            if _r_cs.status_code not in (200, 201):
+                raise RuntimeError(
+                    f"FUSE cache stale and download API failed ({_r_cs.status_code}). "
+                    f"Restart the notebook kernel and retry."
+                )
+            _par_cs = _r_cs.json().get("parUrl")
+            _src_cs = _req_cs.get(_par_cs, timeout=60).text
+            # Compile and exec into a fresh module, bypassing FUSE entirely
+            _mod_cs = types.ModuleType("cluster_session")
+            _mod_cs.__file__ = _cs_remote
+            sys.modules["cluster_session"] = _mod_cs
+            exec(compile(_src_cs, _cs_remote, "exec"), _mod_cs.__dict__)
+            cluster = getattr(_mod_cs, "cluster", None)
+            if cluster is None:
+                cluster = _mod_cs.ClusterSession()
+            tprint("cluster_session loaded via download API (FUSE cache bypass)")
 
     # Bootstrap snippets — replayed on every fresh connect / cluster switch
     tv_file = f"{args.output_base}/{job_name}/task_values.json"

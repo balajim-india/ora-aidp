@@ -108,6 +108,26 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"s3[a]?://", "action": "Translate to oci:// using bucket mapping"},
     {"pattern": r"requests\.post.*slack|send_slack|slack_webhook", "action": "Skip (Slack notification)"},
     {"pattern": r"display\s*\(", "action": "Use display() from aidp_compat"},
+    # dbutils widget/job/notebook replacements — flagged here so Opus sees them in changes_needed
+    {"pattern": r"dbutils\.widgets\.get\s*\(",
+     "action": "Replace dbutils.widgets.get('x') → oidlUtils.parameters.getParameter('x', '') — comment original line, add oidlUtils line below tagged # Oracle tool modification:"},
+    {"pattern": r"dbutils\.jobs\.taskValues\.(get|set)\s*\(",
+     "action": "Replace dbutils.jobs.taskValues.get/set → oidlUtils.parameters.getParameter/setTaskValue — tag # Oracle tool modification:"},
+    # dbutils.fs.* — file system operations
+    {"pattern": r"dbutils\.fs\.(ls|cp|mv|rm|mkdirs|put|head|mount|unmount|mounts|refreshMounts)\s*\(",
+     "action": "dbutils.fs is available via aidp_compat — ensure 'from aidp_compat import dbutils' is present. dbutils.fs.ls/cp/mv/rm/mkdirs/put/head work as-is on AIDP. dbutils.fs.mount/unmount/mounts: comment out — AIDP does not use mount points, use oci:// paths directly"},
+    # dbutils.widgets registration (text/dropdown/combobox/multiselect) — not supported on AIDP
+    {"pattern": r"dbutils\.widgets\.(text|dropdown|combobox|multiselect)\s*\(",
+     "action": "Comment out dbutils.widgets.text/dropdown/combobox/multiselect — widget registration not supported on AIDP. Parameters come from oidlUtils.parameters. Tag: # Oracle tool modification: widget registration not supported on AIDP"},
+    # sc.addJar() — cannot add JARs at runtime on AIDP
+    {"pattern": r"sc\.addJar\s*\(|spark\._jsc\.addJar\s*\(",
+     "action": "Comment out sc.addJar() / spark._jsc.addJar() — AIDP does not support runtime JAR loading. JARs must be installed via cluster libraries API before cluster start. Tag: # Oracle tool modification: sc.addJar() not supported — JAR must be pre-installed via cluster libraries API"},
+    # get_glue_table_s3_location — returns S3 path; AIDP reads from Unity Catalog not S3
+    {"pattern": r"get_glue_table_s3_location\s*\(",
+     "action": "Auto-converted by migration tool: var = get_glue_table_s3_location('db','tbl') -> var = 'db.tbl' (catalog ref). spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Works across cells."},
+    # spark.read.format('org.apache.hudi') — Hudi S3 reads not supported on AIDP
+    {"pattern": r"spark\.read\.format\s*\(\s*[\"'](?:org\.apache\.)?hudi[\"']\s*\)",
+     "action": "Auto-converted by migration tool: spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Original line commented out with # Oracle tool modification note."},
 ]
 
 # Additional risk patterns — flagged in cell_plan["risks"] for Opus to handle
@@ -189,14 +209,22 @@ RISK_PATTERNS = [
         "fix": "Note: TF SavedModel I/O detected. No FUSE workaround needed — FUSE issues resolved.",
     },
     {
-        # %%scala magic cells share the same SparkSession on Databricks but AIDP is
+        # Scala cells using org.json classes — Databricks pre-imports these, AIDP kernel does NOT.
+        # Affects JSONObject, JSONArray, JSONException used in %scala cells.
+        "name": "scala_missing_json_import",
+        "pattern": r"(?:new\s+JSONObject|new\s+JSONArray|JSONObject\s*\(|JSONArray\s*\(|JSONException)",
+        "severity": "LOW",
+        "fix": "Add missing import at top of Scala cell: import org.json.JSONObject (and/or import org.json.JSONArray, import org.json.JSONException) — Databricks pre-imports these, AIDP Scala kernel does NOT",
+    },
+    {
+        # %scala magic cells share the same SparkSession on Databricks but AIDP is
         # Python-only. Opus should port the Scala logic to Python (UDFs, DataFrame ops)
         # rather than skipping — only skip if JVM-specific library has no Python equiv.
         "name": "scala_magic",
-        "pattern": r"^%%scala",
+        "pattern": r"^%scala",
         "severity": "HIGH",
         "fix": (
-            "%%scala cell — AIDP kernel is Python-only. Port to Python: "
+            "%scala cell — AIDP kernel is Python-only. Port to Python: "
             "(1) Scala UDF registrations → spark.udf.register('name', python_fn, ReturnType()); "
             "(2) DataFrame ops → PySpark equivalents. "
             "Use run_on_cluster to verify. Only comment out if JVM-only library (e.g. entity_decrypt) — "
@@ -214,6 +242,37 @@ RISK_PATTERNS = [
             "(safe on AIDP). If originally a Scala UDF, re-register as Python UDF: "
             "spark.udf.register('name', python_fn, StringType()). "
             "Use run_on_cluster to test the Python UDF returns expected results."
+        ),
+    },
+    {
+        "name": "entity_decrypt_udf",
+        "pattern": r"entity_decrypt|EntityDecrypt|entity_encrypt|EntityEncrypt",
+        "severity": "HIGH",
+        "fix": (
+            "entity_decrypt/entity_encrypt UDF requires AWS Secrets Manager keys — not available on OCI. "
+            "Comment out the call and add: # Oracle tool modification: entity_decrypt disabled — "
+            "AWS Secrets Manager not available on OCI"
+        ),
+    },
+    {
+        "name": "aws_credentials",
+        "pattern": r"AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_DEFAULT_REGION|aws_access_key_id|aws_secret_access_key",
+        "severity": "HIGH",
+        "fix": (
+            "AWS credentials detected — not available on OCI AIDP. "
+            "AIDP uses OCI Resource Principal auth (no keys needed). "
+            "Comment out AWS credential setup. For S3 access use aidp_compat.s3_compat or translate_path() + spark.read. "
+            "Tag: # Oracle tool modification: AWS credentials not available on OCI — using Resource Principal"
+        ),
+    },
+    {
+        "name": "databricks_cluster_id",
+        "pattern": r"""['"]\d{4}-\d{6}-[a-z0-9]{8}['"]|clusterName\s*=\s*['"][^'"]+['"]|cluster_id\s*=\s*['"][0-9a-f\-]{36}['"]""",
+        "severity": "MEDIUM",
+        "fix": (
+            "Hardcoded Databricks cluster ID detected. "
+            "Comment out and replace with AIDP cluster ID or remove if not needed. "
+            "Tag: # Oracle tool modification: Databricks cluster ID removed — not applicable on AIDP"
         ),
     },
 ]
@@ -513,6 +572,24 @@ def _strip_comments(source: str) -> str:
     return '\n'.join(lines)
 
 
+def _is_unconditional_notebook_exit(source: str) -> bool:
+    """Return True if source contains an unconditional notebook.exit() call.
+
+    Unconditional = the exit line has zero indentation (not inside if/for/try/etc).
+    A line inside a conditional block is always indented by at least one space/tab.
+    """
+    for line in source.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if (stripped.startswith("oidlUtils.notebook.exit(") or
+                stripped.startswith("dbutils.notebook.exit(")):
+            indent = len(line) - len(stripped)
+            if indent == 0:
+                return True
+    return False
+
+
 def analyze_cell_static(cell_index: int, cell_source: str,
                         all_cells: List[str], prior_plans: List[dict]) -> dict:
     """Static analysis of a single cell - no API calls needed.
@@ -560,6 +637,11 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', active_source)
         if m:
             plan["changes_needed"].append(f"Inline notebook.run target: {m.group(1)}")
+        if "dbutils.notebook.run(" in active_source:
+            plan["changes_needed"].append(
+                "Convert dbutils.notebook.run(path, timeout, params) → oidlUtils.notebook.run(path, timeout, params) "
+                "if inlining is not available — tag # Oracle tool modification:"
+            )
         return plan
 
     # Extract storage paths (active code only)
@@ -740,6 +822,24 @@ async def analyze_notebook_cells(
 
         plan = analyze_cell_static(i, source, all_sources, plans)
         plans.append(plan)
+
+        # Stop analyzing cells after an unconditional notebook.exit()
+        # Cells after an unconditional exit will never execute — no point migrating them.
+        if _is_unconditional_notebook_exit(source):
+            _log(f"Cell {i}: unconditional notebook.exit() — skipping {len(all_sources) - i - 1} subsequent cell(s)")
+            for j in range(i + 1, len(all_sources)):
+                plans.append({
+                    "cell_index": j,
+                    "action": "skip_after_exit",
+                    "changes_needed": [],
+                    "storage_paths": [],
+                    "table_refs": [],
+                    "fuse_risks": [],
+                    "databricks_patterns": [],
+                    "is_run_cell": False,
+                    "skip_reason": "unreachable — after unconditional notebook.exit()",
+                })
+            break
 
     # Phase 1b: Cross-cell stale lazy eval detection
     # Must run after all plans are built so we have all_sources in scope.

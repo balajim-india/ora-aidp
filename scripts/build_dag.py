@@ -35,9 +35,45 @@ DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 MAX_RECURSION_DEPTH = 10
 
 
+def _unwrap_aidp_text(raw_text: str) -> str:
+    """Extract text from AIDP JSON-wrapped output: [{"type":"TEXT_PLAIN","value":"..."}]."""
+    if not raw_text:
+        return ""
+    try:
+        items = json.loads(raw_text, strict=False)
+        if isinstance(items, list):
+            parts = [item["value"] for item in items if isinstance(item, dict) and "value" in item]
+            if parts:
+                return "".join(parts)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    if "][" in raw_text:
+        extracted = []
+        for chunk in re.split(r'\]\s*\[', raw_text):
+            chunk = chunk.strip()
+            if not chunk.startswith("["):
+                chunk = "[" + chunk
+            if not chunk.endswith("]"):
+                chunk = chunk + "]"
+            try:
+                items = json.loads(chunk, strict=False)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and "value" in item:
+                            extracted.append(item["value"])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if extracted:
+            deduped = []
+            for e in extracted:
+                if not deduped or e != deduped[-1]:
+                    deduped.append(e)
+            return "".join(deduped)
+    return raw_text
+
+
 def unwrap(outputs):
     """Extract text from AIDP session outputs, handling JSON wrapping."""
-    from context_tools import _unwrap_aidp_text
     text = ""
     seen = set()
     for o in outputs:

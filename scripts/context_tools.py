@@ -235,10 +235,16 @@ print(json.dumps(catalog))
 # ─── Dependent Notebook Context ──────────────────────────────────────
 
 def extract_notebook_dependencies(source: str) -> List[str]:
-    """Extract %run and dbutils.notebook.run paths from source."""
+    """Extract %run and dbutils.notebook.run paths from source (comments excluded)."""
+    # Strip comments before scanning so commented-out %run / notebook.run lines
+    # are not treated as real dependencies.
+    active = "\n".join(
+        l for l in source.splitlines()
+        if l.strip() and not l.strip().startswith("#")
+    )
     deps = []
     # %run magic (absolute and relative paths)
-    for match in re.findall(r'%run\s+([^\s$]+)', source):
+    for match in re.findall(r'%run\s+([^\s$]+)', active):
         clean = re.sub(r'\$\w+', '', match).strip()
         # Strip surrounding quotes
         if clean and clean[0] in ('"', "'") and clean[-1] == clean[0]:
@@ -246,10 +252,10 @@ def extract_notebook_dependencies(source: str) -> List[str]:
         if clean:
             deps.append(clean)
     # dbutils.notebook.run
-    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
         deps.append(match)
     # oidlUtils.notebook.run
-    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
         deps.append(match)
     return deps
 
