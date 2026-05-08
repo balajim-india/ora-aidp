@@ -523,6 +523,28 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
 
 CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
 
+CRITICAL — NEVER drop or delete a cell:
+The migrated notebook MUST have the same cell count as the source. At most, comment out
+the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
+must remain in the notebook. Utility cells often define helpers (functions, constants)
+that downstream cells or other notebooks (via %run) depend on; silently dropping such a
+cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
+migrate a cell's logic, comment all of it out — never delete.
+
+CRITICAL — AWS / boto3 / Glue dependencies have NO AWS SDK on AIDP:
+ANY AWS-specific code (boto3.client('glue'/'s3'/'secretsmanager'/'sts'/etc.), boto3.resource,
+boto3.session.Session, sagemaker SDK, AWS-only imports) WILL fail with ModuleNotFoundError
+on AIDP. For each such helper, replace IN-PLACE in the SAME notebook with the AIDP-native
+equivalent — DO NOT comment out as "unused". "Unused-in-this-notebook" is NEVER safe because
+utility notebooks define helpers consumed via %run by parent notebooks.
+Tag every replacement with "# Oracle tool modification: replaced AWS X with AIDP equivalent".
+Common patterns:
+  - boto3 Glue table location lookups → spark.sql DESCRIBE FORMATTED (see Glue example below)
+  - boto3 S3 read/write → spark.read.X(oci://...) / use suggest_oci_path tool first
+  - boto3 SecretsManager → aidp_compat.secrets or OCI Vault
+For services not listed, define a local AIDP equivalent inline using Spark catalog,
+aidp_compat, or OCI SDK — keep the function signature identical so callers don't break.
+
 Context:
 - aidp_compat is installed as a cluster library (just import it, no sys.path needed)
 - spark and sc are pre-initialized
@@ -636,8 +658,29 @@ CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
-  1. Do NOT replace runtime path functions (get_glue_table_s3_location, etc.) with hardcoded OCI paths.
-     These functions resolve the path via DESCRIBE FORMATTED on the registered table. Keep them as-is.
+  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
+     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
+     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
+     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
+     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
+     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
+     assumption. Example replacement:
+
+       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
+       # All Glue tables are available on AIDP metastore — refer by database and table name.
+       def get_glue_table_s3_location(database_name, table_name):
+           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
+           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
+           try:
+               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
+               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
+               location = location.replace("-__PLACEHOLDER__", "")
+               return location
+           except Exception as error:
+               raise error
+
+     Comment out (do not delete) the original boto3 imports and Glue client setup with
+     "# Oracle tool modification: AWS SDK not available on AIDP".
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -946,7 +989,7 @@ AIDP_SPARK_CONFIG_CELL = """\
 # AIDP performance configuration — applied automatically by migration tool
 # Some configs are cluster-level static (e.g. maxResultSize) — wrap all in try/except
 for _k, _v in [
-    ("spark.sql.execution.arrow.pyspark.enabled", "true"),
+    ("spark.sql.execution.arrow.pyspark.enabled", "false"),
     # spark.driver.maxResultSize is static — set at cluster level, not at runtime
     ("spark.sql.execution.arrow.maxRecordsPerBatch", "100"),  # LOW: prevents driver OOM on 64GB cluster when converting large DFs via toPandas()
     ("spark.sql.constraintPropagation.enabled", "false"),
@@ -1890,7 +1933,7 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     """Programmatic pre-processing applied to every cell source BEFORE Opus migration.
 
     Handles transformations that Opus cannot reliably do on its own:
-    1. pandas S3 reads → spark.read + toPandas() (pandas cannot read oci:// directly)
+    1. pandas S3 reads → wrap path with translate_path() (ocifs handles oci://)
     2. Old /Workspace/ internal paths → migrated paths from dep_path_map
     """
     if not source or not source.strip():
@@ -1898,28 +1941,27 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
 
     import re as _re
 
-    # ── 1. pandas S3 reads → spark.read + toPandas() ──────────────────
-    # pd.read_csv("s3://bucket/path") → spark.read.csv(translate_path("s3://..."), header=True, inferSchema=True).toPandas()
+    # ── 1. pandas S3 reads → wrap path with translate_path() ──────────
+    # pandas stays pandas (ocifs is installed on the cluster, so pd.read_*
+    # can read oci:// directly). Only the s3:// path is rewritten; all
+    # other kwargs (sep, header, columns, storage_options, ...) are kept.
     _PD_S3_PATTERNS = [
         (
             _re.compile(r'pd\.read_csv\s*\(\s*(["\'])s3a?://([^"\']+)\1([^)]*)\)'),
             lambda m: (
-                f'spark.read.csv(translate_path("s3://{m.group(2)}"), header=True, inferSchema=True)'
-                f'.toPandas()  # Oracle tool modification: pd.read_csv s3 → spark.read.csv + toPandas'
+                f'pd.read_csv(translate_path("s3://{m.group(2)}"){m.group(3)})'
             ),
         ),
         (
             _re.compile(r'pd\.read_parquet\s*\(\s*(["\'])s3a?://([^"\']+)\1([^)]*)\)'),
             lambda m: (
-                f'spark.read.parquet(translate_path("s3://{m.group(2)}))'
-                f'.toPandas()  # Oracle tool modification: pd.read_parquet s3 → spark.read.parquet + toPandas'
+                f'pd.read_parquet(translate_path("s3://{m.group(2)}"){m.group(3)})'
             ),
         ),
         (
             _re.compile(r'pd\.read_json\s*\(\s*(["\'])s3a?://([^"\']+)\1([^)]*)\)'),
             lambda m: (
-                f'spark.read.json(translate_path("s3://{m.group(2)}"))'
-                f'.toPandas()  # Oracle tool modification: pd.read_json s3 → spark.read.json + toPandas'
+                f'pd.read_json(translate_path("s3://{m.group(2)}"){m.group(3)})'
             ),
         ),
     ]
@@ -2984,12 +3026,34 @@ async def process_notebook(
         catalog_context = load_catalog_snapshot()
         deps = extract_notebook_dependencies(readable)
         downloaded_deps = {}
+        # Resolve relative %run paths against the parent task notebook's
+        # directory before downloading (mirrors ensure_migrated/process_job).
+        # Without this, raw "./X" tokens reach download_notebook unchanged
+        # and produce spurious 404s in logs.
+        # Use parent's directory regardless of whether notebook_path is
+        # absolute (/Workspace/...) or workspace-relative (GIT/...). dirname()
+        # returns "" for a bare filename — in that case the fix simply doesn't
+        # fire and behavior matches the original.
+        _parent_dir = os.path.dirname(notebook_path)
         for dep in deps:
-            dep_normalized = dep.lstrip("/")
+            # Treat as relative ONLY when it actually looks relative.
+            # `Workspace/X` (no leading slash but absolute-looking) is treated
+            # as absolute — matches the original code's behavior.
+            _is_relative = dep.startswith("./") or dep.startswith("../") or (
+                not dep.startswith("/") and not dep.startswith("Workspace/")
+            )
+            if _is_relative and _parent_dir:
+                dep_abs = os.path.normpath(os.path.join(_parent_dir, dep))
+            else:
+                dep_abs = dep
+            if not dep_abs.endswith(".ipynb"):
+                dep_abs += ".ipynb"
+            # Manifest-driven override: swap when naive resolution misses
+            dep_abs = _resolve_relative_dep(notebook_path, dep_abs)
+            # Strip /Workspace/ for the AIDP downloadFileMeta API
+            dep_normalized = dep_abs.lstrip("/")
             if dep_normalized.startswith("Workspace/"):
                 dep_normalized = dep_normalized[len("Workspace/"):]
-            if not dep_normalized.endswith(".ipynb"):
-                dep_normalized += ".ipynb"
             dep_content = download_notebook(dep_normalized)
             if dep_content:
                 downloaded_deps[dep_normalized] = dep_content
@@ -4201,6 +4265,49 @@ MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
 
+# Manifest-driven dep resolution override.
+# Populated by job_migrate_from_workflow.py at startup from the validated manifest:
+#   { parent_notebook_path : [ resolved_full_child_paths ] }
+# Used as a fallback by _resolve_relative_dep when naive parent_dir+relative
+# resolution produces a path that does not exist on the cluster (e.g., source
+# notebook has a stale `%run ./X` whose actual file is in a sibling folder).
+# Empty dict = override disabled (legacy behavior).
+_DEP_RESOLUTION: Dict[str, List[str]] = {}
+
+
+def set_dep_resolution(mapping: Dict[str, List[str]]) -> None:
+    """Install a parent->[resolved_children] map from a validated manifest.
+    Replaces any prior map. Pass {} to disable."""
+    global _DEP_RESOLUTION
+    _DEP_RESOLUTION = mapping or {}
+
+
+def _resolve_relative_dep(parent_path: str, naive_resolved: str) -> str:
+    """Return the manifest-listed path for `naive_resolved` if (a) the parent
+    has a manifest entry, (b) `naive_resolved` is missing from the manifest's
+    children for that parent, and (c) exactly one manifest child has the
+    same basename. Otherwise return `naive_resolved` unchanged.
+
+    The override only kicks in when the source notebook's `%run ./X` resolves
+    to a path that doesn't match anything the manifest validated for that
+    parent. Avoids touching the 95% happy-path."""
+    if not _DEP_RESOLUTION:
+        return naive_resolved
+    children = _DEP_RESOLUTION.get(parent_path)
+    if not children:
+        return naive_resolved
+    # Exact match — naive resolution is correct, no override
+    if naive_resolved in children:
+        return naive_resolved
+    # Fall back to basename match against manifest children for this parent
+    bn = os.path.basename(naive_resolved)
+    matches = [c for c in children if os.path.basename(c) == bn]
+    if len(matches) == 1:
+        tprint(f"[manifest-resolved] {naive_resolved} -> {matches[0]} (parent={parent_path})")
+        return matches[0]
+    # 0 or 2+ matches — leave unchanged so existing failure paths trigger
+    return naive_resolved
+
 # ── Databricks job_id → AIDP job_key mapping (per-job) ────────────────
 # Populated from manifest field "db_to_aidp_job_map" at job start.
 # Used by _normalize_job_triggers to rewrite Databricks job-trigger calls
@@ -4574,6 +4681,11 @@ else:
     for dep_path, dep_params in sub_deps:
         if not dep_path.startswith("/"):
             dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
+        # Manifest override: when naive resolution produces a path the manifest
+        # didn't validate for this parent, swap it for the manifest's basename
+        # match (if unique). No-op when the manifest is empty or the path is
+        # already a known child of this parent.
+        dep_path = _resolve_relative_dep(notebook_path, dep_path)
         resolved_sub_deps.append((dep_path, dep_params))
     if resolved_sub_deps:
         tprint(f"{indent}[dep] {normalized} has {len(resolved_sub_deps)} sub-deps: {[d[0] for d in resolved_sub_deps]}")
@@ -5136,6 +5248,7 @@ else:
                 for dep_path, dep_params in run_deps:
                     if not dep_path.startswith("/"):
                         dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
+                    dep_path = _resolve_relative_dep(nb_path, dep_path)
                     resolved_deps.append((dep_path, dep_params))
                 # Deduplicate
                 seen = set()

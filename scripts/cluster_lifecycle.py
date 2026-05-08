@@ -30,8 +30,16 @@ DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wuj
 WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 OCI_PROFILE = "NAVI"
 
-# aidp_compat wheel path on the shared workspace
-AIDP_COMPAT_WHL = "/Workspace/migration-dependencies/aidp_compat-0.4.0-py3-none-any.whl"
+# aidp_compat wheel: install path (used when nothing is installed yet) and a
+# match prefix (used to recognize any already-installed aidp_compat version
+# so we don't trigger a reinstall when the user has manually upgraded).
+AIDP_COMPAT_WHL = "/Workspace/migration-dependencies/aidp_compat-0.5.0-py3-none-any.whl"
+AIDP_COMPAT_PREFIX = "/Workspace/migration-dependencies/aidp_compat-"
+
+
+def _is_aidp_compat_lib(path: str) -> bool:
+    """Recognize any aidp_compat-*.whl version as 'installed'."""
+    return path.startswith(AIDP_COMPAT_PREFIX) and path.endswith(".whl")
 
 # ─── OCI Signer ────────────────────────────────────────────────────────
 
@@ -190,26 +198,25 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
         timeout: max seconds to wait for install (default 5 min)
     """
     libs = get_installed_libraries(cluster_id)
-    existing_paths = {lib.get("path", "") for lib in libs}
+    matched_libs = [lib for lib in libs if _is_aidp_compat_lib(lib.get("path", ""))]
+    # When multiple aidp_compat versions are listed (e.g. an old FAILED entry
+    # alongside a new INSTALLED one after a manual upgrade), prefer the
+    # INSTALLED/RESOLVED one so we don't clobber a working install.
+    healthy = next((l for l in matched_libs if l.get("status", "") in ("INSTALLED", "RESOLVED")), None)
+    pending = next((l for l in matched_libs if l.get("status", "") not in ("INSTALLED", "RESOLVED", "FAILED", "SKIPPED")), None)
+    failed = next((l for l in matched_libs if l.get("status", "") in ("FAILED", "SKIPPED")), None)
 
-    if AIDP_COMPAT_WHL in existing_paths:
-        # Check status — might be installed but failed
-        for lib in libs:
-            if lib.get("path") == AIDP_COMPAT_WHL:
-                status = lib.get("status", "")
-                if status in ("INSTALLED", "RESOLVED"):
-                    print(f"[cluster-lifecycle] aidp_compat already installed on {cluster_id[:12]}...", flush=True)
-                    return
-                elif status in ("FAILED", "SKIPPED"):
-                    print(f"[cluster-lifecycle] aidp_compat status is {status}, re-installing...", flush=True)
-                    install_library(cluster_id, AIDP_COMPAT_WHL)
-                    break
-                else:
-                    # PENDING, INSTALLING — wait for it
-                    print(f"[cluster-lifecycle] aidp_compat status is {status}, waiting...", flush=True)
-                    break
+    if healthy is not None:
+        print(f"[cluster-lifecycle] aidp_compat already installed ({healthy.get('path','')}) on {cluster_id[:12]}...", flush=True)
+        return
+    elif pending is not None:
+        # PENDING / INSTALLING — let the poll loop wait for it
+        print(f"[cluster-lifecycle] aidp_compat ({pending.get('path','')}) status is {pending.get('status','')}, waiting...", flush=True)
+    elif failed is not None:
+        print(f"[cluster-lifecycle] aidp_compat ({failed.get('path','')}) status is {failed.get('status','')}, re-installing from {AIDP_COMPAT_WHL}...", flush=True)
+        install_library(cluster_id, AIDP_COMPAT_WHL)
     else:
-        print(f"[cluster-lifecycle] aidp_compat not found on {cluster_id[:12]}..., installing...", flush=True)
+        print(f"[cluster-lifecycle] aidp_compat not found on {cluster_id[:12]}..., installing from {AIDP_COMPAT_WHL}...", flush=True)
         install_library(cluster_id, AIDP_COMPAT_WHL)
 
     # Poll until installed
@@ -220,22 +227,22 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
         elapsed += poll_interval
 
         libs = get_installed_libraries(cluster_id)
-        for lib in libs:
-            if lib.get("path") == AIDP_COMPAT_WHL:
-                status = lib.get("status", "")
-                if status in ("INSTALLED", "RESOLVED"):
-                    print(f"[cluster-lifecycle] aidp_compat installed successfully.", flush=True)
-                    return
-                elif status == "FAILED":
-                    msg = lib.get("stateMessage", "")
-                    raise RuntimeError(
-                        f"aidp_compat install FAILED on cluster {cluster_id}: {msg}")
-                else:
-                    print(f"[cluster-lifecycle] aidp_compat: {status} ({elapsed}s / {timeout}s)", flush=True)
-                break
+        matched_libs = [lib for lib in libs if _is_aidp_compat_lib(lib.get("path", ""))]
+        healthy = next((l for l in matched_libs if l.get("status", "") in ("INSTALLED", "RESOLVED")), None)
+        pending = next((l for l in matched_libs if l.get("status", "") not in ("INSTALLED", "RESOLVED", "FAILED", "SKIPPED")), None)
+        failed = next((l for l in matched_libs if l.get("status", "") in ("FAILED", "SKIPPED")), None)
+        if healthy is not None:
+            print(f"[cluster-lifecycle] aidp_compat installed successfully ({healthy.get('path','')}).", flush=True)
+            return
+        elif pending is not None:
+            print(f"[cluster-lifecycle] aidp_compat ({pending.get('path','')}): {pending.get('status','')} ({elapsed}s / {timeout}s)", flush=True)
+        elif failed is not None:
+            msg = failed.get("stateMessage", "")
+            raise RuntimeError(
+                f"aidp_compat install FAILED on cluster {cluster_id} ({failed.get('path','')}): {msg}")
         else:
             # Library disappeared from list — re-install
-            print(f"[cluster-lifecycle] aidp_compat disappeared, re-installing...", flush=True)
+            print(f"[cluster-lifecycle] aidp_compat disappeared, re-installing from {AIDP_COMPAT_WHL}...", flush=True)
             install_library(cluster_id, AIDP_COMPAT_WHL)
 
     print(f"[cluster-lifecycle] WARNING: aidp_compat install did not confirm "

@@ -150,6 +150,26 @@ async def main():
         if args.job_name:
             job["job_name"] = job_name
 
+        # Build a parent->[resolved_child_paths] map from the manifest's
+        # validated run_deps tree. Used by job_migrate._resolve_relative_dep()
+        # to override naive parent_dir+relative resolution when a source
+        # notebook has a stale `%run ./X` whose actual file is elsewhere.
+        import job_migrate as _job_migrate
+        _dep_resolution: dict = {}
+        def _walk(parent: str, deps: list) -> None:
+            _dep_resolution.setdefault(parent, [])
+            for d in deps or []:
+                child = d.get("path")
+                if child:
+                    _dep_resolution[parent].append(child)
+                    _walk(child, d.get("nested_deps", []))
+        for _t in job.get("tasks", []):
+            _walk(_t["notebook_path"], _t.get("run_deps", []))
+        if _dep_resolution:
+            _job_migrate.set_dep_resolution(_dep_resolution)
+            _entries = sum(len(v) for v in _dep_resolution.values())
+            tprint(f"Dep resolution map: {len(_dep_resolution)} parents, {_entries} edges")
+
         # Apply --param overrides
         param_overrides = {}
         for p in args.param:

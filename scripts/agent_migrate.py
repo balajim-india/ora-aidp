@@ -425,6 +425,21 @@ Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
+CRITICAL — NEVER drop or delete a cell:
+The migrated notebook MUST have the same cell count as the source. At most, comment out
+the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
+must remain in the notebook. Utility cells often define helpers (functions, constants)
+that downstream cells or other notebooks (via %run) depend on; silently dropping such a
+cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
+migrate a cell's logic, comment all of it out — never delete.
+
+CONDITIONAL — oidlUtils Java type coercion (only when this specific error appears):
+If the failure output contains "Py4JException" with a message like
+"Method <name>([class java.lang.String, class java.lang.Integer/Boolean/Double]) does not exist",
+the JVM method requires a Java String. Cast the Python value to str:
+  oidlUtils.parameters.setTaskValue("alert_promise_tables", str(value))
+Do NOT preemptively cast values — only apply this fix when the Py4J type-mismatch error fires.
+
 Key AIDP facts:
 - aidp_compat is installed as a cluster library (just import it directly)
 - spark and sc are pre-initialized
@@ -463,8 +478,29 @@ CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
 - CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
-  1. Do NOT replace runtime path functions (get_glue_table_s3_location, etc.) with hardcoded OCI paths.
-     These functions resolve the path via DESCRIBE FORMATTED on the registered table. Keep them as-is.
+  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
+     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
+     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
+     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
+     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
+     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
+     assumption. Example replacement:
+
+       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
+       # All Glue tables are available on AIDP metastore — refer by database and table name.
+       def get_glue_table_s3_location(database_name, table_name):
+           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
+           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
+           try:
+               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
+               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
+               location = location.replace("-__PLACEHOLDER__", "")
+               return location
+           except Exception as error:
+               raise error
+
+     Comment out (do not delete) the original boto3 imports and Glue client setup with
+     "# Oracle tool modification: AWS SDK not available on AIDP".
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -1710,7 +1746,8 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     if tool_results:
         messages.append({"role": "user", "content": tool_results})
 
-    # Ensure max_tokens > thinking.budget_tokens (API requirement)
+    # claude-opus-4-7 requires thinking.type=adaptive (effort controls budget).
+    # The legacy {"type":"enabled","budget_tokens":N} format returns 400 for this model.
     _final_max = max(max_tokens, 16000)
     final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
         model="claude-opus-4-7",
@@ -1718,7 +1755,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         timeout=600,
         system=system,
         messages=messages,
-        thinking={"type": "enabled", "budget_tokens": 10000},
+        thinking={"type": "adaptive"},
         temperature=1,
         # No tools - forces text response
     ))

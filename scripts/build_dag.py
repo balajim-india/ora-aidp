@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import json
 import os
+import posixpath
 import re
 import sys
 
@@ -178,8 +179,9 @@ def _normalize_ws_path(path):
     else:
         path = f"/Workspace/{path}"
     # Resolve '..' and '.' segments (e.g. /Workspace/GIT/src/notebooks/../scripts/utils.ipynb
-    #   -> /Workspace/GIT/src/scripts/utils.ipynb)
-    path = os.path.normpath(path)
+    #   -> /Workspace/GIT/src/scripts/utils.ipynb). Use posixpath so a Windows
+    # client doesn't collapse '/' to '\' in paths shipped to the Linux cluster.
+    path = posixpath.normpath(path)
     return path
 
 
