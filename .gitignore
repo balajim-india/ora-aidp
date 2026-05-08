@@ -57,3 +57,14 @@ tools/
 
 # Claude Code
 .claude/
+
+# AIDP Deploy extension
+.aidp/
+aidp-deploy.config.json
+AGENTS.md
+
+# Other AI IDE extensions
+.clinerules
+.cursor/
+.windsurfrules
+.github/copilot-instructions.md

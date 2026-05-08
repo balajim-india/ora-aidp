@@ -23,11 +23,13 @@ import argparse
 import asyncio
 import json
 import os
+import posixpath
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession
+from context_tools import _unwrap_aidp_text
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
@@ -37,7 +39,6 @@ MAX_RECURSION_DEPTH = 10
 
 def unwrap(outputs):
     """Extract text from AIDP session outputs, handling JSON wrapping."""
-    from context_tools import _unwrap_aidp_text
     text = ""
     seen = set()
     for o in outputs:
@@ -63,15 +64,18 @@ async def run(session, code, timeout=60):
 
 
 async def discover_notebooks(session, workspace_root):
-    """List all .ipynb files under a workspace directory."""
+    """List all .ipynb files under a workspace directory (or return the single file)."""
     result = await run(session, f"""
 import os, json
 base = "/Workspace/{workspace_root}"
 nbs = []
-for root, dirs, files in os.walk(base):
-    for f in files:
-        if f.endswith(".ipynb"):
-            nbs.append(os.path.join(root, f)[len(base)+1:])
+if os.path.isfile(base) and base.endswith(".ipynb"):
+    nbs.append(os.path.basename(base))
+else:
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            if f.endswith(".ipynb"):
+                nbs.append(os.path.join(root, f)[len(base)+1:])
 print(json.dumps(nbs))
 """, timeout=60)
     output = unwrap(result.get("outputs", []))
@@ -90,11 +94,18 @@ import json, os, re
 base = "/Workspace/{workspace_root}"
 deps = {{}}
 
-for root, dirs, files in os.walk(base):
-    for f in files:
-        if not f.endswith(".ipynb"):
-            continue
-        path = os.path.join(root, f)
+# Collect notebook paths to process
+_nb_paths = []
+if os.path.isfile(base) and base.endswith(".ipynb"):
+    _nb_paths.append(base)
+    base = os.path.dirname(base)
+else:
+    for root, dirs, files in os.walk(base):
+        for f in files:
+            if f.endswith(".ipynb"):
+                _nb_paths.append(os.path.join(root, f))
+
+for path in _nb_paths:
         rel = path[len(base)+1:]
         try:
             with open(path) as fh:
@@ -108,8 +119,9 @@ for root, dirs, files in os.walk(base):
                 if cell.get("cell_type") == "code" and src.strip():
                     code_cells += 1
 
-                # %run
-                for m in re.findall(r'%run\\s+([^\\n#]+)', src):
+                # %run (only uncommented lines)
+                _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
+                for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                     target = m.strip()
                     if target.startswith('"') or target.startswith("'"):
                         q = target[0]
@@ -132,8 +144,8 @@ for root, dirs, files in os.walk(base):
                         target += ".ipynb"
                     runs.append(target)
 
-                # dbutils.notebook.run
-                for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\'\\)]', src):
+                # dbutils.notebook.run (only uncommented lines)
+                for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\'\\)]', _active_src):
                     target = m.strip()
                     if target.startswith("/Workspace/{workspace_root}/"):
                         target = target[len("/Workspace/{workspace_root}/"):]
@@ -155,20 +167,30 @@ print(json.dumps(deps))
         return {}
 
 
+def _normalize_ws_path(path):
+    """Normalize workspace paths: ensure /Workspace/ prefix, .ipynb suffix, resolve '..' segments."""
+    path = path.rstrip("/")
+    if not path.endswith(".ipynb"):
+        path += ".ipynb"
+    if path.startswith("/Workspace/"):
+        pass
+    elif path.startswith("/"):
+        path = f"/Workspace{path}"
+    else:
+        path = f"/Workspace/{path}"
+    # Resolve '..' and '.' segments (e.g. /Workspace/GIT/src/notebooks/../scripts/utils.ipynb
+    #   -> /Workspace/GIT/src/scripts/utils.ipynb). Use posixpath so a Windows
+    # client doesn't collapse '/' to '\' in paths shipped to the Linux cluster.
+    path = posixpath.normpath(path)
+    return path
+
+
 async def scan_external_notebook(session, notebook_path):
     """Read a single notebook on the cluster and extract its %run / notebook.run targets.
 
     Returns (exists: bool, runs: list[str]) where runs are raw target paths.
     """
-    if not notebook_path.endswith(".ipynb"):
-        notebook_path += ".ipynb"
-    # Normalize: /Users/x -> /Workspace/Users/x, /Workspace/Users/x -> as-is
-    if notebook_path.startswith("/Workspace/"):
-        full_path = notebook_path
-    elif notebook_path.startswith("/"):
-        full_path = f"/Workspace{notebook_path}"
-    else:
-        full_path = f"/Workspace/{notebook_path}"
+    full_path = _normalize_ws_path(notebook_path)
 
     result = await run(session,f"""
 import json, os, re
@@ -183,8 +205,9 @@ else:
         runs = []
         for cell in nb.get("cells", []):
             src = "".join(cell.get("source", []))
+            _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
             # %run
-            for m in re.findall(r'%run\\s+([^\\n#]+)', src):
+            for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                 target = m.strip()
                 if target.startswith('"') or target.startswith("'"):
                     q = target[0]
@@ -197,28 +220,47 @@ else:
                     target += ".ipynb"
                 runs.append(target)
             # dbutils.notebook.run
-            for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+            for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
                 target = m.strip()
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
             # oidlUtils.notebook.run
-            for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', src):
+            for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
                 target = m.strip()
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
-        print(json.dumps({{"exists": True, "runs": list(set(runs))}}))
+        # Resolve relative paths against parent notebook's directory
+        parent_dir = os.path.dirname(path)
+        resolved = []
+        for r in runs:
+            if not r.startswith("/"):
+                r = os.path.normpath(os.path.join(parent_dir, r))
+            resolved.append(r)
+        print(json.dumps({{"exists": True, "runs": list(set(resolved))}}))
     except Exception as e:
         print(json.dumps({{"exists": True, "runs": [], "error": str(e)[:100]}}))
-""", timeout=30)
+""", timeout=60)
     output = unwrap(result.get("outputs", []))
     try:
         data = json.loads(output)
         return data.get("exists", False), data.get("runs", [])
-    except:
-        print(f"  WARNING: Could not scan {notebook_path}: {output[:200]}")
-        return False, []
+    except Exception as e:
+        # Retry once — transient cluster issues can return bad output
+        print(f"  WARNING: scan attempt 1 failed for {notebook_path}: {str(e)[:100]} output={output[:200]}")
+        try:
+            result2 = await run(session, f"""
+import json, os
+path = {json.dumps(full_path)}
+print(json.dumps({{"exists": os.path.exists(path), "runs": []}}))
+""", timeout=60)
+            output2 = unwrap(result2.get("outputs", []))
+            data2 = json.loads(output2)
+            return data2.get("exists", False), data2.get("runs", [])
+        except Exception as e2:
+            print(f"  WARNING: scan attempt 2 failed for {notebook_path}: {str(e2)[:100]}")
+            return False, []
 
 
 async def resolve_run_deps_recursive(session, workspace_root, deps):
@@ -238,6 +280,7 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
 
     async def _resolve_external(path, depth):
         """Recursively resolve a single external notebook path."""
+        path = _normalize_ws_path(path)
         if path in _ext_cache:
             return _ext_cache[path]
 
@@ -252,7 +295,27 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
         _ext_cache[path] = {"path": path, "location": "external", "exists": None,
                             "nested_deps": [], "note": "circular dependency"}
 
+        original_path = path
         exists, child_runs = await scan_external_notebook(session, path)
+
+        # If not found, retry with name variants: space↔underscore, hyphen→underscore
+        if not exists:
+            variants = set()
+            alt_path = path.replace(" ", "_") if " " in path else path.replace("_", " ")
+            variants.add(_normalize_ws_path(alt_path))
+            if "-" in path:
+                variants.add(_normalize_ws_path(path.replace("-", "_")))
+            if " " in path or "-" in path:
+                variants.add(_normalize_ws_path(path.replace(" ", "_").replace("-", "_")))
+            variants.discard(path)
+            for alt_path in variants:
+                alt_exists, alt_runs = await scan_external_notebook(session, alt_path)
+                if alt_exists:
+                    print(f"    -> Resolved via variant: {path} -> {alt_path}")
+                    path = alt_path
+                    exists, child_runs = alt_exists, alt_runs
+                    break
+
         nested = []
         if exists and child_runs:
             for child_path in child_runs:
@@ -265,6 +328,8 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
 
         entry = {"path": path, "location": "external", "exists": exists,
                  "nested_deps": nested}
+        if path != original_path:
+            entry["original_path"] = original_path
         _ext_cache[path] = entry
         return entry
 
@@ -272,13 +337,14 @@ async def resolve_run_deps_recursive(session, workspace_root, deps):
     for nb, info in deps.items():
         run_deps = []
         for target in info.get("runs", []):
+            norm_target = _normalize_ws_path(target)
             if target in all_internal:
                 run_deps.append({"path": target, "location": "internal",
                                  "exists": True, "nested_deps": []})
             else:
                 indent = "  " if len(deps) > 1 else ""
-                print(f"{indent}[{os.path.basename(nb)}] Scanning external dep: {target}")
-                entry = await _resolve_external(target, 0)
+                print(f"{indent}[{os.path.basename(nb)}] Scanning external dep: {norm_target}")
+                entry = await _resolve_external(norm_target, 0)
                 run_deps.append(entry)
         result[nb] = run_deps
 
@@ -379,9 +445,18 @@ def build_manifest_entry(job_name, workspace_root, layers, deps, run_deps_map=No
         nb_rel = t["resolved_path"][len(workspace_root) + 1:]
         nb_to_key[nb_rel] = t["task_key"]
 
+    # root tells job_migrate.py what prefix to strip from notebook paths.
+    # If the root contains "Users/", only strip up to (not including) that part
+    # so output preserves the Users/.../ directory structure.
+    strip_root = workspace_root
+    users_idx = workspace_root.find("Users/")
+    if users_idx > 0:
+        strip_root = workspace_root[:users_idx].rstrip("/")
+
     return {"jobs": [{
         "job_name": job_name,
         "job_id": 0,
+        "root": strip_root,
         "tasks": tasks,
         "parameters": parameters or {},
         "execution_layers": [sorted(nb_to_key.get(nb, nb) for nb in layer) for layer in layers],
@@ -429,12 +504,27 @@ async def main():
                         help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()
 
+    # Strip leading /Workspace/ if user provided it
+    if args.root.startswith("/Workspace/"):
+        args.root = args.root[len("/Workspace/"):]
+
+    # If root is a single .ipynb file, adjust root to parent directory
+    _single_notebook = None
+    if args.root.endswith(".ipynb"):
+        _single_notebook = args.root
+        args.root = os.path.dirname(args.root)
+
     session = AIDPSession(lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
-                          cluster_id=args.cluster, oci_profile=args.oci_profile)
+                          cluster_id=args.cluster, oci_profile=args.oci_profile,
+                          session_name=f"dag_{args.job_name or 'build'}")
     await session.connect()
 
-    print(f"Discovering notebooks in /Workspace/{args.root}/ ...")
-    notebooks = await discover_notebooks(session, args.root)
+    if _single_notebook:
+        print(f"Single notebook: /Workspace/{_single_notebook}")
+        notebooks = [os.path.basename(_single_notebook)]
+    else:
+        print(f"Discovering notebooks in /Workspace/{args.root}/ ...")
+        notebooks = await discover_notebooks(session, args.root)
     print(f"Found {len(notebooks)} notebooks")
 
     print("Extracting dependencies...")

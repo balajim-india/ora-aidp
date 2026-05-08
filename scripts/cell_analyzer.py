@@ -40,29 +40,29 @@ FUSE_PATTERNS = [
         "name": "pickle_write_read",
         "pattern": r"pickle\.dump\s*\(",
         "followup": r"pickle\.load\s*\(",
-        "fix": "Use safe_pickle_dump() and safe_pickle_load() from aidp_compat",
+        "fix": "Note: pickle write+read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "parquet_overwrite_same_path",
         "pattern": r"\.write\.(?:mode\(['\"]overwrite['\"]\)|parquet\()",
         "context_check": "read_path_equals_write_path",
-        "fix": "Use safe_write_parquet() or safe_read_modify_write_parquet() from aidp_compat",
+        "fix": "Note: parquet overwrite-same-path on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "save_as_table_overwrite",
         "pattern": r"\.write\..*saveAsTable\(",
-        "fix": "Use safe_save_as_table() from aidp_compat (caches before overwrite)",
+        "fix": "Note: saveAsTable overwrite on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "pandas_to_csv",
         "pattern": r"\.to_csv\s*\(",
-        "fix": "Use safe_pandas_to_csv() from aidp_compat",
+        "fix": "Note: pandas to_csv on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         "name": "file_write_then_read",
         "pattern": r"open\s*\([^)]+['\"]w[b]?['\"]\)",
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
-        "fix": "Add time.sleep(3) between write and read, or use safe_pickle_dump/load",
+        "fix": "Note: file write-then-read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # TensorFlow SavedModel save — the model.save() call itself is fine but any
@@ -70,12 +70,7 @@ FUSE_PATTERNS = [
         "name": "tensorflow_savedmodel_save",
         "pattern": r"(?:model\.save|tf\.saved_model\.save)\s*\(\s*['\"]?\/Volumes",
         "followup": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
-        "fix": (
-            "TF SavedModel save→load on /Volumes causes RestoreV2 Input/output error "
-            "(FUSE hasn't flushed all variable shards). "
-            "Add time.sleep(5) after save, then use "
-            "load_saved_model_from_volumes() from aidp_compat instead of load_model()"
-        ),
+        "fix": "Note: TF SavedModel save+load on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Any load_model() / tf.saved_model.load() reading from /Volumes — even when
@@ -83,12 +78,7 @@ FUSE_PATTERNS = [
         # cold, causing intermittent RestoreV2 I/O errors.
         "name": "tensorflow_savedmodel_load_volumes",
         "pattern": r"(?:tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(\s*['\"]?\/Volumes",
-        "fix": (
-            "Loading a TF SavedModel directly from /Volumes risks RestoreV2 Input/output "
-            "error (FUSE cache lag on variable shards). "
-            "Use load_saved_model_from_volumes() from aidp_compat — copies to /tmp first, "
-            "then loads locally."
-        ),
+        "fix": "Note: TF SavedModel load from /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Two open(..., "r") or open(..., "rb") calls in the same cell.
@@ -98,12 +88,7 @@ FUSE_PATTERNS = [
         "name": "volumes_double_read",
         "pattern": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
         "followup": r"open\s*\([^)]+['\"]r[b]?['\"]\)",
-        "fix": (
-            "FUSE double-read FileNotFoundError: wrap BOTH open() reads with "
-            "safe_read_file(path) from aidp_compat — retries with delay on "
-            "FUSE cache eviction between reads. "
-            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
-        ),
+        "fix": "Note: double open() read on /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
 ]
 
@@ -113,7 +98,7 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"%run\b", "action": "Will be inlined by migration engine"},
     {"pattern": r"%pip\b", "action": "Convert to subprocess.check_call"},
     {"pattern": r"%sh\b", "action": "Convert to subprocess.run"},
-    {"pattern": r"aidp_dbutils|_DBUtils|oidlUtils", "action": "Replace with from aidp_compat import dbutils"},
+    {"pattern": r"aidp_dbutils|_DBUtils", "action": "Replace with from aidp_compat import dbutils"},
     {"pattern": r"spark\.databricks\.", "action": "Comment out (Databricks-specific config)"},
     # dbfs:/ URI format (Databricks colon notation)
     {"pattern": r"dbfs:/", "action": "Translate dbfs:/path → /Volumes/default/default/dbfs/path using translate_path() from aidp_compat"},
@@ -123,6 +108,26 @@ DATABRICKS_PATTERNS = [
     {"pattern": r"s3[a]?://", "action": "Translate to oci:// using bucket mapping"},
     {"pattern": r"requests\.post.*slack|send_slack|slack_webhook", "action": "Skip (Slack notification)"},
     {"pattern": r"display\s*\(", "action": "Use display() from aidp_compat"},
+    # dbutils widget/job/notebook replacements — flagged here so Opus sees them in changes_needed
+    {"pattern": r"dbutils\.widgets\.get\s*\(",
+     "action": "Replace dbutils.widgets.get('x') → oidlUtils.parameters.getParameter('x', '') — comment original line, add oidlUtils line below tagged # Oracle tool modification:"},
+    {"pattern": r"dbutils\.jobs\.taskValues\.(get|set)\s*\(",
+     "action": "Replace dbutils.jobs.taskValues.get/set → oidlUtils.parameters.getParameter/setTaskValue — tag # Oracle tool modification:"},
+    # dbutils.fs.* — file system operations
+    {"pattern": r"dbutils\.fs\.(ls|cp|mv|rm|mkdirs|put|head|mount|unmount|mounts|refreshMounts)\s*\(",
+     "action": "dbutils.fs is available via aidp_compat — ensure 'from aidp_compat import dbutils' is present. dbutils.fs.ls/cp/mv/rm/mkdirs/put/head work as-is on AIDP. dbutils.fs.mount/unmount/mounts: comment out — AIDP does not use mount points, use oci:// paths directly"},
+    # dbutils.widgets registration (text/dropdown/combobox/multiselect) — not supported on AIDP
+    {"pattern": r"dbutils\.widgets\.(text|dropdown|combobox|multiselect)\s*\(",
+     "action": "Comment out dbutils.widgets.text/dropdown/combobox/multiselect — widget registration not supported on AIDP. Parameters come from oidlUtils.parameters. Tag: # Oracle tool modification: widget registration not supported on AIDP"},
+    # sc.addJar() — cannot add JARs at runtime on AIDP
+    {"pattern": r"sc\.addJar\s*\(|spark\._jsc\.addJar\s*\(",
+     "action": "Comment out sc.addJar() / spark._jsc.addJar() — AIDP does not support runtime JAR loading. JARs must be installed via cluster libraries API before cluster start. Tag: # Oracle tool modification: sc.addJar() not supported — JAR must be pre-installed via cluster libraries API"},
+    # get_glue_table_s3_location — returns S3 path; AIDP reads from Unity Catalog not S3
+    {"pattern": r"get_glue_table_s3_location\s*\(",
+     "action": "Auto-converted by migration tool: var = get_glue_table_s3_location('db','tbl') -> var = 'db.tbl' (catalog ref). spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Works across cells."},
+    # spark.read.format('org.apache.hudi') — Hudi S3 reads not supported on AIDP
+    {"pattern": r"spark\.read\.format\s*\(\s*[\"'](?:org\.apache\.)?hudi[\"']\s*\)",
+     "action": "Auto-converted by migration tool: spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Original line commented out with # Oracle tool modification note."},
 ]
 
 # Additional risk patterns — flagged in cell_plan["risks"] for Opus to handle
@@ -191,12 +196,7 @@ RISK_PATTERNS = [
         "name": "volumes_file_read",
         "pattern": r"open\s*\(\s*['\"]\/Volumes[^'\"]*['\"],?\s*['\"]r[b]?['\"]",
         "severity": "MEDIUM",
-        "fix": (
-            "Reading from /Volumes with open() risks FUSE cache eviction FileNotFoundError "
-            "if the same path is read more than once (across cells or within a class). "
-            "Use safe_read_file(path) from aidp_compat — retries with delay on eviction: "
-            "from aidp_compat import safe_read_file; content = safe_read_file(path)"
-        ),
+        "fix": "Note: open() read from /Volumes via FUSE. No workaround needed — FUSE issues resolved.",
     },
     {
         # Catches TF SavedModel I/O where the path is a variable (not a /Volumes literal).
@@ -206,23 +206,25 @@ RISK_PATTERNS = [
         "name": "tensorflow_model_io",
         "pattern": r"(?:model\.save|tf\.saved_model\.save|tf\.keras\.models\.load_model|tf\.saved_model\.load|keras\.models\.load_model)\s*\(",
         "severity": "HIGH",
-        "fix": (
-            "TensorFlow SavedModel I/O on /Volumes risks RestoreV2 Input/output error "
-            "(FUSE cache lag on variable shards — intermittent, hard to reproduce). "
-            "For save: add time.sleep(5) after model.save(path). "
-            "For load: replace load_model(path) with load_saved_model_from_volumes(path) "
-            "from aidp_compat — copies model to /tmp before loading."
-        ),
+        "fix": "Note: TF SavedModel I/O detected. No FUSE workaround needed — FUSE issues resolved.",
     },
     {
-        # %%scala magic cells share the same SparkSession on Databricks but AIDP is
+        # Scala cells using org.json classes — Databricks pre-imports these, AIDP kernel does NOT.
+        # Affects JSONObject, JSONArray, JSONException used in %scala cells.
+        "name": "scala_missing_json_import",
+        "pattern": r"(?:new\s+JSONObject|new\s+JSONArray|JSONObject\s*\(|JSONArray\s*\(|JSONException)",
+        "severity": "LOW",
+        "fix": "Add missing import at top of Scala cell: import org.json.JSONObject (and/or import org.json.JSONArray, import org.json.JSONException) — Databricks pre-imports these, AIDP Scala kernel does NOT",
+    },
+    {
+        # %scala magic cells share the same SparkSession on Databricks but AIDP is
         # Python-only. Opus should port the Scala logic to Python (UDFs, DataFrame ops)
         # rather than skipping — only skip if JVM-specific library has no Python equiv.
         "name": "scala_magic",
-        "pattern": r"^%%scala",
+        "pattern": r"^%scala",
         "severity": "HIGH",
         "fix": (
-            "%%scala cell — AIDP kernel is Python-only. Port to Python: "
+            "%scala cell — AIDP kernel is Python-only. Port to Python: "
             "(1) Scala UDF registrations → spark.udf.register('name', python_fn, ReturnType()); "
             "(2) DataFrame ops → PySpark equivalents. "
             "Use run_on_cluster to verify. Only comment out if JVM-only library (e.g. entity_decrypt) — "
@@ -240,6 +242,37 @@ RISK_PATTERNS = [
             "(safe on AIDP). If originally a Scala UDF, re-register as Python UDF: "
             "spark.udf.register('name', python_fn, StringType()). "
             "Use run_on_cluster to test the Python UDF returns expected results."
+        ),
+    },
+    {
+        "name": "entity_decrypt_udf",
+        "pattern": r"entity_decrypt|EntityDecrypt|entity_encrypt|EntityEncrypt",
+        "severity": "HIGH",
+        "fix": (
+            "entity_decrypt/entity_encrypt UDF requires AWS Secrets Manager keys — not available on OCI. "
+            "Comment out the call and add: # Oracle tool modification: entity_decrypt disabled — "
+            "AWS Secrets Manager not available on OCI"
+        ),
+    },
+    {
+        "name": "aws_credentials",
+        "pattern": r"AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_DEFAULT_REGION|aws_access_key_id|aws_secret_access_key",
+        "severity": "HIGH",
+        "fix": (
+            "AWS credentials detected — not available on OCI AIDP. "
+            "AIDP uses OCI Resource Principal auth (no keys needed). "
+            "Comment out AWS credential setup. For S3 access use aidp_compat.s3_compat or translate_path() + spark.read. "
+            "Tag: # Oracle tool modification: AWS credentials not available on OCI — using Resource Principal"
+        ),
+    },
+    {
+        "name": "databricks_cluster_id",
+        "pattern": r"""['"]\d{4}-\d{6}-[a-z0-9]{8}['"]|clusterName\s*=\s*['"][^'"]+['"]|cluster_id\s*=\s*['"][0-9a-f\-]{36}['"]""",
+        "severity": "MEDIUM",
+        "fix": (
+            "Hardcoded Databricks cluster ID detected. "
+            "Comment out and replace with AIDP cluster ID or remove if not needed. "
+            "Tag: # Oracle tool modification: Databricks cluster ID removed — not applicable on AIDP"
         ),
     },
 ]
@@ -495,24 +528,66 @@ def detect_double_read_risks(all_sources: List[str]) -> Dict[int, List[dict]]:
                 if not already:
                     risks[cell_idx].append({
                         "type": "fuse_double_read",
-                        "severity": "HIGH",
+                        "severity": "LOW",
                         "identifier": identifier,
                         "kind": kind,
                         "first_read_cell": first_cell,
                         "fix": (
-                            f"FUSE double-read risk: "
+                            f"Note: cross-cell double-read of "
                             f"{'path' if kind == 'literal' else 'variable'} "
-                            f"'{identifier}' first read in cell {first_cell}, "
-                            f"re-read here — FUSE inode cache may be evicted between reads. "
-                            f"Replace open({identifier}, 'r') with: "
-                            f"from aidp_compat import safe_read_file; "
-                            f"content = safe_read_file({identifier})"
+                            f"'{identifier}' (first in cell {first_cell}). "
+                            f"No workaround needed — FUSE issues resolved."
                         ),
                     })
             else:
                 first_seen[identifier] = cell_idx
 
     return dict(risks)
+
+
+def _strip_comments(source: str) -> str:
+    """Strip comments from source for active-code-only pattern matching.
+
+    Handles Python (#), Scala (// and /* */), SQL (--), and Python
+    triple-quoted strings used as block comments. Used so that pattern
+    detection only flags active code — commented-out s3:// paths, boto3
+    imports, etc. are dead code and should not trigger tool calls or
+    migration actions.
+    """
+    # Phase 1: Remove triple-quoted string contents (Python docstrings/block comments)
+    result = re.sub(r'"""[\s\S]*?"""', '""""""', source)
+    result = re.sub(r"'''[\s\S]*?'''", "''''''", result)
+
+    # Phase 2: Remove /* ... */ block comments (Scala/Java)
+    result = re.sub(r'/\*[\s\S]*?\*/', '', result)
+
+    # Phase 3: Remove full-line comments (Python #, Scala //, SQL --)
+    lines = []
+    for line in result.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('#') or stripped.startswith('//') or stripped.startswith('--'):
+            continue
+        lines.append(line)
+
+    return '\n'.join(lines)
+
+
+def _is_unconditional_notebook_exit(source: str) -> bool:
+    """Return True if source contains an unconditional notebook.exit() call.
+
+    Unconditional = the exit line has zero indentation (not inside if/for/try/etc).
+    A line inside a conditional block is always indented by at least one space/tab.
+    """
+    for line in source.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if (stripped.startswith("oidlUtils.notebook.exit(") or
+                stripped.startswith("dbutils.notebook.exit(")):
+            indent = len(line) - len(stripped)
+            if indent == 0:
+                return True
+    return False
 
 
 def analyze_cell_static(cell_index: int, cell_source: str,
@@ -544,6 +619,12 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         plan["is_empty"] = True
         return plan
 
+    # Detect %scala/%%scala and %sql cells — AIDP supports these natively.
+    # Skip dependency extraction: Scala imports (org.*, java.*, scala.*) are
+    # not Python packages and must NOT be fed to ensure_requirements_installed.
+    _is_scala = source.startswith("%scala") or source.startswith("%%scala")
+    _is_sql = source.startswith("%sql") or source.startswith("%%sql")
+
     # Detect %run / notebook.run
     if source.startswith("%run"):
         plan["action"] = "inline_run"
@@ -552,50 +633,87 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         plan["changes_needed"].append(f"Inline %run target: {run_path}")
         return plan
 
-    if "dbutils.notebook.run(" in source or "notebook.run(" in source:
+    # Strip comments for pattern matching — only analyze active code.
+    # Avoids wasting tool calls/tokens on commented-out s3:// paths, boto3, etc.
+    active_source = _strip_comments(source)
+
+    if "dbutils.notebook.run(" in active_source or "notebook.run(" in active_source:
         plan["action"] = "inline_run"
         plan["is_run_cell"] = True
-        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', source)
+        m = re.search(r'notebook\.run\s*\(\s*["\']([^"\']+)["\']', active_source)
         if m:
             plan["changes_needed"].append(f"Inline notebook.run target: {m.group(1)}")
+        if "dbutils.notebook.run(" in active_source:
+            plan["changes_needed"].append(
+                "Convert dbutils.notebook.run(path, timeout, params) → oidlUtils.notebook.run(path, timeout, params) "
+                "if inlining is not available — tag # Oracle tool modification:"
+            )
         return plan
 
-    # Extract storage paths
+    # Extract storage paths (active code only)
     for pattern in [
         r'oci://[\w\-\.]+@[\w]+/[\w\-\./]*',
         r's3[a]?://[\w\-\.]+/[\w\-\./]*',
         r'dbfs:/[\w\-\./]+',
         r'/mnt/[\w\-\./]+',
     ]:
-        for match in re.findall(pattern, source):
+        for match in re.findall(pattern, active_source):
             plan["storage_paths"].append(match)
 
-    # Extract table references
+    # Extract table references (active code only)
+    # Strip import lines first — "from X.Y import Z" triggers the SQL FROM regex
+    _non_import_source = "\n".join(
+        ln for ln in active_source.splitlines()
+        if not ln.strip().startswith(("import ", "from "))
+    )
+    _PYTHON_MODULES = {
+        "os", "sys", "json", "re", "io", "math", "time", "datetime", "collections",
+        "functools", "itertools", "typing", "pathlib", "hashlib", "base64", "copy",
+        "csv", "logging", "traceback", "subprocess", "tempfile", "shutil", "glob",
+        "urllib", "http", "concurrent", "threading", "multiprocessing", "abc",
+        "dataclasses", "enum", "struct", "pickle", "gzip", "zipfile", "contextlib",
+        "spark", "pyspark", "dbutils", "np", "pd", "numpy", "pandas", "scipy",
+        "sklearn", "matplotlib", "seaborn", "plotly", "optuna", "xgboost",
+        "lightgbm", "tensorflow", "torch", "keras", "PIL", "cv2", "requests",
+        "boto3", "botocore", "oci", "self", "delta", "pytz", "dateutil",
+        "aidp_compat", "oidlUtils", "pprint", "operator", "decimal", "fractions",
+        "warnings", "inspect", "ast", "textwrap", "string", "random", "secrets",
+        "uuid", "socket", "ssl", "email", "html", "xml", "ctypes",
+    }
+    # Patterns return 2-part or 3-part dotted names; we normalise to schema.table
     for pattern in [
-        r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\s+(\w+\.\w+)',
-        r'spark\.(?:sql|table|read\.table)\s*\(\s*[\'"](\w+\.\w+)',
+        r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\s+(\w+\.\w+(?:\.\w+)?)',
+        r'spark\.(?:sql|table|read\.table)\s*\(\s*[\'"](\w+\.\w+(?:\.\w+)?)',
     ]:
-        for match in re.findall(pattern, source, re.IGNORECASE):
-            # Filter out Python module refs
-            if match.split(".")[0] not in ("os", "sys", "json", "re", "spark", "dbutils", "np", "pd", "self", "optuna"):
-                plan["table_refs"].append(match)
+        # Use import-stripped source for SQL keyword regex, original for spark.table
+        src = _non_import_source if "FROM|JOIN" in pattern else active_source
+        for match in re.findall(pattern, src, re.IGNORECASE):
+            parts = match.split(".")
+            if parts[0].lower() in _PYTHON_MODULES:
+                continue
+            # 3-part name (catalog.schema.table) → keep schema.table only
+            if len(parts) == 3:
+                match = f"{parts[1]}.{parts[2]}"
+            plan["table_refs"].append(match)
 
-    # Populate dependencies (imports used in this cell)
-    plan["dependencies"] = extract_imports(source)
+    # Populate dependencies (from active code only).
+    # Skip for %scala/%%scala/%sql cells — their imports (org.*, java.*, scala.*)
+    # are JVM packages, not Python pip packages.
+    if not (_is_scala or _is_sql):
+        plan["dependencies"] = extract_imports(active_source)
 
-    # Detect FUSE risks from explicit write/read patterns
+    # Detect FUSE risks from explicit write/read patterns (active code only)
     for fuse in FUSE_PATTERNS:
-        if re.search(fuse["pattern"], source):
+        if re.search(fuse["pattern"], active_source):
             risk = {"name": fuse["name"], "fix": fuse["fix"]}
             # Check followup pattern (e.g., write then read in same cell)
-            if "followup" in fuse and re.search(fuse["followup"], source):
-                risk["severity"] = "HIGH"
-                plan["changes_needed"].append(fuse["fix"])
+            if "followup" in fuse and re.search(fuse["followup"], active_source):
+                risk["severity"] = "LOW"
             else:
-                risk["severity"] = "MEDIUM"
+                risk["severity"] = "LOW"
             plan["fuse_risks"].append(risk)
 
-    # Detect FUSE risks from risky package imports
+    # Detect FUSE risks from risky package imports (active code only)
     seen_risky_pkgs: set[str] = set()
     for imp in plan["dependencies"]:
         pkg_key = _FUSE_IMPORT_INDEX.get(imp)
@@ -604,33 +722,31 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         seen_risky_pkgs.add(pkg_key)
         pkg_info = FUSE_RISKY_PACKAGES[pkg_key]
         # Only flag if at least one risky call pattern is present in this cell
-        matched = any(re.search(pat, source) for pat in pkg_info.get("patterns", []))
+        matched = any(re.search(pat, active_source) for pat in pkg_info.get("patterns", []))
         if matched:
             plan["fuse_risks"].append({
                 "type": "risky_package",
                 "name": f"risky_package_{pkg_key}",
                 "package": pkg_key,
-                "severity": pkg_info["risk"],
-                "fix": pkg_info["mitigation"],
+                "severity": "LOW",
+                "fix": f"Note: {pkg_key} I/O on /Volumes via FUSE detected. No workaround needed — FUSE issues resolved.",
             })
-            change = f"[{pkg_key} FUSE] {pkg_info['mitigation']}"
-            if change not in plan["changes_needed"]:
-                plan["changes_needed"].append(change)
+            # Informational only — do not add to changes_needed (FUSE issues resolved)
 
-    # Detect Databricks patterns
+    # Detect Databricks patterns (active code only)
     for db_pat in DATABRICKS_PATTERNS:
-        if re.search(db_pat["pattern"], source, re.IGNORECASE):
+        if re.search(db_pat["pattern"], active_source, re.IGNORECASE):
             plan["databricks_patterns"].append(db_pat["action"])
             if "Skip" in db_pat["action"]:
                 plan["action"] = "skip_notification"
             elif db_pat["action"] not in plan["changes_needed"]:
                 plan["changes_needed"].append(db_pat["action"])
 
-    # Detect additional risk patterns (AIDP-specific: DELETE DML, boto3, spark_catalog, etc.)
+    # Detect additional risk patterns (active code only)
     if "risks" not in plan:
         plan["risks"] = []
     for risk_pat in RISK_PATTERNS:
-        if re.search(risk_pat["pattern"], source, re.IGNORECASE | re.MULTILINE):
+        if re.search(risk_pat["pattern"], active_source, re.IGNORECASE | re.MULTILINE):
             plan["risks"].append({
                 "type": risk_pat["name"],
                 "severity": risk_pat["severity"],
@@ -659,9 +775,9 @@ def render_cell_plan(plan: dict) -> str:
         parts.append(f"  Table references: {', '.join(plan['table_refs'][:5])}")
 
     if plan["fuse_risks"]:
-        parts.append("  FUSE consistency risks:")
+        parts.append("  FUSE/IO patterns detected (informational — FUSE issues resolved, no workaround needed):")
         for risk in plan["fuse_risks"]:
-            parts.append(f"    - [{risk['severity']}] {risk['name']}: {risk['fix']}")
+            parts.append(f"    - [{risk['severity']}] {risk.get('name', risk.get('type', 'unknown'))}: {risk['fix']}")
 
     return "\n".join(parts)
 
@@ -716,6 +832,24 @@ async def analyze_notebook_cells(
         plan = analyze_cell_static(i, source, all_sources, plans)
         plans.append(plan)
 
+        # Stop analyzing cells after an unconditional notebook.exit()
+        # Cells after an unconditional exit will never execute — no point migrating them.
+        if _is_unconditional_notebook_exit(source):
+            _log(f"Cell {i}: unconditional notebook.exit() — skipping {len(all_sources) - i - 1} subsequent cell(s)")
+            for j in range(i + 1, len(all_sources)):
+                plans.append({
+                    "cell_index": j,
+                    "action": "skip_after_exit",
+                    "changes_needed": [],
+                    "storage_paths": [],
+                    "table_refs": [],
+                    "fuse_risks": [],
+                    "databricks_patterns": [],
+                    "is_run_cell": False,
+                    "skip_reason": "unreachable — after unconditional notebook.exit()",
+                })
+            break
+
     # Phase 1b: Cross-cell stale lazy eval detection
     # Must run after all plans are built so we have all_sources in scope.
     stale_risks = detect_stale_lazy_eval_risks(all_sources)
@@ -743,13 +877,7 @@ async def analyze_notebook_cells(
         if cell_idx < len(plans):
             for risk in risks:
                 plans[cell_idx]["fuse_risks"].append(risk)
-                fix_msg = (
-                    f"[fuse_double_read] '{risk['identifier']}' first read in cell "
-                    f"{risk['first_read_cell']}, re-read here — "
-                    f"replace open({risk['identifier']}, 'r') with safe_read_file({risk['identifier']})"
-                )
-                if fix_msg not in plans[cell_idx]["changes_needed"]:
-                    plans[cell_idx]["changes_needed"].append(fix_msg)
+                # Informational only — do not add to changes_needed (FUSE issues resolved)
 
     # Phase 2: Verify storage paths on cluster (batch)
     all_paths = set()

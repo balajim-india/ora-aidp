@@ -54,9 +54,10 @@ class StatelessPool:
     Operations: file exists/read/write, path checks, catalog queries.
     """
 
-    def __init__(self, cluster_id: str, size: int = 3):
+    def __init__(self, cluster_id: str, size: int = 3, session_prefix: str = "aidp_pool"):
         self._cluster_id = cluster_id
         self._size = size
+        self._session_prefix = session_prefix
         self._queue: Optional[asyncio.Queue] = None
 
     async def start(self):
@@ -64,7 +65,7 @@ class StatelessPool:
         for i in range(self._size):
             # Each pool session uses a unique path so AIDP creates independent kernels
             s = AIDPSession(cluster_id=self._cluster_id,
-                            session_name=f"aidp_pool_session_{i}")
+                            session_name=f"{self._session_prefix}_session_{i}")
             await s.connect()
             await self._queue.put(s)
         print(f"[pool] Started {self._size} stateless sessions")
@@ -133,17 +134,26 @@ class ClusterSession:
         self._kwargs: dict = {}              # saved kwargs for fresh session creation
         self._initialized = True
 
+    def register_bootstrap(self, code: str):
+        """Register a bootstrap code snippet to replay after fresh session creation.
+        Call this right after each bootstrap execute() so fresh sessions get the same setup."""
+        if not hasattr(self, '_bootstrap_snippets'):
+            self._bootstrap_snippets = []
+        self._bootstrap_snippets.append(code)
+
     async def connect(self, cluster_id: str, **kwargs):
         """Initialize the session and pool. Call once at startup."""
         self._cluster_id = cluster_id
         self._kwargs = kwargs               # save for fresh session recreation
+        self._bootstrap_snippets = []       # reset bootstrap on new connection
         self._session = AIDPSession(cluster_id=cluster_id, **kwargs)
         await self._session.connect()
         self._running = True
         self._last_recycle = time.time()
 
         # Start stateless pool (3 concurrent sessions)
-        self._pool = StatelessPool(cluster_id=cluster_id, size=3)
+        pool_prefix = kwargs.get("session_name", "aidp_pool").replace("aidp_mig_", "aidp_pool_")
+        self._pool = StatelessPool(cluster_id=cluster_id, size=1, session_prefix=pool_prefix)
         await self._pool.start()
 
         # Start async recycle task (replaces threading.Thread)
@@ -269,14 +279,71 @@ with builtins.open('{remote_path}', 'r') as f:
         if self._session:
             await self._session.close()
             self._session = None
+        self._cluster_id = None
+
+    # ─── Cluster Switching ─────────────────────────────────────────────
+
+    async def switch_cluster(self, new_cluster_id: str, session_name: str = None):
+        """Switch to a different AIDP cluster.
+
+        Closes the current session/pool, ensures the target cluster is running,
+        installs aidp_compat if missing, connects, and replays bootstrap snippets.
+
+        No-op if already connected to the same cluster.
+        """
+        if new_cluster_id == self._cluster_id:
+            return
+
+        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+
+        # Save bootstrap before close() — connect() resets _bootstrap_snippets
+        old_bootstrap = list(getattr(self, '_bootstrap_snippets', []))
+
+        # Tear down current connection
+        await self.close()
+
+        # Ensure target cluster is running (start if needed, poll up to 30 min)
+        await ensure_cluster_running(new_cluster_id, timeout=1800)
+
+        # Ensure aidp_compat is installed on the target cluster
+        await ensure_aidp_compat_installed(new_cluster_id)
+
+        # Connect to new cluster
+        kwargs = dict(self._kwargs)
+        if session_name:
+            kwargs["session_name"] = session_name
+        await self.connect(cluster_id=new_cluster_id, **kwargs)
+
+        # Replay bootstrap snippets (aidp_compat import, output dir, etc.)
+        if old_bootstrap:
+            print(f"[cluster] Replaying {len(old_bootstrap)} bootstrap snippet(s) on new cluster...")
+            for i, snippet in enumerate(old_bootstrap):
+                try:
+                    result = await self.execute(snippet, timeout=60)
+                    if result.get("status") == "ok":
+                        self.register_bootstrap(snippet)
+                    else:
+                        print(f"[cluster] Bootstrap snippet {i+1} failed: {result.get('status')}")
+                        self.register_bootstrap(snippet)  # still register for future recycles
+                except Exception as e:
+                    print(f"[cluster] Bootstrap snippet {i+1} error: {e}")
+                    self.register_bootstrap(snippet)
+            print(f"[cluster] Bootstrap replay complete on {new_cluster_id[:12]}...")
 
     # ─── Async Recycle Loop ───────────────────────────────────────────
 
     async def _recycle_loop_async(self):
-        """Async task: health ping every 30s, scheduled recycle every 5 min.
+        """Async task: health ping every 30s, scheduled recycle every 5 min,
+        REST keepalive every 10 min.
 
         Runs as asyncio.create_task() — cooperative, no threading.Thread,
         no asyncio.new_event_loop(). Acquires asyncio.Lock cooperatively.
+
+        REST keepalive: AIDP clusters have idle timeouts (e.g. 30 min). The idle
+        detector counts REST API calls, NOT WebSocket traffic. During long-running
+        cells (Spark jobs), there are zero REST calls, so the cluster appears idle
+        and auto-terminates. A periodic GET to the sessions list endpoint resets the
+        idle timer without any side effects.
 
         Freeze detection: if execute() holds the lock for >2 min (kernel frozen,
         not a long Spark job), force-closes the WS WITHOUT acquiring the lock.
@@ -286,7 +353,9 @@ with builtins.open('{remote_path}', 'r') as f:
         """
         RECYCLE_INTERVAL = 300   # 5 minutes
         PING_INTERVAL = 30       # ping every 30s
-        FREEZE_THRESHOLD = 120   # 2 min lock-held → frozen kernel (not a long Spark job)
+        FREEZE_THRESHOLD = 600   # 10 min lock-held → frozen kernel (not a long Spark job)
+        KEEPALIVE_INTERVAL = 600 # REST keepalive every 10 min (well within 30-min idle timeout)
+        last_keepalive = time.time()
 
         while self._running:
             await asyncio.sleep(PING_INTERVAL)
@@ -316,12 +385,31 @@ with builtins.open('{remote_path}', 'r') as f:
                     # execute() will return shortly; skip ping, let next iteration recycle
                     continue
 
+            # REST keepalive — prevent AIDP idle timeout from terminating cluster.
+            # GET sessions list is lightweight and resets the idle timer.
+            if (now - last_keepalive) >= KEEPALIVE_INTERVAL and self._session:
+                last_keepalive = now
+                try:
+                    import requests as _req
+                    s = self._session
+                    keepalive_url = (
+                        f"{s.aidp_endpoint}/20240831/dataLakes/{s.lake_ocid}"
+                        f"/workspaces/{s.workspace_id}/notebook/api/sessions"
+                    )
+                    _r = _req.get(keepalive_url, auth=s.signer,
+                                  headers={"Accept": "application/json"}, timeout=15)
+                    print(f"[cluster] REST keepalive ping: HTTP {_r.status_code} "
+                          f"({len(_r.json()) if _r.ok else 0} sessions)", flush=True)
+                except Exception as e:
+                    print(f"[cluster] REST keepalive error: {e}", flush=True)
+
             # Health ping — acquires lock cooperatively (no event loop freeze)
             if self._session and self._session._ws_alive:
                 try:
                     async with self._lock:
                         result = await self._session._execute_locked(
-                            "print('pong')", timeout=30, first_byte_timeout=25)
+                            "print('pong')", timeout=30, first_byte_timeout=25,
+                            status_busy_timeout=None)
                     if result.get("status") != "ok":
                         print(f"[cluster] Health ping failed ({result.get('status')}), recycling...")
                         needs_recycle = True
@@ -417,6 +505,21 @@ with builtins.open('{remote_path}', 'r') as f:
         except Exception as e:
             print(f"[cluster] Error closing old session: {e}")
 
+        # Explicitly delete the dead session so list-sessions cannot return it and
+        # cause connect() to reuse a dead kernel on the next fresh session attempt.
+        if self._session and self._session.session_id and self._session.signer:
+            try:
+                import requests as _requests
+                delete_url = (
+                    f"{self._session.aidp_endpoint}/20240831/dataLakes/{self._session.lake_ocid}"
+                    f"/workspaces/{self._session.workspace_id}/notebook/api/sessions"
+                    f"/{self._session.session_id}"
+                )
+                _requests.delete(delete_url, auth=self._session.signer)
+                print(f"[cluster] Dead session {old_sid} deleted from server.")
+            except Exception as e:
+                print(f"[cluster] Could not delete dead session {old_sid}: {e}")
+
         for attempt in range(3):
             try:
                 self._session = AIDPSession(cluster_id=self._cluster_id,
@@ -424,6 +527,22 @@ with builtins.open('{remote_path}', 'r') as f:
                 await self._session.connect()
                 self._last_recycle = time.time()
                 print(f"[cluster] Fresh session ready: {self._session.session_id}")
+
+                # Replay bootstrap snippets to restore kernel state
+                bootstrap = getattr(self, '_bootstrap_snippets', [])
+                if bootstrap:
+                    print(f"[cluster] Replaying {len(bootstrap)} bootstrap snippet(s)...")
+                    for i, snippet in enumerate(bootstrap):
+                        try:
+                            result = await self._session._execute_locked(
+                                snippet, timeout=60, first_byte_timeout=30)
+                            if result.get("status") != "ok":
+                                print(f"[cluster] Bootstrap snippet {i+1} failed: {result.get('status')}")
+                            else:
+                                print(f"[cluster] Bootstrap snippet {i+1} OK")
+                        except Exception as be:
+                            print(f"[cluster] Bootstrap snippet {i+1} error: {be}")
+                    print(f"[cluster] Bootstrap replay complete")
                 return
             except Exception as e:
                 print(f"[cluster] Fresh session attempt {attempt + 1} failed: {e}")

@@ -109,7 +109,7 @@ def load_catalog_snapshot() -> str:
 
 
 def search_catalog(query: str) -> str:
-    """Search the catalog for tables matching a query string."""
+    """Search the catalog for an exact table match. No fuzzy/substring matching."""
     cache = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
     if not os.path.exists(cache):
         return "No catalog available"
@@ -117,17 +117,26 @@ def search_catalog(query: str) -> str:
     with open(cache) as f:
         catalog = json.load(f)
 
-    query_lower = query.lower()
-    matches = []
-    for schema, tables in catalog.get("tables", {}).items():
-        if isinstance(tables, list):
-            for table in tables:
-                if query_lower in f"{schema}.{table}".lower():
-                    matches.append(f"{schema}.{table}")
+    query_lower = query.lower().strip()
+    # Strip "default." prefix if provided (default catalog is implicit)
+    if query_lower.startswith("default."):
+        query_lower = query_lower[len("default."):]
 
-    if matches:
-        return f"Tables matching '{query}': " + ", ".join(matches[:20])
-    return f"No tables matching '{query}'"
+    # Try exact match: "schema.table" or just "table"
+    parts = query_lower.split(".")
+    for schema, tables in catalog.get("tables", {}).items():
+        if not isinstance(tables, list):
+            continue
+        for table in tables:
+            full = f"{schema}.{table}".lower()
+            # Exact match on schema.table
+            if query_lower == full:
+                return f"Table EXISTS: {schema}.{table}"
+            # Exact match on table name alone
+            if len(parts) == 1 and query_lower == table.lower():
+                return f"Table EXISTS: {schema}.{table}"
+
+    return f"Table NOT FOUND: '{query}' — this is definitive, do NOT retry with variations"
 
 
 async def get_table_schema(session, table_name: str) -> str:
@@ -226,17 +235,27 @@ print(json.dumps(catalog))
 # ─── Dependent Notebook Context ──────────────────────────────────────
 
 def extract_notebook_dependencies(source: str) -> List[str]:
-    """Extract %run and dbutils.notebook.run paths from source."""
+    """Extract %run and dbutils.notebook.run paths from source (comments excluded)."""
+    # Strip comments before scanning so commented-out %run / notebook.run lines
+    # are not treated as real dependencies.
+    active = "\n".join(
+        l for l in source.splitlines()
+        if l.strip() and not l.strip().startswith("#")
+    )
     deps = []
-    # %run magic
-    for match in re.findall(r'%run\s+(/[^\s$]+)', source):
+    # %run magic (absolute and relative paths)
+    for match in re.findall(r'%run\s+([^\s$]+)', active):
         clean = re.sub(r'\$\w+', '', match).strip()
-        deps.append(clean)
+        # Strip surrounding quotes
+        if clean and clean[0] in ('"', "'") and clean[-1] == clean[0]:
+            clean = clean[1:-1]
+        if clean:
+            deps.append(clean)
     # dbutils.notebook.run
-    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
         deps.append(match)
     # oidlUtils.notebook.run
-    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
+    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
         deps.append(match)
     return deps
 
@@ -353,6 +372,77 @@ print(json.dumps(state))
 # ─── S3-to-OCI Bucket Mapping ────────────────────────────────────────
 
 _BUCKET_MAPPING = None
+_BUCKET_NS_INDEX: Dict[str, str] = {}  # {oci_bucket: namespace} from JSON
+
+
+def _normalize_bucket_name(name: str) -> str:
+    """Strip common prefixes/suffixes for fuzzy matching.
+    oci-navi-data-lake -> navi-data-lake, bucket-oci -> bucket"""
+    n = name.lower().strip()
+    if n.startswith("oci-"):
+        n = n[4:]
+    if n.endswith("-oci"):
+        n = n[:-4]
+    return n
+
+
+def _load_bucket_ns_json() -> Dict[str, List[Dict[str, str]]]:
+    """Load oci_bucket_tenancy_mapping.json and build mapping in the same format
+    as the CSV loader: {bucket_name: [{oci_bucket, oci_namespace}]}.
+    Each OCI bucket maps to itself so suggest_oci_path can find it."""
+    json_path = os.path.join(PROJECT_DIR, "config", "oci_bucket_tenancy_mapping.json")
+    if not os.path.exists(json_path):
+        return {}
+    with open(json_path) as f:
+        index = json.load(f)
+    global _BUCKET_NS_INDEX
+    _BUCKET_NS_INDEX = index
+    # Build mapping keyed by bucket name (same key as oci_bucket for direct match)
+    mapping = {}
+    for bucket, ns in index.items():
+        mapping[bucket] = [{"oci_bucket": bucket, "oci_namespace": ns}]
+    return mapping
+
+
+def find_oci_bucket(s3_name: str) -> List[Dict[str, str]]:
+    """Find OCI bucket(s) matching an S3 bucket name using the JSON index.
+    Tries: exact match, oci- prefix, -oci suffix, normalized fuzzy match.
+    Returns: [{oci_bucket, oci_namespace}, ...] sorted by match quality."""
+    # Ensure index is loaded
+    if not _BUCKET_NS_INDEX:
+        load_bucket_mapping()
+    index = _BUCKET_NS_INDEX
+    if not index:
+        return []
+
+    # 1. Exact match
+    if s3_name in index:
+        return [{"oci_bucket": s3_name, "oci_namespace": index[s3_name]}]
+
+    # 2. Try common OCI naming variants
+    for candidate in [f"oci-{s3_name}", f"oci-navi-{s3_name}", f"{s3_name}-oci"]:
+        if candidate in index:
+            return [{"oci_bucket": candidate, "oci_namespace": index[candidate]}]
+
+    # 3. Normalized fuzzy match
+    s3_norm = _normalize_bucket_name(s3_name)
+    if not s3_norm or len(s3_norm) <= 5:
+        return []
+
+    results = []
+    for oci_bucket, ns in index.items():
+        oci_norm = _normalize_bucket_name(oci_bucket)
+        if not oci_norm:
+            continue
+        if s3_norm == oci_norm:
+            results.append((0, oci_bucket, ns))
+        elif s3_norm in oci_norm or oci_norm in s3_norm:
+            diff = abs(len(s3_norm) - len(oci_norm))
+            results.append((diff, oci_bucket, ns))
+
+    results.sort(key=lambda r: r[0])
+    return [{"oci_bucket": b, "oci_namespace": ns} for _, b, ns in results[:5]]
+
 
 def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]:
     """Load S3-to-OCI bucket mapping from CSV.
@@ -366,7 +456,8 @@ def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]
     if csv_path is None:
         csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
     if not os.path.exists(csv_path):
-        _BUCKET_MAPPING = {}
+        # Fallback: build mapping from oci_bucket_tenancy_mapping.json
+        _BUCKET_MAPPING = _load_bucket_ns_json()
         return _BUCKET_MAPPING
 
     import csv
@@ -401,19 +492,24 @@ def get_bucket_mapping_context() -> str:
     parts = ["## S3-to-OCI Bucket Mapping (from mapping CSV)"]
     parts.append("Use these to translate S3/Databricks paths to correct OCI paths.\n")
 
-    # Show key data namespaces first
+    # Show all namespaces — Opus 4.6 has 1M context, no need to truncate.
+    # Priority namespaces first, then the rest.
     priority_ns = ["bm5q8tugc2bl", "bmowxc3o7dxz", "bm3ajfgrgk6k", "bmhoofc0wv5e"]
     shown = set()
     for ns in priority_ns:
         if ns in by_ns:
-            data_entries = [e for e in by_ns[ns] if any(k in e.lower() for k in
-                ["data-lake", "collection", "nfs", "dp-", "derived"])]
-            if data_entries:
-                parts.append(f"### Namespace: {ns}")
-                for e in sorted(data_entries)[:30]:
-                    parts.append(f"  {e}")
-                parts.append("")
+            parts.append(f"### Namespace: {ns}")
+            for e in sorted(by_ns[ns]):
+                parts.append(f"  {e}")
+            parts.append("")
             shown.add(ns)
+
+    for ns in sorted(by_ns):
+        if ns not in shown:
+            parts.append(f"### Namespace: {ns}")
+            for e in sorted(by_ns[ns]):
+                parts.append(f"  {e}")
+            parts.append("")
 
     return "\n".join(parts)
 
@@ -431,10 +527,18 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
 
     if "oci://" in s3_or_oci_path:
         # oci://bucket@namespace/sub/path
+        # If the bucket already exists in the index with matching namespace,
+        # return as-is — it's already a valid OCI path from a previous migration.
         m = re.match(r'oci://([^@]+)@([^/]+)(/.*)?', s3_or_oci_path)
         if m:
-            bucket_name = m.group(1)
+            existing_bucket = m.group(1)
+            existing_ns = m.group(2)
             sub_path = m.group(3) or "/"
+            if _BUCKET_NS_INDEX and existing_bucket in _BUCKET_NS_INDEX:
+                if _BUCKET_NS_INDEX[existing_bucket] == existing_ns:
+                    # Exact match — path is already correct
+                    return [s3_or_oci_path]
+            bucket_name = existing_bucket
     elif "s3://" in s3_or_oci_path or "s3a://" in s3_or_oci_path:
         # s3://bucket/sub/path
         m = re.match(r's3a?://([^/]+)(/.*)?', s3_or_oci_path)
@@ -469,6 +573,12 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
         elif clean_bucket in s3 or s3.replace("navi-", "") == clean_bucket:
             for e in entries:
                 suggestions.append(f"oci://{e['oci_bucket']}@{e['oci_namespace']}{sub_path}")
+
+    # Fallback: try fuzzy matching via JSON index if no suggestions found
+    if not suggestions and _BUCKET_NS_INDEX:
+        matches = find_oci_bucket(bucket_name)
+        for m in matches:
+            suggestions.append(f"oci://{m['oci_bucket']}@{m['oci_namespace']}{sub_path}")
 
     return list(dict.fromkeys(suggestions))  # deduplicate preserving order
 
@@ -548,11 +658,51 @@ async def explore_oci_path(session, path: str, max_depth: int = 2) -> str:
     safe_path = path.replace("'", "\\'")
 
     code = f'''
-import json
+import json, os, glob as globmod
 
 def explore_path(path, max_depth={max_depth}):
     """Explore an OCI/HDFS path on the cluster."""
     result = {{"path": path, "exists": False}}
+
+    # /Volumes/ and /Workspace/ are local FUSE mounts — use os directly.
+    # Catch misformed paths like oci://bucket@ns/Volumes/... where Opus
+    # incorrectly wrapped a local FUSE path in an OCI URI.
+    for _fp in ("/Volumes/", "/Workspace/", "/tmp/"):
+        _ix = path.find(_fp)
+        if _ix > 0:
+            path = path[_ix:]
+            result["path"] = path
+            break
+    if path.startswith("/Volumes/") or path.startswith("/Workspace/") or path.startswith("/tmp/"):
+        try:
+            if "*" in path or "?" in path:
+                matches = sorted(globmod.glob(path))
+                result["exists"] = len(matches) > 0
+                result["type"] = "glob"
+                result["match_count"] = len(matches)
+                result["sample_matches"] = matches[:10]
+            elif os.path.exists(path):
+                result["exists"] = True
+                if os.path.isdir(path):
+                    result["type"] = "directory"
+                    children = []
+                    for i, name in enumerate(sorted(os.listdir(path))):
+                        if i >= 20:
+                            result["truncated"] = True
+                            break
+                        fp = os.path.join(path, name)
+                        info = {{"name": name, "is_dir": os.path.isdir(fp)}}
+                        if not os.path.isdir(fp):
+                            info["size"] = os.path.getsize(fp)
+                        children.append(info)
+                    result["children"] = children
+                else:
+                    result["type"] = "file"
+                    result["size"] = os.path.getsize(path)
+        except Exception as e:
+            result["error"] = str(e)[:300]
+        return result
+
     try:
         jvm = spark._jvm
         hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
@@ -614,7 +764,7 @@ print(json.dumps(result))
 '''
 
     run = getattr(session, 'run_stateless', session.execute)
-    exec_result = await run(code, timeout=30)
+    exec_result = await run(code, timeout=90)
     output = format_outputs(exec_result.get("outputs", []))
     # AIDP wraps output in JSON: [{"type":"TEXT_PLAIN","value":"text"}]
     output = _unwrap_aidp_text(output)
@@ -630,12 +780,6 @@ print(json.dumps(result))
         lines.append(f"  Error: {data['error'][:200]}")
     elif not data.get("exists"):
         lines.append("  Status: NOT FOUND")
-        # Suggest alternatives
-        suggestions = suggest_oci_path(path)
-        if suggestions:
-            lines.append("  Suggested alternatives (from S3-to-OCI mapping):")
-            for s in suggestions[:3]:
-                lines.append(f"    -> {s}")
     else:
         ptype = data.get("type", "unknown")
         if ptype == "glob":
@@ -662,7 +806,6 @@ def extract_storage_paths(source: str) -> List[str]:
         r'oci://[\w\-\.]+@[\w]+/[\w\-\./]+',
         r's3[a]?://[\w\-\.]+/[\w\-\./]+',
         r'dbfs:/[\w\-\./]+',
-        r'/mnt/[\w\-\./]+',
     ]
     for pattern in patterns:
         paths.extend(re.findall(pattern, source))

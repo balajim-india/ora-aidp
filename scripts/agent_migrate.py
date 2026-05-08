@@ -156,8 +156,84 @@ _current_cell_notes: list = []    # notes for the current cell being processed
 _replay_cell_fn = None            # registered from job_migrate.py (avoids circular import)
 _current_task_key: str = ""       # set by process_job() before each task
 _job_manifest: dict = {}          # set by job_migrate.py
+_current_task_params: dict = {}   # merged params (task + job override), set per task
 _current_compactor = None         # ContextCompactor for the active call_opus_with_tools call
 _compactor_history: list = []     # all compactors created this session (for cross-call file retrieval)
+
+# ─── Pip Install Tracking ────────────────────────────────────────────────────
+
+_installed_packages: set = set()  # package names installed via pip during migration, cleared per job
+_table_lookup_cache: dict = {}   # table name -> result, avoids repeated lookups within a run
+_path_explore_cache: dict = {}   # explored path -> result, avoids repeated explore_path calls
+
+# Regex patterns for detecting pip install commands
+_PIP_SHELL_RE = re.compile(
+    r'(?:^|\n)\s*(?:!|%)?pip\s+install\s+(.+)', re.IGNORECASE)
+_PIP_SUBPROCESS_RE = re.compile(
+    r'subprocess\.(?:check_call|run|call)\s*\(\s*\[.*?["\']install["\']\s*,\s*(.+?)\]',
+    re.IGNORECASE | re.DOTALL)
+
+_PIP_FLAGS = {'-q', '--quiet', '-U', '--upgrade', '--no-cache-dir', '--user',
+              '--force-reinstall', '--no-deps', '--pre', '--no-warn-script-location'}
+_PIP_FLAGS_WITH_ARG = {'--index-url', '-i', '--extra-index-url', '--trusted-host',
+                       '-t', '--target', '--prefix', '-c', '--constraint'}
+
+
+def extract_pip_packages(code: str) -> list:
+    """Extract package names from pip install commands in code.
+    Returns list of package specifiers (e.g. ['pandas', 'scikit-learn==1.3.0'])."""
+    packages = []
+
+    # Shell-style: pip install pkg1 pkg2, %pip install pkg, !pip install pkg
+    for m in _PIP_SHELL_RE.finditer(code):
+        args = m.group(1).strip()
+        # Stop at comment or line continuation
+        args = args.split('#')[0].strip()
+        packages.extend(_filter_pip_args(args.split()))
+
+    # subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+    for m in _PIP_SUBPROCESS_RE.finditer(code):
+        raw = m.group(1).strip()
+        # Extract quoted strings from the list literal
+        tokens = re.findall(r'["\']([^"\']+)["\']', raw)
+        packages.extend(_filter_pip_args(tokens))
+
+    return packages
+
+
+def _filter_pip_args(tokens: list) -> list:
+    """Filter out pip flags, keep only package specifiers."""
+    result = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _PIP_FLAGS:
+            continue
+        if tok in _PIP_FLAGS_WITH_ARG:
+            skip_next = True
+            continue
+        if tok.startswith('-'):
+            continue
+        # Skip sys.executable, python references
+        if tok in ('sys.executable', 'python', 'python3'):
+            continue
+        if tok.strip():
+            result.append(tok.strip())
+    return result
+
+
+def clear_installed_packages():
+    """Clear the set of tracked pip-installed packages. Called per job."""
+    _installed_packages.clear()
+    _table_lookup_cache.clear()
+    _path_explore_cache.clear()
+
+
+def get_installed_packages() -> list:
+    """Return sorted list of pip-installed packages tracked during this job."""
+    return sorted(_installed_packages)
 
 
 def register_replay_fn(fn):
@@ -177,13 +253,19 @@ def set_job_manifest(manifest: dict):
     _job_manifest = manifest
 
 
+def set_current_task_params(params: dict):
+    """Set the merged parameters for the current task (called from process_job)."""
+    global _current_task_params
+    _current_task_params = dict(params) if params else {}
+
+
 async def _summarize_cell_code(code: str) -> str:
     """Quick Sonnet call — 1-sentence description of what the code does."""
     import asyncio
     loop = asyncio.get_event_loop()
     try:
         resp = await loop.run_in_executor(None, lambda: claude().messages.create(
-            model="claude-sonnet-4-6",
+            model="claude-opus-4-7",
             max_tokens=80,
             timeout=30,
             messages=[{"role": "user", "content":
@@ -209,7 +291,7 @@ def _format_history_context() -> str:
     ]
     for e in entries:
         child_tag = "[child] " if e.get("is_child") else ""
-        nb = os.path.basename(e["notebook_path"])
+        nb = e["notebook_path"]
         note_tag = f" | note: {e['last_note'][:60]}" if e.get("last_note") else ""
         lines.append(
             f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
@@ -224,11 +306,12 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Pre-installed JARs: Delta Lake 3.2, Avro, OCI HDFS connector (BmcFilesystem)
 - Installed JARs: Hudi 0.15.0, Spade, FeatureLibrary 1.7.7, UPI Features 1.0.1, SMS Parser, Decrypt UDF, Scala Logging
 - Pre-installed Python: pandas 2.3.3, numpy 2.4.2, requests, oci, nbformat, ray 2.54, slack_sdk, boto3, delta, IPython
-- Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, mlflow, plotly, tqdm, etc.
+- Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, plotly, tqdm, etc.
+- MLflow may NOT be pre-installed — install with pip install mlflow (no version pin) if needed
 - Auth: Resource principal for OCI services
 - Filesystem: /Workspace/ is local, oci:// paths work via BmcFilesystem
 - SparkSession pre-initialized as `spark`, SparkContext as `sc`
-- No outbound internet (pip install fails at runtime)
+- Libraries should be installed via cluster libraries section (not pip install at runtime)
 - spark.jars is immutable at runtime
 - aidp_compat installed as a cluster library (just import it, no sys.path needed)
 
@@ -264,7 +347,7 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Structured Streaming Databricks-specific sources/sinks
 
 ### LOW severity:
-- dbutils.widgets (available via aidp_compat)
+- dbutils.widgets -> oidlUtils.parameters.getParameter (comment out original, add replacement)
 - Custom utility notebook references (available in workspace)
 - get_glue_table_s3_location
 - DBFS paths (work after Volume migration)
@@ -274,6 +357,8 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - dbutils.notebook.run -> oidlUtils.notebook.run
 - dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
 - dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+- dbutils.widgets.text/dropdown/combobox/multiselect -> comment out (not needed in AIDP)
 
 ## REPORT FORMAT:
 1. **Compatibility Status**: GREEN / YELLOW / RED
@@ -286,7 +371,14 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 8. **Migration Challenges**: Anything needing additional work beyond code changes
 9. **Migration Summary Table**: | Notebook | Status | Issues | Effort (Low/Medium/High/Very High) |
 
-Be EXHAUSTIVE. Check every cell, every import, every path, every API call."""
+COMMENT-AWARENESS: Only analyze ACTIVE (uncommented) code. Ignore patterns inside:
+- Python: # line comments, triple-quoted strings (\"\"\"...\"\"\", '''...''')
+- Scala: // line comments, /* ... */ block comments
+- SQL: -- line comments
+Commented-out code (e.g. "# import boto3", "# s3://old-bucket/data") is dead code from previous
+migrations or developer cleanup — do NOT flag it as incompatible or include it in your report.
+
+Be EXHAUSTIVE about ACTIVE code. Check every uncommented cell, import, path, and API call."""
 
 
 MIGRATION_PROMPT = """You are migrating a Databricks notebook to Oracle AIDP (Spark 3.5.0, Python 3.11).
@@ -311,13 +403,21 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
   ```
   from aidp_compat import dbutils, display, displayHTML, sql, translate_path
   ```
-- Convert %pip install to: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "pkg"])
+- %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+  Comment out the original line and add the oidlUtils replacement below it.
+- dbutils.widgets.text/dropdown/combobox/multiselect: Comment out (not needed in AIDP).
 - Comment out spark.databricks.* configs
 - spark and sc are pre-initialized on AIDP
 - /Workspace/ paths work as-is
 - Mask sensitive tokens/passwords with placeholder comments
+- When you modify a line, comment out the original above it with "# Original", and tag the new line with "# Oracle tool modification:"
+- When you add a new line, tag it with "# Oracle tool modification:"
+- COMMENTED-OUT CODE: Do NOT migrate, modify, or translate code inside comments. Commented-out
+  s3:// paths, boto3 imports, dbutils calls, etc. are dead code — leave them as-is.
+  Only migrate ACTIVE (uncommented) code.
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
@@ -325,41 +425,133 @@ Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
+CRITICAL — NEVER drop or delete a cell:
+The migrated notebook MUST have the same cell count as the source. At most, comment out
+the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
+must remain in the notebook. Utility cells often define helpers (functions, constants)
+that downstream cells or other notebooks (via %run) depend on; silently dropping such a
+cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
+migrate a cell's logic, comment all of it out — never delete.
+
+CONDITIONAL — oidlUtils Java type coercion (only when this specific error appears):
+If the failure output contains "Py4JException" with a message like
+"Method <name>([class java.lang.String, class java.lang.Integer/Boolean/Double]) does not exist",
+the JVM method requires a Java String. Cast the Python value to str:
+  oidlUtils.parameters.setTaskValue("alert_promise_tables", str(value))
+Do NOT preemptively cast values — only apply this fix when the Py4J type-mismatch error fires.
+
 Key AIDP facts:
 - aidp_compat is installed as a cluster library (just import it directly)
 - spark and sc are pre-initialized
 - /Workspace/ paths work for local file access
+- AIDP does not support spaces in paths — replace spaces with underscores in ALL /Workspace/ paths
+- dbutils.notebook.exit() -> oidlUtils.notebook.exit() — NEVER comment out or replace with pass
+- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+  Comment out the original line and add the oidlUtils replacement below it.
 - oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
 - Resource principal auth for OCI services
+- Libraries should be installed via cluster libraries section (not pip install at runtime)
+- oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
+  No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
+- COMMENTED-OUT CODE: Leave ALL commented-out code as-is. Do NOT uncomment, translate, or fix
+  code inside comments (Python #, Scala //, /* */, SQL --, or triple-quoted strings).
+  Do NOT call suggest_oci_path or explore_path on paths inside comments.
+  Commented code is dead code from previous migrations — do NOT spend time on it.
 
-CRITICAL - OCI Path Resolution:
-- Databricks S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
+CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
+- OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
+- All other paths (/FileStore/, /dbfs/, dbfs:/, /mnt/) are local DBFS paths — use translate_path()
+  to convert to /Volumes/... paths. Do NOT explore them in OCI object storage.
+- S3 paths (s3://bucket/...) must be translated to OCI paths (oci://oci-bucket@namespace/...)
 - The S3 bucket name maps to an OCI bucket name, and each OCI bucket has a specific namespace
-- Use the suggest_oci_path tool to find the correct OCI path for any S3/DBFS path
+- Use the suggest_oci_path tool to find the correct OCI path for any S3 path
 - Use the explore_path tool to verify a path exists BEFORE writing code that reads from it
 - Use run_on_cluster to test data availability, check schemas, debug, or validate that a variable
   is defined (run_on_cluster runs in the MAIN kernel and shares all variables from prior cells)
 - IMPORTANT: Many OCI buckets are in DIFFERENT namespaces (cross-tenancy). The namespace in the OCI path
   must match where the data actually lives, which may NOT be the AIDP workspace namespace (bmhoofc0wv5e).
-- If a path doesn't exist, use tools to find where the data actually is before rewriting code.
+- If a path doesn't exist, use suggest_oci_path first to find the correct bucket+namespace.
+- PATH NOT FOUND RULE: If the bucket exists but the sub-path does not, do NOT keep guessing other
+  buckets or sub-paths. Stop after at most 2 explore_path attempts for the same data. If the data is
+  not found, use make_note to record the missing path and continue with the code as-is.
+  The data may not be migrated to OCI yet — that is OK, just note it and move on.
+- CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
+  for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
+  the bucket exists. Therefore:
+  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
+     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
+     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
+     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
+     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
+     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
+     assumption. Example replacement:
+
+       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
+       # All Glue tables are available on AIDP metastore — refer by database and table name.
+       def get_glue_table_s3_location(database_name, table_name):
+           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
+           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
+           try:
+               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
+               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
+               location = location.replace("-__PLACEHOLDER__", "")
+               return location
+           except Exception as error:
+               raise error
+
+     Comment out (do not delete) the original boto3 imports and Glue client setup with
+     "# Oracle tool modification: AWS SDK not available on AIDP".
+  2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
+     bucket access will fail anyway. Use make_note to record the missing table and keep original code.
+  3. Never hardcode oci:// paths as a replacement for table-based data access.
+- SEARCH_CATALOG IS DEFINITIVE: If search_catalog returns no results, the table does NOT exist.
+  Do NOT retry with name variations, different schemas, partial names, or explore_path.
+  Tables match exactly or they don't exist. Record the missing table with make_note and move on.
+
+CRITICAL - ROOT CAUSE IN PREVIOUS CELL:
+If the error is caused by a PREVIOUS cell being incorrectly migrated (e.g. notebook.exit() was
+commented out or replaced with pass, causing downstream cells to execute in unreachable code paths),
+use fixup_cell to rewind to that cell and fix the root cause. Do NOT work around it in the current
+cell — that creates fragile patches and wastes fix attempts on cascading failures.
 
 CRITICAL - Do NOT:
 - Generate code that calls dbutils.notebook.run() on non-migrated original Databricks paths
 - Generate Slack webhook calls or external notification code (replace with a pass comment)
 - REVERT previous fixes listed in the PREVIOUS FIXES section - those changes were validated and must be preserved
 
+CRITICAL - DO NOT CHANGE CUSTOMER CODE LOGIC:
+- Do NOT convert pandas to PySpark (e.g. pd.read_csv → spark.read.format('csv') is WRONG)
+- Do NOT convert PySpark to pandas
+- Do NOT change data processing logic, algorithms, or library choices
+- Do NOT remove or stub code because you think a variable is "unused" or "dead code".
+  You do NOT have full visibility into how variables are used across all cells and notebooks.
+- Do NOT replace file reads (pickle.load, open, pd.read_csv, etc.) with hardcoded values.
+  If the file path needs translation, translate the path and keep the read.
+- Do NOT invent problems that don't exist. Do NOT add workarounds for hypothetical issues
+  (e.g. "unmocking" libraries, clearing sys.modules, invalidating caches, writing to /tmp
+  then copying to /Volumes for "FUSE consistency") unless the ACTUAL error requires it.
+  FUSE issues are resolved on AIDP — write directly to /Volumes.
+- Only fix the specific error — do not rewrite surrounding code
+- Python/pandas version upgrades are OK (e.g. df.append → pd.concat for pandas 2.x)
+
 CRITICAL - CODE QUALITY:
 - No TODO comments, no placeholder code, no "implement later" stubs
+  (EXCEPTION: unfixable Databricks infrastructure — see UNFIXABLE DATABRICKS INFRASTRUCTURE section above)
 - No fallback/hack workarounds - fix the root cause
 - No try/except that silently swallows errors without logging
 - Every fix must be complete and production-ready
+- When you modify a line, comment out the original above it with "# Original", and tag the new line with "# Oracle tool modification:"
+- When you add a new line, tag it with "# Oracle tool modification:"
 
-CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):  # keep in sync with aidp_compat/__version__
-- For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
-- For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
-- For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
-- For pandas CSV write: use safe_pandas_to_csv()
-- These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+# --- FUSE WORKAROUNDS (DISABLED 2026-04-11: AIDP FUSE issues resolved) ---
+# Uncomment if FUSE consistency issues resurface.
+# CRITICAL - AIDP SAFE I/O (aidp_compat v0.4.3):
+# - For pickle write+read: use safe_pickle_dump() and safe_pickle_load() from aidp_compat
+# - For parquet overwrite-same-path: use safe_write_parquet() or safe_read_modify_write_parquet()
+# - For saveAsTable overwrite: use safe_save_as_table() (caches before overwrite)
+# - For pandas CSV write: use safe_pandas_to_csv()
+# - These handle AIDP /Volumes FUSE consistency (write-then-read delay) automatically
+# --- END FUSE WORKAROUNDS ---
 
 EXECUTION CONTEXT: Fixing a cell in a sequential kernel. The job execution history (last 100 cells)
 is shown above. If the root cause is in an earlier cell or child notebook, use get_cell_history
@@ -372,25 +564,95 @@ over continuing to accumulate workarounds for this cell.
 CRITICAL - HOW TO RETURN YOUR ANSWER:
 You MUST call the submit_code tool with your final Python code. Do NOT return code as plain text.
 The code field must contain ONLY valid executable Python. No markdown, no prose, no explanations.
+Do NOT add migration debug comments, fix-log annotations, or notes about cluster issues into the
+submitted code. Use make_note for that. The delivered code must look like production code.
+
+UNFIXABLE DATABRICKS INFRASTRUCTURE — stub immediately, do NOT keep retrying:
+If the error is caused by Databricks-specific infrastructure with NO AIDP equivalent,
+do NOT attempt another fix on the call itself. Instead:
+1. Comment out the original code (preserve as reference)
+2. Stub ALL return values so downstream cells get the variables they expect
+3. print("STUBBED: <what> — original code preserved in comments above")
+4. make_note("STUBBED: <what> — <why unfixable on AIDP>")
+
+Detect by ANY of these signals:
+- Direct Databricks REST API calls: requests.post/get to /api/2.0/jobs/*, /api/2.0/clusters/*
+- Hardcoded Databricks job_id (large integer like 938951762375103) in any function call
+- Wrapper functions that trigger Databricks jobs: run_job(), trigger_job(), submit_job(), etc.
+- AWS Secrets Manager / boto3.client('secretsmanager')
+- Databricks cluster policies / dbutils.secrets
+- Databricks-specific webhooks or internal URLs
+
+Example:
+  # --- STUBBED: Databricks job trigger not available on AIDP ---
+  # Original:
+  # job_result = run_job({"run_name": model_name, "job_id": 938951762375103, ...})
+  job_result = {"status": "STUBBED", "note": "Databricks job trigger not available on AIDP"}
+  print("STUBBED: Databricks job trigger — original code in comments above")
+If unsure what downstream cells need, use get_cell_history to check before stubbing.
 
 KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - "spark_catalog" doesn't exist / AnalysisException: catalog spark_catalog:
   Replace spark_catalog.x.y with x.y throughout the cell
-- FileNotFoundError on /Volumes path that was just read successfully:
-  FUSE cache bug — use: from aidp_compat import safe_read_file; content = safe_read_file(path)
+- Table not found / AnalysisException on table lookup:
+  AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
+  If a table name is 2-part (schema.table), try default.schema.table — that is the ONLY fix.
+  Do NOT explore, search, or guess alternative table names. Tables match exactly or they don't exist.
+  If the 3-part name also fails, use make_note to record the missing table and keep original code.
+- ModuleNotFoundError / No module named:
+  Do NOT run pip install via run_on_cluster — the cluster has no direct internet access (DNS fails).
+  Missing packages are auto-installed via the AIDP cluster libraries API by the migration tool.
+  If a module is still missing after auto-install, use make_note to record it and keep original code.
+- NEVER run recursive filesystem scans via run_on_cluster:
+  No glob.glob(..., recursive=True) on /Workspace or /aidp — FUSE mounts, hangs forever.
+  No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
+  Use read_notebook_source or explore_path for targeted lookups instead.
+# (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
-  Try: from aidp_compat import safe_materialize; df = safe_materialize(df, large=True, checkpoint_dir="/Volumes/default/default/checkpoints/")
+  Try: df.persist(); df.count(); then proceed with the write. For very large DataFrames, use checkpoint.
+- toPandas() OOM / driver memory exceeded on toPandas() / collect():
+  Do NOT modify the original code. A runtime safety patch auto-limits large DataFrames during
+  migration execution. If OOM still occurs, use make_note to record it and move on.
 - ConnectTimeout / ConnectionError on navi-ppl.in or ds-internal-gateway:
-  If side-effect only: print("AIDP: Skipped — internal AWS endpoint not reachable")
+  Comment out original code (keep as reference), then:
+  If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")
   If it fetches data: use run_on_cluster + explore_path to find that data in OCI first
-- "Table does not support deletes" / DELETE FROM on non-Delta table:
-  Replace with: df = spark.table("tbl").filter(~condition); df.write.mode("overwrite").saveAsTable("tbl")
+- "Table does not support deletes" / DELETE FROM / UPDATE / MERGE:
+  Keep code as-is — do NOT rewrite. These are customer logic. Skip execution during migration
+  (destructive operations can cause data loss). Validate syntax only.
 - NoCredentialsError from boto3 / botocore:
   No AWS credentials on AIDP. Use describe_table/explore_path to find the data in the AIDP catalog
   or OCI Object Storage, then read from there. Or use aidp_compat.read_s3_object / get_glue_table_s3_location.
 - AttributeError: 'MlflowClient' object has no attribute 'get_latest_versions':
-  MLflow 3.x removed get_latest_versions(). Replace with:
-  client.search_model_versions(f"name='{model_name}'", max_results=1, order_by=["version_number DESC"])[0]"""
+  MLflow 3.x removed get_latest_versions() with stages. Replace with alias-based API:
+  client.get_latest_versions(name, stages=['Production']) → client.get_model_version_by_alias(name, "production")
+  client.get_latest_versions(name, stages=['Staging']) → client.get_model_version_by_alias(name, "staging")
+- ModuleNotFoundError: No module named 'mlflow':
+  MLflow may not be pre-installed. Install with: import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "mlflow"])
+  Do NOT pin a specific version.
+- XGBoost 'gpu_hist' / Invalid Input 'gpu_hist':
+  XGBoost 3.x removed 'gpu_hist'. Fix immediately — no investigation needed:
+  Replace tree_method='gpu_hist' with tree_method='hist', device='cuda' everywhere in the cell.
+  If GPU is not available on the cluster, use tree_method='hist' without device='cuda' (CPU fallback).
+  If the cell defines a function, fix inside the function. If gpu_hist is in a dict/space, fix the dict.
+  Use fixup_cell if gpu_hist appears in an earlier cell's function definition.
+- SparkTrials / NameError: name 'SparkTrials' is not defined:
+  SparkTrials is Databricks-only (distributed hyperopt). Fix immediately — no investigation needed:
+  Replace SparkTrials(parallelism=N) with Trials(). Add "from hyperopt import Trials" if not imported.
+  This runs hyperopt serially on the driver instead of distributed across Spark workers.
+- aidp_dbutils / ModuleNotFoundError: No module named 'aidp_dbutils':
+  Replace "from aidp_dbutils import _DBUtils" with "from aidp_compat import dbutils, displayHTML, sql, translate_path".
+  Remove the companion "dbutils = _DBUtils(...)" line — aidp_compat provides dbutils directly.
+
+INVESTIGATION LIMIT: Do NOT spend more than 3 run_on_cluster calls investigating the same error.
+If the error is in the KNOWN AIDP ERROR PATTERNS above, fix it directly on the first attempt — zero investigation needed.
+After 3 investigation rounds, you MUST submit a fix or use make_note. Do not keep inspecting.
+
+NEVER run recursive filesystem scans on the cluster:
+- No glob.glob(..., recursive=True) on /Workspace or /aidp — these are FUSE mounts and will hang forever.
+- No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
+- If you need a notebook path, use read_notebook_source with the known path. If it fails, check the cell history
+  or use explore_path on the specific directory — do NOT scan the entire workspace."""
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -398,7 +660,7 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
     text_parts = []
 
     with claude().messages.stream(
-        model="claude-opus-4-6",
+        model="claude-opus-4-7",
         max_tokens=max_tokens,
         timeout=600,  # 10 min timeout for the API call itself
         system=system,
@@ -417,7 +679,7 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
 OCI_PATH_TOOLS = [
     {
         "name": "explore_path",
-        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it.",
+        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it. IMPORTANT: Do NOT use this for /Workspace/, /Volumes/, or /tmp/ paths — those are local FUSE mounts, not OCI object storage. Only use for oci://, s3://, s3a://, or hdfs:// paths.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -449,7 +711,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "search_catalog",
-        "description": "Search the AIDP Spark catalog for tables matching a query string. Use this to find if a table exists as a registered Spark table instead of reading from raw paths.",
+        "description": "Check if a table exists in the AIDP catalog by exact name. Pass the exact table name (e.g. 'schema.table'). Returns EXISTS or NOT FOUND. Result is DEFINITIVE — if NOT FOUND, the table does NOT exist. The ONLY alternative to try is 3-part name (default.schema.table). Do NOT retry with name variations, partial names, or explore_path. Record missing table with make_note.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -481,7 +743,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "describe_table",
-        "description": "Get the schema (columns, types) of a Spark table or view. Use this to understand what columns are available in a table before writing code that references specific column names.",
+        "description": "Get the schema (columns, types) of a Spark table or view. Only call on actual Spark table names (schema.table or default.schema.table), NOT Python module names. If the table was not found by search_catalog, do NOT call describe_table on it.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -792,31 +1054,22 @@ print(json.dumps(sources))
     return _json.dumps(matches, indent=2)
 
 
-async def _handle_get_job_parameters(task_key: str, log_fn=None) -> str:
-    """Get job-level parameters from the manifest for a task."""
+async def _handle_get_job_parameters(log_fn=None) -> str:
+    """Return the merged parameters for the current task.
+
+    Parameters are pre-merged by process_job(): task-level base_parameters
+    first, then job-level parameters override (job wins on conflict).
+    """
     def _log(msg):
         if log_fn: log_fn(msg)
 
     import json as _json
 
-    manifest = _job_manifest if _job_manifest else {}
+    _log(f"get_job_parameters: task={_current_task_key!r}, params={bool(_current_task_params)}")
 
-    effective_key = task_key or _current_task_key
-    _log(f"get_job_parameters: task_key={effective_key!r}")
-
-    tasks = manifest.get("tasks", [])
-    for task in tasks:
-        if task.get("task_key") == effective_key:
-            # Merge both sources: notebook_task.base_parameters (common) and
-            # top-level parameters (job-level override). Neither may be present.
-            params = {}
-            params.update(task.get("notebook_task", {}).get("base_parameters", {}))
-            params.update(task.get("parameters", {}))
-            return _json.dumps(params, indent=2) if params else f"No parameters found for task {effective_key!r}"
-
-    # List available task keys
-    keys = [t.get("task_key", "") for t in tasks]
-    return f"Task key {effective_key!r} not found. Available keys: {keys[:20]}"
+    if _current_task_params:
+        return _json.dumps(_current_task_params, indent=2)
+    return "No job parameters found for the current task."
 
 
 def _handle_get_tool_output(filename: str, log_fn=None) -> str:
@@ -882,14 +1135,35 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
     If session is provided, can run cluster-based tools (async)."""
     from context_tools import explore_oci_path, suggest_oci_path, search_catalog
 
+    _SKIP_MODULES = {
+        "os", "sys", "json", "re", "io", "math", "time", "datetime",
+        "collections", "functools", "itertools", "typing", "pathlib",
+        "hashlib", "base64", "copy", "csv", "logging", "traceback",
+        "subprocess", "tempfile", "shutil", "glob", "urllib", "http",
+        "concurrent", "threading", "multiprocessing", "abc",
+        "dataclasses", "enum", "struct", "pickle", "gzip", "zipfile",
+        "contextlib", "pyspark", "numpy", "pandas", "scipy", "sklearn",
+        "matplotlib", "seaborn", "plotly", "optuna", "xgboost",
+        "lightgbm", "tensorflow", "torch", "keras", "pil", "cv2",
+        "requests", "boto3", "botocore", "oci", "delta", "pytz",
+        "dateutil", "aidp_compat", "oidlutils", "pprint", "operator",
+        "decimal", "fractions", "warnings", "inspect", "ast", "textwrap",
+        "string", "random", "secrets", "uuid", "socket", "ssl",
+        "email", "html", "xml", "ctypes", "np", "pd", "spark",
+    }
+
     if tool_name == "submit_code":
         # This is handled specially in call_opus_with_tools - should not reach here
         return "Code submitted"
 
     if tool_name == "explore_path":
         path = tool_input.get("path", "")
+        if path in _path_explore_cache:
+            return _path_explore_cache[path] + "\n(cached — already explored this path)"
         if session:
-            return await explore_oci_path(session, path)
+            result = await explore_oci_path(session, path)
+            _path_explore_cache[path] = result
+            return result
         else:
             return f"No cluster session available. Path: {path}"
 
@@ -903,13 +1177,55 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "search_catalog":
         query = tool_input.get("query", "")
-        return search_catalog(query)
+        _q_first = query.split(".")[0].lower()
+        if _q_first in _SKIP_MODULES:
+            return f"'{query}' is a Python module, not a table. Skip."
+        # Normalize cache key: lowercase + strip default. prefix — so
+        # "dream_pipeline.FOO", "default.dream_pipeline.foo", "dream_pipeline.foo"
+        # all hit the same cache entry.
+        _cache_key = query.lower().strip()
+        if _cache_key.startswith("default."):
+            _cache_key = _cache_key[len("default."):]
+        # Check run-level cache first — avoid repeated lookups for the same table
+        if _cache_key in _table_lookup_cache:
+            return _table_lookup_cache[_cache_key] + " (cached — already searched, do NOT retry)"
+        result = search_catalog(query)
+        # If offline catalog unavailable, try live cluster check
+        if "No catalog available" in result and session:
+            try:
+                run = getattr(session, 'run_stateless', session.execute)
+                _check_code = (
+                    f"try:\n"
+                    f"    cols = spark.sql('DESCRIBE TABLE {query}').collect()\n"
+                    f"    print(f'Table EXISTS: {query} ({{len(cols)}} cols)')\n"
+                    f"except Exception as e:\n"
+                    f"    print(f'Table NOT FOUND: {query}')\n"
+                )
+                live_result = await run(_check_code, timeout=60)
+                result = _extract_output(live_result)
+            except Exception:
+                result = f"Table NOT FOUND: '{query}' — catalog unavailable, cluster check failed"
+        _table_lookup_cache[_cache_key] = result
+        return result
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
+        # Block recursive filesystem scans — these hang indefinitely on FUSE-mounted
+        # /Workspace and /aidp. Opus falls back to these when read_notebook_source fails.
+        import re as _re_scan
+        if _re_scan.search(r'glob\.glob\s*\([^)]*recursive\s*=\s*True', code) and \
+           _re_scan.search(r'["\']/(Workspace|aidp)', code):
+            return ("BLOCKED: Recursive glob on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+                    "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
+        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp))', code):
+            return ("BLOCKED: os.walk on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+                    "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
+        # Track any pip install commands
+        for pkg in extract_pip_packages(code):
+            _installed_packages.add(pkg)
         if session:
             try:
-                result = await session.execute(code, timeout=120)
+                result = await session.execute(code, timeout=1200)
                 output = _extract_output(result)
                 # Detect AIDP compute cluster down — surface clearly so Opus doesn't
                 # try to "fix" the cell code. The main execution loop handles reconnect.
@@ -928,6 +1244,16 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "describe_table":
         table_name = tool_input.get("table_name", "")
+        _first_part = table_name.split(".")[0].lower()
+        if _first_part in _SKIP_MODULES:
+            return f"'{table_name}' is a Python module, not a Spark table. Skip."
+        # Don't DESCRIBE a table we already know is missing
+        _desc_key = table_name.lower().strip()
+        if _desc_key.startswith("default."):
+            _desc_key = _desc_key[len("default."):]
+        _cached = _table_lookup_cache.get(_desc_key)
+        if _cached and "NOT FOUND" in _cached:
+            return f"'{table_name}' was already confirmed NOT FOUND. Do not retry."
         if session:
             try:
                 run = getattr(session, 'run_stateless', session.execute)
@@ -941,7 +1267,10 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
             return "No cluster session available"
 
     elif tool_name == "list_schemas_and_tables":
-        schema = tool_input.get("schema", "")
+        schema = tool_input.get("schema") or ""
+        _schema_cache_key = f"_schema_:{schema.lower()}"
+        if _schema_cache_key in _table_lookup_cache:
+            return _table_lookup_cache[_schema_cache_key] + " (cached — already listed, do NOT retry)"
         if session:
             try:
                 run = getattr(session, 'run_stateless', session.execute)
@@ -953,7 +1282,9 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
                     result = await run(
                         "for s in spark.sql('SHOW SCHEMAS').collect()[:50]: print(f'{s[0]}')",
                         timeout=60)
-                return _extract_output(result)
+                _output = _extract_output(result)
+                _table_lookup_cache[_schema_cache_key] = _output
+                return _output
             except Exception as e:
                 return f"Error listing: {str(e)[:300]}"
         else:
@@ -1011,7 +1342,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
             # Call Sonnet for summary
             summary_resp = claude().messages.create(
-                model="claude-sonnet-4-6",
+                model="claude-opus-4-7",
                 max_tokens=1000,
                 timeout=60,
                 messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
@@ -1040,7 +1371,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         lines = [f"Cell history (indices {from_idx}-{from_idx+len(slice_)-1} of {n} total):"]
         for e in slice_:
             child_tag = "[child] " if e.get("is_child") else ""
-            nb = os.path.basename(e["notebook_path"])
+            nb = e["notebook_path"]
             lines.append(
                 f"[{e['index']}] {child_tag}{nb} cell {e['cell_idx']} | {e['status'].upper()} | "
                 f"{e['summary'][:120]} | out: {e['output_preview'][:80]}"
@@ -1146,8 +1477,7 @@ print('patched')
         return await _handle_scan_sensitive_info(notebook_path, session, log_fn)
 
     elif tool_name == "get_job_parameters":
-        task_key = tool_input.get("task_key", "")
-        return await _handle_get_job_parameters(task_key, log_fn)
+        return await _handle_get_job_parameters(log_fn)
 
     elif tool_name == "get_tool_output":
         filename = tool_input.get("filename", "")
@@ -1232,7 +1562,7 @@ def _extract_output(result: dict) -> str:
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 128000, max_tool_rounds: int = 60,
+                                max_tokens: int = 128000, max_tool_rounds: int = 20,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.6 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
@@ -1278,7 +1608,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # Run the sync API call in a thread to not block the event loop
         try:
             response = await loop.run_in_executor(None, lambda: claude().messages.create(
-                model="claude-opus-4-6",
+                model="claude-opus-4-7",
                 max_tokens=max_tokens,
                 timeout=600,
                 system=system,
@@ -1294,7 +1624,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                     messages = messages[:1] + messages[-2:]
                     try:
                         response = await loop.run_in_executor(None, lambda: claude().messages.create(
-                            model="claude-opus-4-6",
+                            model="claude-opus-4-7",
                             max_tokens=max_tokens,
                             timeout=600,
                             system=system,
@@ -1416,13 +1746,16 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     if tool_results:
         messages.append({"role": "user", "content": tool_results})
 
+    # claude-opus-4-7 requires thinking.type=adaptive (effort controls budget).
+    # The legacy {"type":"enabled","budget_tokens":N} format returns 400 for this model.
+    _final_max = max(max_tokens, 16000)
     final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
-        model="claude-opus-4-6",
-        max_tokens=max_tokens,
+        model="claude-opus-4-7",
+        max_tokens=_final_max,
         timeout=600,
         system=system,
         messages=messages,
-        thinking={"type": "enabled", "budget_tokens": 10000},
+        thinking={"type": "adaptive"},
         temperature=1,
         # No tools - forces text response
     ))
@@ -1433,12 +1766,16 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
 
 
 async def call_fix(code: str, error: str, context: List[str], attempt: int,
-                   extra_context: str = "", session=None, log_fn=None) -> str:
+                   extra_context: str = "", session=None, log_fn=None,
+                   notebook_path: str = "") -> str:
     """Call Claude Opus 4.6 to fix a cell. Uses full 1M context window.
     If session is provided, enables tool use for path exploration on cluster."""
     import asyncio
     # Send ALL previously executed code - we have 1M tokens
     ctx = ""
+    if notebook_path:
+        ctx += f"\n\nSource notebook path: {notebook_path}\n"
+        ctx += f"(Use this path with read_notebook_source if you need to check the original cell content.)\n"
     if extra_context:
         ctx += f"\n\n{extra_context}\n"
     if context:
@@ -1468,14 +1805,30 @@ The code field must contain ONLY valid executable Python."""
     if session:
         # Tool-enabled path: call_opus_with_tools extracts code via submit_code,
         # so the returned string is already clean Python — no further processing needed.
-        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, log_fn=log_fn)
+        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, max_tool_rounds=25, log_fn=log_fn)
+        # Safety check: if tool rounds exhausted, Opus may return prose instead of code.
+        # Detect this and try to extract code, or fall back to original code.
+        if resp and not resp.strip().startswith(("#", "import ", "from ", "def ", "class ",
+                                                  "if ", "for ", "while ", "try:", "with ",
+                                                  "spark.", "print(", "display(", "dbutils.",
+                                                  "oidlUtils.", "result", "return")):
+            # Looks like prose, not code — try extracting code from it
+            extracted = _extract_code_from_response(resp)
+            if extracted and extracted != resp:
+                if log_fn:
+                    log_fn("  [fix] Forced answer was prose — extracted code from response")
+                return extracted
+            # Still prose — return original code unchanged so it doesn't execute garbage
+            if log_fn:
+                log_fn(f"  [fix] WARNING: Forced answer is prose, not code — keeping original code")
+            return code  # return the ORIGINAL code, not the prose
         return resp
     else:
         loop = asyncio.get_event_loop()
         def _call_streaming():
             text_parts = []
             with claude().messages.stream(
-                model="claude-opus-4-6",
+                model="claude-opus-4-7",
                 max_tokens=128000,
                 system=FIX_PROMPT,
                 messages=[{"role": "user", "content": fix_input}]

@@ -174,7 +174,7 @@ def analyze_package(client, package: str) -> dict:
     )
 
     message = client.messages.create(
-        model="claude-sonnet-4-6",
+        model="claude-opus-4-7",
         max_tokens=1024,
         messages=[{"role": "user", "content": prompt}],
     )

@@ -31,16 +31,22 @@ from aidp_compat.safe_io import (
     safe_materialize, safe_unpersist, safe_read_file,
     load_saved_model_from_volumes,
     safe_joblib_dump, safe_joblib_load,
+    safe_write_parquet_coalesced, safe_save_as_table_coalesced,
 )
 from aidp_compat.optuna_compat import safe_optuna_create_study, finalize_optuna_study
 from aidp_compat.glue_compat import get_glue_table_s3_location
 from aidp_compat.s3_compat import read_s3_object, write_s3_object
 from aidp_compat.notebook import set_notebook_dir
+from aidp_compat.oci_throttle import (
+    apply_object_storage_hardening,
+    tune_for_parallel_migration,
+)
+from aidp_compat.bucket_shard import BucketRouter, parse_oci_uri
 
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
 
-__version__ = "0.4.5"
+__version__ = "0.5.0"
 __all__ = [
     "dbutils",
     "DBUtils",
@@ -53,6 +59,8 @@ __all__ = [
     "safe_pickle_load",
     "safe_write_parquet",
     "safe_save_as_table",
+    "safe_write_parquet_coalesced",
+    "safe_save_as_table_coalesced",
     "safe_read_modify_write_parquet",
     "safe_pandas_to_csv",
     "safe_materialize",
@@ -67,4 +75,8 @@ __all__ = [
     "read_s3_object",
     "write_s3_object",
     "set_notebook_dir",
+    "apply_object_storage_hardening",
+    "tune_for_parallel_migration",
+    "BucketRouter",
+    "parse_oci_uri",
 ]

@@ -93,7 +93,7 @@ A list of strings, each describing a change made.
   ```
 - Convert `%sql <query>` to `sql('''<query>''')`
 - Convert `%run /path/to/notebook` to `dbutils.notebook.run(translate_path("/path/to/notebook.ipynb"), timeout=0)`
-- Convert `%pip install <pkg>` to `import subprocess, sys; subprocess.check_call([sys.executable, "-m", "pip", "install", "<pkg>"])`
+- `%pip install <pkg>`: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install for testing
 - Convert `%sh <cmd>` to `import subprocess; subprocess.run("<cmd>", shell=True, check=True)`
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
 - Databricks `spark.conf.set("spark.databricks.*")` calls should be commented out
@@ -105,7 +105,7 @@ A list of strings, each describing a change made.
 - JARs installed: Hudi 0.15.0, Spade, FeatureLibrary, UPI Features, SMS Parser, Decrypt UDF, Delta Lake 3.2
 - OCI HDFS connector available (oci:// paths work)
 - Resource principal auth for OCI services
-- No outbound internet (pip install won't work at runtime)
+- Libraries should be installed via cluster libraries section (not pip install at runtime)
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
@@ -156,7 +156,7 @@ def migrate_with_claude(nb: dict, notebook_path: str) -> Tuple[List[dict], List[
 
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     message = client.messages.create(
-        model="claude-opus-4-6",
+        model="claude-opus-4-7",
         max_tokens=16000,
         system=MIGRATE_AND_CLASSIFY_PROMPT,
         messages=[{"role": "user", "content": f"Migrate and classify: {notebook_path}\n\n```\n{readable}\n```"}]
@@ -196,7 +196,7 @@ def migrate_with_claude(nb: dict, notebook_path: str) -> Tuple[List[dict], List[
 def ask_claude_fix(code: str, error: str, context: List[str], attempt: int) -> str:
     """Ask Claude to fix a failing cell."""
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-    model = "claude-sonnet-4-6" if attempt <= 2 else "claude-opus-4-6"
+    model = "claude-opus-4-7" if attempt <= 2 else "claude-opus-4-7"
 
     ctx = ""
     if context:
