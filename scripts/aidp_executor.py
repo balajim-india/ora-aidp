@@ -120,6 +120,76 @@ def get_region_from_ocid(lake_ocid: str) -> str:
     return "ap-mumbai-1"
 
 
+# ─── Cluster liveness detection (for stuck-cell recovery) ────────────
+#
+# When a cell produces no output for a long time, the WS-level _ws_alive
+# flag is not enough — the WebSocket can stay TCP-alive while the cluster's
+# kernel is gone. Instead, periodically query AIDP's cluster status REST
+# API: it's the authoritative source on whether the cluster is alive.
+#
+# Only states in TERMINAL_DEAD_STATES are treated as "kill the cell".
+# Transient states (library installs, restarts) and unknown states are
+# treated as "keep waiting" — strongly biased towards NOT killing a
+# legitimate long-running cell.
+
+# Cluster states where we conclude the cell will never produce output.
+# Conservative — only includes hard-terminal states.
+TERMINAL_DEAD_STATES = frozenset({"STOPPED", "FAILED", "TERMINATED"})
+
+# Transient states where the cluster is briefly unavailable but will recover.
+# Cells running through these states should NOT be killed.
+TRANSIENT_STATES = frozenset({
+    "STARTING", "RESTARTING", "INSTALLING_LIBRARIES",
+    "RESTARTING_LIBRARIES", "STOPPING", "PROVISIONING",
+})
+
+
+class ClusterDeadError(RuntimeError):
+    """Raised when AIDP cluster status check shows the cluster is in a
+    terminal-dead state during a long no-output wait. Caller should mark
+    the cell failed and proceed to the next task — do NOT retry on the
+    same dead cluster."""
+    pass
+
+
+def _check_cluster_status(cluster_id: str, lake_ocid: str, workspace_id: str,
+                           profile: str = DEFAULT_OCI_PROFILE,
+                           timeout: float = 30.0) -> Optional[str]:
+    """Query AIDP cluster status REST API. Returns the lifecycleState
+    string (e.g. "ACTIVE", "STOPPED") or None on transport error.
+
+    Returning None on error signals "couldn't tell" — caller should NOT
+    treat None as dead; it should keep waiting.
+
+    Pure REST GET on the AIDP control plane. Independent of WS / kernel —
+    works even when the kernel is hung. Cheap (~50-200ms).
+    """
+    try:
+        _config, signer = get_oci_signer(profile)
+        region = get_region_from_ocid(lake_ocid)
+        url = (
+            f"https://aidp.{region}.oci.oraclecloud.com/20240831/dataLakes/"
+            f"{lake_ocid}/workspaces/{workspace_id}/clusters/{cluster_id}"
+        )
+        resp = requests.get(url, auth=signer, timeout=timeout,
+                            headers={"Accept": "application/json"})
+        if resp.status_code != 200:
+            # Transient API error — be conservative, don't conclude dead
+            return None
+        data = resp.json()
+        # AIDP returns the cluster object with `lifecycleState` field
+        return data.get("lifecycleState")
+    except Exception:
+        # Network blip, JSON parse error, etc. — be conservative
+        return None
+
+
+def _is_terminal_dead(status: Optional[str]) -> bool:
+    """True only for hard-terminal states. Unknown / transient / None → False
+    (keep waiting). Strongly biased to NOT kill a long-running cell."""
+    return status is not None and status in TERMINAL_DEAD_STATES
+
+
 # ─── Jupyter Binary Protocol ─────────────────────────────────────────
 
 def encode_jupyter_message(channel: str, header: dict, parent_header: dict,
@@ -715,6 +785,52 @@ class AIDPSession:
                       f"elapsed={elapsed:.0f}s got_first_byte={got_first_byte} "
                       f"outputs_so_far={n_outputs} ws_alive={self._ws_alive}", flush=True)
                 _last_heartbeat = now
+
+                # Cluster-liveness check: only when we've been waiting > 600s
+                # AND received NO output yet. This is the narrow "stuck" pattern
+                # — a healthy cluster running a heavy compute cell almost always
+                # emits something (Spark stage logs, prints) within 10 minutes.
+                # We poll AIDP cluster status REST API every ~5 min (handled by
+                # the 30s heartbeat firing 10x) and only abort on TWO consecutive
+                # terminal-dead readings (~10 min apart) to avoid one-off API
+                # misreports. Transient states (RESTARTING_LIBRARIES, etc.) are
+                # ignored — cell continues to wait.
+                if elapsed > 600 and not got_first_byte and n_outputs == 0:
+                    if not hasattr(self, "_cluster_dead_strikes"):
+                        self._cluster_dead_strikes = 0
+                        self._cluster_dead_last_check = 0.0
+                    # Throttle the REST call to ~once per 5 min
+                    if (now - self._cluster_dead_last_check) >= 300:
+                        self._cluster_dead_last_check = now
+                        try:
+                            _status = _check_cluster_status(
+                                self.cluster_id, self.lake_ocid, self.workspace_id,
+                                profile=self.oci_profile)
+                        except Exception:
+                            _status = None
+                        if _is_terminal_dead(_status):
+                            self._cluster_dead_strikes += 1
+                            print(f"[WS] cluster-status check: {_status} "
+                                  f"(strike {self._cluster_dead_strikes}/2) on cluster "
+                                  f"{self.cluster_id[:12]}", flush=True)
+                            if self._cluster_dead_strikes >= 2:
+                                # Two consecutive terminal-dead readings — abort.
+                                self._pending.pop(msg_id, None)
+                                self._outputs.pop(msg_id, None)
+                                self._cluster_dead_strikes = 0
+                                self._cluster_dead_last_check = 0.0
+                                raise ClusterDeadError(
+                                    f"Cluster {self.cluster_id[:12]} in terminal-dead "
+                                    f"state '{_status}' on 2 consecutive checks; "
+                                    f"aborting cell (msg_id={msg_id[:8]} elapsed={elapsed:.0f}s)"
+                                )
+                        else:
+                            # Reset strikes on any non-terminal reading
+                            # (ACTIVE / TRANSIENT / unknown / network error).
+                            if self._cluster_dead_strikes > 0:
+                                print(f"[WS] cluster-status check: {_status or 'unknown'} "
+                                      f"— resetting strikes", flush=True)
+                            self._cluster_dead_strikes = 0
 
             # First-byte timeout (health pings and stateless pool only — NOT main cell execution).
             # A large Spark query may produce no output for hours; _ws_alive handles genuine death.

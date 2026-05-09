@@ -531,6 +531,20 @@ that downstream cells or other notebooks (via %run) depend on; silently dropping
 cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
 migrate a cell's logic, comment all of it out — never delete.
 
+CRITICAL — Path rewriting safety for %run / dbutils.notebook.run / oidlUtils.notebook.run:
+1. NEVER prepend the MIGRATED_BASE prefix to a path that already starts with it. If the
+   target path already begins with the migrated-base prefix (e.g.,
+   "/Workspace/.../sigmoid_ai_notebook_migration/.../notebooks/"), use it as-is. Doubled
+   prefixes like ".../notebooks/.../notebooks/..." are always wrong.
+2. When matching a `%run` token (e.g., `M90`) against the MIGRATED DEPENDENCY PATHS list,
+   match by EXACT basename equality only — never by prefix. A `%run M90` lookup must
+   NOT resolve to the entry for `M9` and append the remainder, producing
+   ".../M9.ipynb0.ipynb". If the exact name isn't in the list, leave the original `%run`
+   token untouched and call make_note describing the missing dep.
+3. Every migrated `%run` path must end in exactly one ".ipynb" suffix. Patterns like
+   ".ipynb<digit>.ipynb" (e.g., "M9.ipynb0.ipynb") or ".ipynb.ipynb" indicate a path
+   construction bug — never emit such paths.
+
 CRITICAL — AWS / boto3 / Glue dependencies have NO AWS SDK on AIDP:
 ANY AWS-specific code (boto3.client('glue'/'s3'/'secretsmanager'/'sts'/etc.), boto3.resource,
 boto3.session.Session, sagemaker SDK, AWS-only imports) WILL fail with ModuleNotFoundError
@@ -1086,6 +1100,46 @@ _NAVI_DEFAULT_NS = "bm5q8tugc2bl"
 
 _S3_MAP_CACHE: dict = {}
 _S3_MAP_LOADED: bool = False
+
+
+def _validate_migrated_run_paths(source: str, migrated_base: str) -> list:
+    """Detect malformed `%run` / notebook.run paths produced by buggy migration.
+
+    Catches three specific patterns observed in real failures, none of which can
+    arise from a legitimate path:
+      1. MIGRATED_BASE prepended twice (e.g. ".../notebooks/.../notebooks/...").
+         The migrated_base string is a long unique prefix; appearing twice in a
+         single path always indicates a doubling bug.
+      2. ".ipynb<digit>.ipynb" mangling (e.g. "M9.ipynb0.ipynb") — when a `%run`
+         basename was prefix-matched against dep_path_map and the remainder was
+         appended verbatim.
+      3. Doubled ".ipynb.ipynb" suffix (e.g. "foo.ipynb.ipynb") — basename was
+         already suffixed, then re-suffixed.
+
+    Returns a list of issue strings (empty when the source is clean).
+    Pure inspection — does not modify source. Intended for logging/warning
+    after Opus produces a migrated cell.
+    """
+    issues: list = []
+    if not source or not migrated_base:
+        return issues
+    # Match %run, dbutils.notebook.run, oidlUtils.notebook.run target paths.
+    # Capture: argument up to whitespace or quote close.
+    patterns = [
+        r'%run\s+(\S+)',
+        r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)',
+        r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)',
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, source):
+            path = m.group(1)
+            if migrated_base and path.count(migrated_base) > 1:
+                issues.append(f"MIGRATED_BASE doubled in path: {path}")
+            if re.search(r'\.ipynb\d+\.ipynb$', path):
+                issues.append(f"Mangled basename (digit between .ipynb suffixes): {path}")
+            if path.endswith(".ipynb.ipynb"):
+                issues.append(f"Doubled .ipynb suffix: {path}")
+    return issues
 
 
 def _load_s3_map() -> dict:
@@ -3439,6 +3493,14 @@ if _p and 'dbutils' in dir():
                     migrated_code = _apply_s3_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _add_missing_imports(migrated_code)
+
+                    # Sanity-check the migrated cell for known path-mangling patterns
+                    # (doubled MIGRATED_BASE, .ipynb<digit>.ipynb basename mangling,
+                    # doubled .ipynb suffix). Pure logging; does not block the cell.
+                    _path_issues = _validate_migrated_run_paths(migrated_code, MIGRATED_BASE)
+                    for _issue in _path_issues:
+                        log.log(f"Cell {i}: WARN path-validator: {_issue}")
+                        migration_notes.append(f"Cell {i}: path-validator: {_issue}")
 
                     if migrated_code != source:
                         migration_notes.append(f"Cell {i}: migrated by Opus")

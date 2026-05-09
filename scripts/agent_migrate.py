@@ -433,6 +433,17 @@ that downstream cells or other notebooks (via %run) depend on; silently dropping
 cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
 migrate a cell's logic, comment all of it out — never delete.
 
+CRITICAL — Path rewriting safety for %run / dbutils.notebook.run / oidlUtils.notebook.run:
+1. NEVER prepend the MIGRATED_BASE prefix to a path that already starts with it. If the
+   target path already begins with the migrated-base prefix, use it as-is. Doubled
+   prefixes like ".../notebooks/.../notebooks/..." are always wrong.
+2. When matching a `%run` token (e.g., `M90`) against the MIGRATED DEPENDENCY PATHS list,
+   match by EXACT basename equality only — never by prefix. A `%run M90` lookup must
+   NOT resolve to the entry for `M9` and append the remainder, producing
+   ".../M9.ipynb0.ipynb".
+3. Every migrated `%run` path must end in exactly one ".ipynb" suffix. Patterns like
+   ".ipynb<digit>.ipynb" or ".ipynb.ipynb" indicate a path construction bug — never emit.
+
 CONDITIONAL — oidlUtils Java type coercion (only when this specific error appears):
 If the failure output contains "Py4JException" with a message like
 "Method <name>([class java.lang.String, class java.lang.Integer/Boolean/Double]) does not exist",
@@ -1561,6 +1572,52 @@ def _extract_output(result: dict) -> str:
     return text[:50000] if text else "(no output)"
 
 
+async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
+                                          max_retries: int = 5):
+    """Run an Anthropic messages.create call with retries on 529 Overloaded.
+
+    create_fn: a no-arg callable that synchronously invokes claude().messages.create(...)
+               and returns the response object.
+    log_fn:    optional callback(msg: str) for retry-progress logging.
+    max_retries: number of retry ATTEMPTS after the initial call (default 5,
+                so up to 6 total tries with backoff ~1s, 2s, 4s, 8s, 16s).
+
+    Behavior:
+    - On success, returns the response.
+    - On Anthropic 529 ("Overloaded"), waits with exponential backoff + jitter and retries.
+    - On any other error (e.g. "prompt is too long", invalid_request_error, etc.),
+      re-raises immediately so the caller's existing error-handling logic still runs.
+    - If 529 persists after max_retries, raises RuntimeError chained from the last 529.
+    """
+    import asyncio
+    import random
+    last_exc = None
+    for attempt in range(max_retries + 1):
+        try:
+            return await loop.run_in_executor(None, create_fn)
+        except Exception as exc:
+            exc_str = str(exc)
+            # Only retry transient overload errors. Match Anthropic's specific
+            # error markers (avoid matching incidental "529" substrings in user
+            # error messages). Everything else propagates so the caller
+            # (e.g. context-overflow handler) can react appropriately.
+            is_529 = ("Error code: 529" in exc_str) or ("overloaded_error" in exc_str)
+            if not is_529:
+                raise
+            last_exc = exc
+            if attempt >= max_retries:
+                raise RuntimeError(
+                    f"Anthropic 529 Overloaded persisted after {max_retries} retries. "
+                    f"Last error: {exc}"
+                ) from exc
+            wait = (2 ** attempt) + random.random()
+            if log_fn:
+                log_fn(f"Anthropic 529 Overloaded — retry {attempt + 1}/{max_retries} in {wait:.1f}s")
+            else:
+                print(f"  [tools] Anthropic 529 Overloaded — retry {attempt + 1}/{max_retries} in {wait:.1f}s")
+            await asyncio.sleep(wait)
+
+
 async def call_opus_with_tools(system: str, user_content: str, session=None,
                                 max_tokens: int = 128000, max_tool_rounds: int = 20,
                                 log_fn=None) -> Tuple[str, dict]:
@@ -1607,7 +1664,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
 
         # Run the sync API call in a thread to not block the event loop
         try:
-            response = await loop.run_in_executor(None, lambda: claude().messages.create(
+            response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
                 model="claude-opus-4-7",
                 max_tokens=max_tokens,
                 timeout=600,
@@ -1615,7 +1672,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                 messages=messages,
                 tools=OCI_PATH_TOOLS,
                 thinking={"type": "adaptive"},
-            ))
+            ), log_fn=_log)
         except Exception as _api_exc:
             _exc_str = str(_api_exc)
             if "prompt is too long" in _exc_str or "prompt_too_long" in _exc_str:
@@ -1623,7 +1680,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                 if len(messages) > 3:
                     messages = messages[:1] + messages[-2:]
                     try:
-                        response = await loop.run_in_executor(None, lambda: claude().messages.create(
+                        response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
                             model="claude-opus-4-7",
                             max_tokens=max_tokens,
                             timeout=600,
@@ -1631,7 +1688,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                             messages=messages,
                             tools=OCI_PATH_TOOLS,
                             thinking={"type": "adaptive"},
-                        ))
+                        ), log_fn=_log)
                     except Exception as _retry_exc:
                         raise RuntimeError(
                             f"Context overflow: prompt too long even after emergency trim "
@@ -1749,7 +1806,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     # claude-opus-4-7 requires thinking.type=adaptive (effort controls budget).
     # The legacy {"type":"enabled","budget_tokens":N} format returns 400 for this model.
     _final_max = max(max_tokens, 16000)
-    final_response = await loop.run_in_executor(None, lambda: claude().messages.create(
+    final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
         model="claude-opus-4-7",
         max_tokens=_final_max,
         timeout=600,
@@ -1758,7 +1815,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         thinking={"type": "adaptive"},
         temperature=1,
         # No tools - forces text response
-    ))
+    ), log_fn=_log)
     total_usage["input"] += final_response.usage.input_tokens
     total_usage["output"] += final_response.usage.output_tokens
     text_parts = [block.text for block in final_response.content if block.type == "text"]
