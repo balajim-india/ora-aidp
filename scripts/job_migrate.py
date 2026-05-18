@@ -418,6 +418,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                     extra_context=rewind_ctx, session=session, log_fn=log_fn,
                     notebook_path=entry.get("notebook_path", "")
                 )
+                current_code = _fix_path_replace_idempotency(current_code)
             except Exception:
                 break
 
@@ -523,6 +524,41 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
 
 CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
 
+CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
+The migrated notebook must contain ONLY changes explicitly authorized by the rules in
+this prompt. If a cell works in Databricks, its migrated equivalent should be the same
+logic with these EXPLICIT substitutions applied — and nothing else:
+  - dbutils.* → oidlUtils.* / aidp_compat.* (API renames listed below)
+  - s3://, s3a://, dbfs:// → OCI paths via translate_path / suggest_oci_path
+  - %run / notebook.run paths → migrated-path equivalents (MIGRATED DEPENDENCY PATHS)
+  - Unsupported APIs → commented out with "# Oracle tool modification: <reason>"
+
+Do NOT add anything else, even if it would make a failing cell pass. The fix you write
+gets persisted to the saved notebook forever. Specifically FORBIDDEN:
+  - Reading os.environ.get("AIDP_PARAMS") in user code. oidlUtils.parameters.getParameter()
+    already reads AIDP_PARAMS internally. Any parallel json.loads(os.environ['AIDP_PARAMS'])
+    is forbidden.
+  - "if not X: X = json.loads(...) / os.environ.get(...)" defensive fallbacks for values
+    that came from oidlUtils.parameters.* or dbutils.widgets.*. Empty means the parameter
+    was not passed; surface that, do not paper over it.
+  - Wrapping spark.read.table() / spark.sql() in try/except + DESCRIBE TABLE EXTENDED +
+    spark.read.parquet(<location>) fallbacks. If a table is broken, raise — do not invent
+    a parquet-location rescue. The TABLE READINESS rule below covers the only authorized
+    empty-schema response, and it is: make_note() + raise.
+  - "if len(df.columns) == 0" defensive empty-schema checks anywhere. Trust spark.read.table().
+  - Inlining the body of a dbutils.notebook.run() / oidlUtils.notebook.run() target into
+    the calling cell. If the call fails, fix the path or arguments — never paste the
+    child notebook's cells into the parent. The dep is migrated separately; a clean
+    oidlUtils.notebook.run(<migrated_path>, ...) is the correct migration.
+  - sys.path.insert/append, !pip install, %pip install in cell code — these go in
+    cluster libraries, not in the notebook.
+  - try/except blocks that swallow errors silently or substitute defaults for code that
+    worked in Databricks.
+
+If the documented substitutions cannot make the cell pass, call make_note() describing
+the failure and return the migrated code as-is. A failing cell with a clear note is
+better than a "passing" cell with hidden runtime scaffolding that ships to production.
+
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
 the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
@@ -592,9 +628,12 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   SQL: -- line comments
   Commented-out s3:// paths, boto3 imports, dbutils calls are dead code from previous migrations.
   Only migrate ACTIVE (uncommented) code. This saves significant time and money.
-- If a notebook path is NOT in the migrated dependency list, do NOT call it.
-  Instead, use read_notebook_source tool to check what that notebook does,
-  and inline the relevant logic or raise an error explaining the dependency is missing.
+- If a notebook path is NOT in the migrated dependency list, do NOT call it AND do NOT
+  inline its body. Use read_notebook_source to check what the notebook does, then either
+  (a) leave the original notebook.run() / %run call commented out and call make_note()
+  so the dependency can be migrated and the call restored later, or (b) raise an error
+  explaining the dependency is missing. Inlining the child's cells into the parent is
+  forbidden — it produces an opaque migrated notebook and divergent execution semantics.
 - NEVER convert %run to dbutils.notebook.run() or oidlUtils.notebook.run(). Keep %run as %run.
 - AIDP does not support spaces in paths. Replace spaces with underscores in ALL /Workspace/ paths
   in the code — %run paths, file open() paths, string literals referencing /Workspace/ directories, etc.
@@ -626,6 +665,40 @@ Two scenarios:
    path = translate_path(raw)
    AND call make_note("dbfs_path_from_config: path from DB — verify translation at runtime")
 
+CRITICAL — Path-prefix replacements MUST be idempotent:
+NEVER write an unconditional .replace() to translate a path prefix. .replace() runs
+on every call and on every occurrence — if the same value is fed in twice (e.g. in a
+loop, or because the variable was already translated upstream), or if the prefix
+appears inside an already-translated path, the result is mangled.
+
+API REMINDER (don't confuse .startswith with .replace):
+  str.startswith(prefix) -> bool          # ONLY tests; does NOT modify the string
+  str.replace(old, new)  -> str           # returns a NEW string with all occurrences swapped
+You CANNOT do `s = s.startswith("/dbfs/", "/Volumes/...")` — that passes the second
+arg as the `start` index (must be an int) and the call returns a bool. ALWAYS use
+.startswith inside an `if` guard, then explicitly build the new string.
+
+FORBIDDEN patterns (all produce wrong / mangled output):
+  path = path.replace('/dbfs/', '/Volumes/default/default/dbfs/')        # non-idempotent
+  path = path.replace('dbfs:/', '/Volumes/default/default/dbfs/')        # non-idempotent
+  path = path.replace('s3://bucket', 'oci://oci-bucket@namespace')       # non-idempotent
+  path = path.startswith('/dbfs/', '/Volumes/default/default/dbfs/')     # TypeError — wrong API
+
+CORRECT — use one of these forms:
+
+  # Option A — startswith guard, then build the new path explicitly:
+  if path.startswith('/dbfs/'):
+      path = '/Volumes/default/default/dbfs/' + path[len('/dbfs/'):]
+
+  # Option B (PREFERRED) — translate_path() from aidp_compat. It is idempotent:
+  # calling translate_path() on an already-translated path is a no-op. Handles
+  # /dbfs/, dbfs:/, /mnt/, s3://, s3a://, /Volumes/, oci:// uniformly.
+  from aidp_compat import translate_path
+  path = translate_path(path)
+
+Same rule for /mnt/, s3://, s3a://, /Workspace/ prefix substitutions: never use
+unconditional .replace() — always guard with .startswith() or delegate to translate_path().
+
 CRITICAL - TABLE READINESS (cell_plan changes_needed: MISSING or EMPTY SCHEMA):
 If the cell_plan flags a table as MISSING or EMPTY_SCHEMA, the cell WILL fail at runtime.
 DO NOT attempt to fix this in code — it requires data infra action.
@@ -640,8 +713,12 @@ not synced from source catalog. Requires infra investigation.
 Action: call make_note("TABLE_BLOCKED: <table_name> is MISSING/EMPTY_SCHEMA — cannot
 proceed until registered in AIDP catalog"). If ALL table refs in the cell are blocked, raise:
   RuntimeError("AIDP: Table <name> not available — add to tables_to_migrate.csv and re-run")
-If SOME table refs are available, migrate the code normally but wrap the blocked table access
-in a try/except with a clear error message so the notebook can be re-run after data sync.
+If SOME table refs are available, migrate the rest of the code normally. For the blocked
+table access itself: leave the spark.read.table() / spark.sql() call as-is (do NOT wrap
+it in try/except, do NOT add DESCRIBE TABLE EXTENDED probes, do NOT add spark.read.parquet
+location fallbacks, do NOT add "if len(df.columns) == 0" checks). At the top of the cell,
+add make_note() identifying the blocked table. The cell will fail at runtime with the
+original Spark error, which is the correct signal that data infra action is required.
 
 CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
@@ -1198,6 +1275,61 @@ def _apply_s3_translations(source: str) -> str:
 
     # Match s3:// and s3a:// URIs; capture bucket and sub-path separately
     return re.sub(r'\b(s3a?)://([^/\s"\']+)/([^\s"\']*)', _sub, source)
+
+
+# ── DBFS-prefix path-replace idempotency fix ─────────────────────────
+
+def _fix_path_replace_idempotency(source: str) -> str:
+    """Fix non-idempotent / API-misuse path-prefix substitutions.
+
+    Opus occasionally emits two broken patterns when translating /dbfs/ or
+    dbfs:/ paths to /Volumes/...:
+
+      Pattern A (non-idempotent):
+        path = path.replace('/dbfs/', '/Volumes/default/default/dbfs/')
+        - .replace() runs on EVERY occurrence; if `path` is already translated
+          (e.g. via translate_path() upstream, or fed through a loop), the
+          prefix appears mid-string and gets replaced again, producing
+          /Volumes/.../Volumes/.../dbfs/...
+
+      Pattern B (API misuse):
+        path = path.startswith('/dbfs/', '/Volumes/default/default/dbfs/')
+        - .startswith()'s second arg is the integer `start` index. Passing a
+          string raises TypeError at runtime. And .startswith() returns bool,
+          not str, so even if it succeeded `path` would become True/False.
+
+    Both forms are rewritten to the idempotent guarded form:
+      if path.startswith('/dbfs/'):
+          path = '/Volumes/default/default/dbfs/' + path[len('/dbfs/'):]
+    """
+    def _sub(m):
+        indent = m.group(1)
+        lhs    = m.group(2)
+        old_q  = m.group(4)
+        old    = m.group(5)
+        new_q  = m.group(6)
+        new    = m.group(7)
+        return (
+            f"{indent}# Oracle tool modification: idempotent path-prefix substitution\n"
+            f"{indent}if {lhs}.startswith({old_q}{old}{old_q}):\n"
+            f"{indent}    {lhs} = {new_q}{new}{new_q} + {lhs}[len({old_q}{old}{old_q}):]"
+        )
+
+    # `<lhs> = <lhs>.(replace|startswith)("<old_prefix>", "<new_prefix>")`
+    # where <old_prefix> looks like /dbfs/, dbfs:/, /mnt/<x>, etc., and
+    # <new_prefix> looks like /Volumes/... (the AIDP volume mount).
+    # LHS is captured via \w[\w.]* and backref-matched to ensure the call is
+    # on the same variable being assigned.
+    pat = re.compile(
+        r"^([ \t]*)(\w[\w.]*)\s*=\s*\2"
+        r"\.(replace|startswith)\s*\("
+        r"\s*(['\"])(/?(?:dbfs[:/]|mnt/)[^'\"]*)\4"
+        r"\s*,\s*"
+        r"(['\"])(/Volumes/[^'\"]+)\6"
+        r"\s*\)",
+        re.MULTILINE,
+    )
+    return pat.sub(_sub, source)
 
 
 # ── Internal Notebook Path Rewriting ─────────────────────────────────
@@ -2779,6 +2911,7 @@ except Exception as e:
                     current_code = await call_fix(exec_code, _compact_output_for_llm(output), [], attempt + 1,
                                                   extra_context=fix_context, session=session, log_fn=log.log,
                                                   notebook_path=child_path)
+                    current_code = _fix_path_replace_idempotency(current_code)
                     # Record what changed
                     if current_code != prev_code:
                         # Generate a brief diff description
@@ -3492,6 +3625,7 @@ if _p and 'dbutils' in dir():
                     # Deterministic post-Opus transforms (S3→OCI, path fix, missing imports)
                     migrated_code = _apply_s3_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
+                    migrated_code = _fix_path_replace_idempotency(migrated_code)
                     migrated_code = _add_missing_imports(migrated_code)
 
                     # Sanity-check the migrated cell for known path-mangling patterns
@@ -4009,6 +4143,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
                         current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
+                        current_code = _fix_path_replace_idempotency(current_code)
                         total_tokens += 500
                     except:
                         break

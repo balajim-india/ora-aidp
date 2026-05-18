@@ -425,6 +425,28 @@ Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
+CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
+The fix you write here is PERSISTED to the saved notebook forever. Apply ONLY the
+documented migration substitutions (dbutils.* → oidlUtils.*/aidp_compat.*, s3://→OCI,
+%run / notebook.run path rewrite, comment-out unsupported APIs). FORBIDDEN even if it
+would make the cell pass:
+  - os.environ.get("AIDP_PARAMS") fallbacks. oidlUtils.parameters.getParameter() already
+    reads AIDP_PARAMS internally. No parallel json.loads(os.environ['AIDP_PARAMS']).
+  - "if not X: X = json.loads(...) / os.environ.get(...)" defensive defaults for values
+    sourced from oidlUtils.parameters.* or dbutils.widgets.*.
+  - try/except wrappers + DESCRIBE TABLE EXTENDED + spark.read.parquet(<location>) as a
+    rescue path for spark.read.table() / spark.sql(). If a table is broken, raise.
+  - "if len(df.columns) == 0" empty-schema rescue logic. Trust spark.read.table().
+  - Inlining the body of a dbutils.notebook.run() / oidlUtils.notebook.run() target into
+    the calling cell. Fix the call (path/args); never paste the child's cells inline.
+  - sys.path.insert/append, !pip install, %pip install in cell code.
+  - try/except blocks that silently swallow errors or substitute defaults for code that
+    worked in Databricks.
+
+If the documented substitutions cannot make the cell pass, call make_note() describing
+the failure and return the migrated code as-is. A failing cell with a clear note is
+better than a "passing" cell with hidden runtime scaffolding.
+
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
 the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
@@ -468,6 +490,34 @@ Key AIDP facts:
   code inside comments (Python #, Scala //, /* */, SQL --, or triple-quoted strings).
   Do NOT call suggest_oci_path or explore_path on paths inside comments.
   Commented code is dead code from previous migrations — do NOT spend time on it.
+
+CRITICAL — Path-prefix replacements MUST be idempotent:
+NEVER write an unconditional `path = path.replace('/dbfs/', '/Volumes/.../dbfs/')` or
+similar prefix-substitution .replace() call. .replace() is unguarded — if the path is
+already translated, or fed through twice, the prefix appears mid-string and gets replaced
+again, producing mangled paths like '/Volumes/.../Volumes/.../dbfs/...'.
+
+API REMINDER — `.startswith()` and `.replace()` are NOT interchangeable:
+  str.startswith(prefix) -> bool      (ONLY tests; does NOT modify the string)
+  str.replace(old, new)  -> str       (returns a NEW string)
+NEVER write `s = s.startswith("/dbfs/", "/Volumes/...")` — that passes the second
+argument as the `start` index (must be int) and returns a bool. Always use
+.startswith INSIDE an `if`, then build the new string explicitly.
+
+FORBIDDEN:
+  path = path.replace('/dbfs/', '/Volumes/default/default/dbfs/')        # non-idempotent
+  path = path.startswith('/dbfs/', '/Volumes/default/default/dbfs/')     # TypeError — wrong API
+
+CORRECT (use ONE of these):
+  # Option A — startswith guard, then build the new path explicitly:
+  if path.startswith('/dbfs/'):
+      path = '/Volumes/default/default/dbfs/' + path[len('/dbfs/'):]
+
+  # Option B (PREFERRED) — translate_path() is idempotent and handles all path types:
+  from aidp_compat import translate_path
+  path = translate_path(path)
+
+Same rule for /mnt/, s3://, dbfs://, /Workspace/ prefix translations.
 
 CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
