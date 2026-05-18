@@ -419,6 +419,45 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
   s3:// paths, boto3 imports, dbutils calls, etc. are dead code — leave them as-is.
   Only migrate ACTIVE (uncommented) code.
 
+CRITICAL — TABLE READS STAY AS TABLE READS (UNCONDITIONAL):
+spark.read.table(X), spark.table(X), and spark.sql("...SELECT...FROM X") must NEVER be
+rewritten as spark.read.parquet(...), spark.read.format(...).load(...), spark.read.load(...),
+spark.read.csv(...), spark.read.json(...), or any other path-based read. AIDP supports
+Unity Catalog identifiers identically to Databricks — the table read IS the migration.
+Forbidden regardless of try/except wrapping, regardless of whether you obtained a path
+from DESCRIBE FORMATTED, and regardless of whether the table looks "missing" at analysis
+time. If a table is broken, leave the table read as-is and let the runtime error surface.
+
+CRITICAL — AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING, not data):
+When user code extracts a table's storage location — whether via boto3.client('glue').get_table(...),
+get_glue_table_s3_location(...), custom helpers (getTableLocation, fetch_s3_path,
+get_table_uri, etc.), or inline spark.sql("DESCRIBE FORMATTED ...").filter(...) blocks —
+apply a SURGICAL BODY-SWAP at every site:
+
+  - KEEP the function name, signature, parameter names, and return contract identical.
+  - KEEP every call site unchanged. Do NOT rename. Do NOT add imports. Do NOT use an
+    aidp_compat shim. Substitute the extraction inline at every site.
+  - REPLACE ONLY the function body (or the inline extraction lines) with this canonical
+    AIDP snippet, adjusting only the argument names to match the original:
+
+      # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED)
+      rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
+      location = next(
+          (r[1].strip() for r in rows if r[0].strip().lower() == "location"),
+          None,
+      )
+      if not location:
+          raise ValueError(f"Location not found for {database}.{table}")
+      return location
+
+  - Use BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+  - Use POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
+    differ slightly from Databricks; positional access is robust.
+  - Use CASE-INSENSITIVE match — AIDP row labels vary in case.
+
+This pattern is ONLY for code that returns a LOCATION STRING. FORBIDDEN to apply to
+spark.read.table() / spark.table() / spark.sql("...FROM...") data reads.
+
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 
@@ -434,8 +473,15 @@ would make the cell pass:
     reads AIDP_PARAMS internally. No parallel json.loads(os.environ['AIDP_PARAMS']).
   - "if not X: X = json.loads(...) / os.environ.get(...)" defensive defaults for values
     sourced from oidlUtils.parameters.* or dbutils.widgets.*.
-  - try/except wrappers + DESCRIBE TABLE EXTENDED + spark.read.parquet(<location>) as a
-    rescue path for spark.read.table() / spark.sql(). If a table is broken, raise.
+  - **TABLE READS STAY AS TABLE READS — UNCONDITIONAL.** spark.read.table(X),
+    spark.table(X), and spark.sql("...SELECT...FROM X") must NEVER be rewritten as
+    spark.read.parquet(...), spark.read.format(...).load(...), spark.read.load(...),
+    spark.read.csv(...), spark.read.json(...), or any other path-based read. AIDP
+    supports Unity Catalog identifiers identically to Databricks — the table read
+    IS the migration. Forbidden regardless of try/except wrapping, regardless of
+    whether you obtained the path from DESCRIBE FORMATTED / describe_table tool,
+    and regardless of whether the table looks "missing" or "empty" at probe time.
+    If a table is broken, call make_note() and let the original Spark error fire.
   - "if len(df.columns) == 0" empty-schema rescue logic. Trust spark.read.table().
   - Inlining the body of a dbutils.notebook.run() / oidlUtils.notebook.run() target into
     the calling cell. Fix the call (path/args); never paste the child's cells inline.
@@ -539,29 +585,43 @@ CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
 - CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
-  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
-     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
-     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
-     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
-     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
-     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
-     assumption. Example replacement:
+  1. AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING — NOT for data reads).
+     Customer code has many bespoke helpers that extract a table's storage-location string:
+     get_glue_table_s3_location, getTableLocation, fetch_s3_path, get_table_uri, custom
+     wrappers around boto3.client('glue').get_table(...), or inline
+     spark.sql("DESCRIBE FORMATTED ...").filter(...).collect() blocks. ALL of them get the
+     same SURGICAL BODY-SWAP — applied at every site, inline, with NO shim, NO rename,
+     NO import changes, NO call-site changes:
 
-       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
-       # All Glue tables are available on AIDP metastore — refer by database and table name.
-       def get_glue_table_s3_location(database_name, table_name):
-           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
-           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
-           try:
-               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
-               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
-               location = location.replace("-__PLACEHOLDER__", "")
-               return location
-           except Exception as error:
-               raise error
+       - KEEP the function name, signature, parameter names, and return contract identical.
+       - KEEP every call site unchanged.
+       - Do NOT add `from aidp_compat import ...` — substitute the extraction inline.
+       - REPLACE ONLY the function body (or the inline extraction lines) with the AIDP
+         canonical snippet below, adjusting only the argument names to match the original.
+       - Use BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+       - Use POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
+         differ slightly from Databricks; positional access is robust.
+       - Use CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP row labels
+         vary in case.
+
+     Canonical AIDP location-extraction snippet (substitute at every site):
+
+       # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED on AIDP metastore)
+       rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
+       location = next(
+           (r[1].strip() for r in rows if r[0].strip().lower() == "location"),
+           None,
+       )
+       if not location:
+           raise ValueError(f"Location not found for {database}.{table}")
+       return location
 
      Comment out (do not delete) the original boto3 imports and Glue client setup with
      "# Oracle tool modification: AWS SDK not available on AIDP".
+
+     THIS PATTERN IS ONLY FOR PATH-STRING-RETURNING CODE. FORBIDDEN to apply to
+     spark.read.table() / spark.table() / spark.sql("...FROM...") data reads — those
+     stay as table reads (see the unconditional rule above).
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -1485,12 +1545,20 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
             if target.get("is_child"):
                 nb_path  = target["notebook_path"]
                 cell_idx = target["cell_idx"]
+                # `cell_idx` is recorded against the real-cell-only index space
+                # (the AIDP config cell prepended by process_notebook is skipped
+                # at child-cell collection time in _inline_child_notebook).
+                # Mirror that filter here so `_code_cells[cell_idx]` lands on
+                # the correct on-disk position; otherwise the patch would write
+                # to the config cell at index 0 instead of the intended real cell.
                 patch_code = f"""import json
 with open({repr(nb_path)}) as _f:
     _nb = json.load(_f)
+_CFG_MARKER = '# AIDP performance configuration'
 _code_cells = [i for i, c in enumerate(_nb['cells'])
                if c.get('cell_type') == 'code'
-               and ''.join(c.get('source', [])).strip()]
+               and ''.join(c.get('source', [])).strip()
+               and _CFG_MARKER not in ''.join(c.get('source', []))]
 _real_idx = _code_cells[{cell_idx}]
 _nb['cells'][_real_idx]['source'] = {repr(fixed.splitlines(keepends=True))}
 with open({repr(nb_path)}, 'w') as _f:

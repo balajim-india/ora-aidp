@@ -412,6 +412,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                 f"Do not revert fixes already applied to this cell."
             )
             try:
+                _pre_fix_code = current_code
                 current_code = await call_fix(
                     current_code, _compact_output_for_llm(output) or "error",
                     [], attempt + 1,
@@ -419,6 +420,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                     notebook_path=entry.get("notebook_path", "")
                 )
                 current_code = _fix_path_replace_idempotency(current_code)
+                current_code = _detect_table_to_path_regression(_pre_fix_code, current_code)
             except Exception:
                 break
 
@@ -541,10 +543,16 @@ gets persisted to the saved notebook forever. Specifically FORBIDDEN:
   - "if not X: X = json.loads(...) / os.environ.get(...)" defensive fallbacks for values
     that came from oidlUtils.parameters.* or dbutils.widgets.*. Empty means the parameter
     was not passed; surface that, do not paper over it.
-  - Wrapping spark.read.table() / spark.sql() in try/except + DESCRIBE TABLE EXTENDED +
-    spark.read.parquet(<location>) fallbacks. If a table is broken, raise — do not invent
-    a parquet-location rescue. The TABLE READINESS rule below covers the only authorized
-    empty-schema response, and it is: make_note() + raise.
+  - **TABLE READS STAY AS TABLE READS — UNCONDITIONAL.** spark.read.table(X),
+    spark.table(X), and spark.sql("...SELECT...FROM X") must NEVER be rewritten as
+    spark.read.parquet(...), spark.read.format(...).load(...), spark.read.load(...),
+    spark.read.csv(...), spark.read.json(...), or any other path-based read. AIDP
+    supports Unity Catalog identifiers identically to Databricks — the table read
+    IS the migration. This applies regardless of try/except wrapping, regardless
+    of whether you obtained the path from DESCRIBE FORMATTED / DESCRIBE TABLE
+    EXTENDED / describe_table tool, and regardless of whether the table appears
+    "missing" or "empty" at probe time. If a table is broken, call make_note()
+    and let the original Spark error fire — do not invent a parquet/path rescue.
   - "if len(df.columns) == 0" defensive empty-schema checks anywhere. Trust spark.read.table().
   - Inlining the body of a dbutils.notebook.run() / oidlUtils.notebook.run() target into
     the calling cell. If the call fails, fix the path or arguments — never paste the
@@ -749,29 +757,43 @@ CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
-  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
-     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
-     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
-     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
-     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
-     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
-     assumption. Example replacement:
+  1. AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING — NOT for data reads).
+     Customer code has many bespoke helpers that extract a table's storage-location string:
+     get_glue_table_s3_location, getTableLocation, fetch_s3_path, get_table_uri, custom
+     wrappers around boto3.client('glue').get_table(...), or inline
+     spark.sql("DESCRIBE FORMATTED ...").filter(...).collect() blocks. ALL of them get the
+     same SURGICAL BODY-SWAP — applied at every site, inline, with NO shim, NO rename,
+     NO import changes, NO call-site changes:
 
-       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
-       # All Glue tables are available on AIDP metastore — refer by database and table name.
-       def get_glue_table_s3_location(database_name, table_name):
-           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
-           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
-           try:
-               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
-               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
-               location = location.replace("-__PLACEHOLDER__", "")
-               return location
-           except Exception as error:
-               raise error
+       - KEEP the function name, signature, parameter names, and return contract identical.
+       - KEEP every call site unchanged.
+       - Do NOT add `from aidp_compat import ...` — substitute the extraction inline.
+       - REPLACE ONLY the function body (or the inline extraction lines) with the AIDP
+         canonical snippet below, adjusting only the argument names to match the original.
+       - Use BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+       - Use POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
+         differ slightly from Databricks; positional access is robust.
+       - Use CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP row labels
+         vary in case.
+
+     Canonical AIDP location-extraction snippet (substitute at every site):
+
+       # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED on AIDP metastore)
+       rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
+       location = next(
+           (r[1].strip() for r in rows if r[0].strip().lower() == "location"),
+           None,
+       )
+       if not location:
+           raise ValueError(f"Location not found for {database}.{table}")
+       return location
 
      Comment out (do not delete) the original boto3 imports and Glue client setup with
      "# Oracle tool modification: AWS SDK not available on AIDP".
+
+     THIS PATTERN IS ONLY FOR PATH-STRING-RETURNING CODE. It is FORBIDDEN to apply this
+     pattern to spark.read.table() / spark.table() / spark.sql("...FROM...") data reads —
+     those stay as table reads (see the unconditional rule above).
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -1092,6 +1114,27 @@ for _k, _v in [
         pass  # static config — set at cluster level
 """
 
+# Marker substring identifying the AIDP config cell that process_notebook()
+# prepends to every saved notebook ([config_cell] + stripped_cells). Used by
+# _inline_child_notebook() to skip the config cell when re-loading a previously
+# migrated dep notebook from disk — without this skip, child_cells would include
+# the config cell and the save-back's `code_idx - config_offset` index math
+# would shift every real cell by one (duplicating the config cell at position 1
+# and dropping the last cell's migration).
+_CONFIG_MARKER = "# AIDP performance configuration"
+
+# Load-time invariant: AIDP_SPARK_CONFIG_CELL MUST contain _CONFIG_MARKER.
+# _inline_child_notebook() filters cells by marker substring to skip the config
+# cell when re-loading previously migrated dep notebooks. If a future edit ever
+# drops the marker from AIDP_SPARK_CONFIG_CELL, the filter silently no-ops, the
+# config cell is treated as a real cell, and the save-back's off-by-one shift
+# bug returns (one cell duplicated, one cell lost). Fail loud at import.
+assert _CONFIG_MARKER in AIDP_SPARK_CONFIG_CELL, (
+    f"AIDP_SPARK_CONFIG_CELL must contain the marker substring "
+    f"{_CONFIG_MARKER!r} — _inline_child_notebook() relies on it to filter "
+    f"the config cell when loading dep notebooks from disk."
+)
+
 # Object Storage hardening cell — applies CircuitBreaker + retry tuning to the
 # active SparkSession so OCI Object Storage 429 bursts during bulk migration
 # do not cascade to a 30-second total stall. The wave size is read from the
@@ -1330,6 +1373,75 @@ def _fix_path_replace_idempotency(source: str) -> str:
         re.MULTILINE,
     )
     return pat.sub(_sub, source)
+
+
+# ── Table-read → path-read regression detector ───────────────────────
+
+# Pattern to detect data-reading APIs that MUST stay as table reads:
+#   spark.read.table("X") / df.read.table("X")
+#   spark.table("X") / df.table("X")
+# (The lookbehind allows the call to be on any object — spark, df, sql_ctx, etc.)
+_TABLE_READ_RE = re.compile(
+    r"\.(?:read\s*\.\s*table|table)\s*\(\s*[\"']",
+    re.IGNORECASE,
+)
+
+# Pattern to detect path-based reads that Opus uses to "rescue" table reads:
+#   spark.read.parquet("...") / .format("...").load(...) / .read.load("...")
+_PATH_READ_RE = re.compile(
+    r"\.read\s*\.\s*(?:parquet|format|load|csv|json|orc|text)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _active_lines(src: str) -> str:
+    """Strip `#`-prefixed comment lines so the detector only sees executable code.
+    Triple-quoted strings are rare in cell-migration context; tolerable false
+    positives are preferable to complex tokenizer logic for a soft warning.
+    """
+    return "\n".join(
+        ln for ln in (src or "").splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+
+
+def _detect_table_to_path_regression(original: str, migrated: str) -> str:
+    """Soft-warning detector: when active code drops a `spark.read.table(...)` /
+    `spark.table(...)` call AND adds a `spark.read.parquet/format/load/...`
+    that wasn't in the original, prepend a REGRESSION_DETECTED comment to the
+    migrated source so the regression is visible in the saved notebook and the
+    migration report.
+
+    Never auto-reverts (avoids ripping out other legitimate migrations baked
+    into the same cell). Skips %scala / %sql cells — Python heuristic only.
+
+    Returns the (possibly annotated) migrated source.
+    """
+    if not original or not migrated:
+        return migrated
+    head = migrated.lstrip()
+    if head.startswith("%scala") or head.startswith("%sql"):
+        return migrated
+
+    orig_active = _active_lines(original)
+    mig_active  = _active_lines(migrated)
+
+    n_orig_table = len(_TABLE_READ_RE.findall(orig_active))
+    n_mig_table  = len(_TABLE_READ_RE.findall(mig_active))
+    n_orig_path  = len(_PATH_READ_RE.findall(orig_active))
+    n_mig_path   = len(_PATH_READ_RE.findall(mig_active))
+
+    if (n_orig_table > 0
+            and n_mig_table < n_orig_table
+            and n_mig_path > n_orig_path):
+        warning = (
+            "# Oracle tool modification: REGRESSION_DETECTED — table→path "
+            "conversion. spark.read.table() / spark.table() must NOT be "
+            "rewritten as spark.read.parquet/format/load. Review this cell "
+            "and restore the original table read.\n"
+        )
+        return warning + migrated
+    return migrated
 
 
 # ── Internal Notebook Path Rewriting ─────────────────────────────────
@@ -2520,7 +2632,7 @@ async def _inline_child_notebook(
                 for cell in nb.get("cells", []):
                     if cell.get("cell_type") == "code":
                         src = "".join(cell.get("source", []))
-                        if src.strip():
+                        if src.strip() and _CONFIG_MARKER not in src:
                             child_cells.append(src)
                 log.log(f"    [child:{child_path.split('/')[-1]}] Loaded from in-memory cache ({len(child_cells)} code cells)")
                 break
@@ -2558,7 +2670,13 @@ if not found_path:
 if found_path:
     with open(found_path) as f:
         nb = json.load(f)
-    code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    # Skip the AIDP config cell (prepended at save time by process_notebook).
+    # Including it shifts every real cell by one on save-back.
+    _CFG_MARKER = '# AIDP performance configuration'
+    code_cells = [i for i, c in enumerate(nb.get('cells', []))
+                  if c.get('cell_type') == 'code'
+                  and ''.join(c.get('source', [])).strip()
+                  and _CFG_MARKER not in ''.join(c.get('source', []))]
     print(json.dumps({{'count': len(code_cells), 'indices': code_cells, 'resolved_path': found_path}}))
 """, timeout=30)
             count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
@@ -2594,7 +2712,7 @@ src = ''.join(nb['cells'][{idx}].get('source', []))
 print(src)
 """, timeout=30)
                 cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
-                if cell_src.strip():
+                if cell_src.strip() and _CONFIG_MARKER not in cell_src:
                     child_cells.append(cell_src)
 
     # --- Source 3: Try migrated copy via direct open() (bypass FUSE os.path.exists) ---
@@ -2644,7 +2762,13 @@ import json
 try:
     with open('{safe_mig}') as f:
         nb = json.load(f)
-    cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    # Skip the AIDP config cell (prepended at save time). Including it would
+    # shift every real cell by one when the save-back applies migrated_child_cells.
+    _CFG_MARKER = '# AIDP performance configuration'
+    cells = [i for i, c in enumerate(nb.get('cells', []))
+             if c.get('cell_type') == 'code'
+             and ''.join(c.get('source', [])).strip()
+             and _CFG_MARKER not in ''.join(c.get('source', []))]
     print(json.dumps({{'ok': True, 'count': len(cells), 'cells': [{{'src': ''.join(nb['cells'][i].get('source', []))}} for i in cells]}}))
 except FileNotFoundError:
     print(json.dumps({{'ok': False}}))
@@ -2654,7 +2778,8 @@ except Exception as e:
                 read_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
                 read_data = json.loads(read_output)
                 if read_data.get("ok"):
-                    child_cells = [c["src"] for c in read_data["cells"] if c["src"].strip()]
+                    child_cells = [c["src"] for c in read_data["cells"]
+                                   if c["src"].strip() and _CONFIG_MARKER not in c["src"]]
                     log.log(f"    [child:{child_path.split('/')[-1]}] Loaded migrated copy from {os.path.basename(mig_path)} ({len(child_cells)} code cells)")
                     break
             except Exception:
@@ -2912,6 +3037,7 @@ except Exception as e:
                                                   extra_context=fix_context, session=session, log_fn=log.log,
                                                   notebook_path=child_path)
                     current_code = _fix_path_replace_idempotency(current_code)
+                    current_code = _detect_table_to_path_regression(child_source, current_code)
                     # Record what changed
                     if current_code != prev_code:
                         # Generate a brief diff description
@@ -3029,6 +3155,55 @@ except Exception as e:
     if not child_path.startswith(MIGRATED_BASE):
         log.log(f"    [child:{child_name}] WARNING: child_path not under MIGRATED_BASE, skipping save-back to protect original: {child_path}")
         return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+
+    # Tripwire: confirm the on-disk file's non-config code-cell count matches
+    # migrated_child_cells before save-back. A mismatch means the file has
+    # drifted (e.g. previously mangled by the config-cell off-by-one bug, or
+    # extra cells crept in). Saving anyway would propagate the corruption.
+    # Skip save-back, surface the drift, and require manual file deletion +
+    # re-run to regenerate the dep cleanly.
+    safe_path_check = child_path.replace("'", "\\'")
+    try:
+        check_result = await session.execute(f"""
+import json
+try:
+    with open('{safe_path_check}') as f:
+        _nb = json.load(f)
+    _CFG_MARKER = '# AIDP performance configuration'
+    _count = 0
+    for c in _nb.get('cells', []):
+        if c.get('cell_type') != 'code':
+            continue
+        _src = ''.join(c.get('source', []))
+        if not _src.strip():
+            continue
+        if _CFG_MARKER in _src:
+            continue
+        _count += 1
+    print(_count)
+except Exception as _e:
+    print('ERR:' + str(_e)[:200])
+""", timeout=30)
+        check_out = _unwrap_aidp_text(format_outputs(check_result.get("outputs", []))).strip()
+        on_disk_count = int(check_out) if check_out.isdigit() else -1
+    except Exception:
+        on_disk_count = -1
+
+    if on_disk_count >= 0 and on_disk_count != len(migrated_child_cells):
+        log.log(
+            f"    [child:{child_name}] TRIPWIRE: on-disk has {on_disk_count} real code cells "
+            f"but migrated_child_cells has {len(migrated_child_cells)} — drift detected, "
+            f"skipping save-back to avoid corrupting the file. "
+            f"Delete {child_path} and re-run to regenerate it cleanly."
+        )
+        return {
+            "status": "error",
+            "error": (f"Cell-count drift for {child_path}: "
+                      f"on-disk={on_disk_count}, migrated={len(migrated_child_cells)}. "
+                      f"Delete the file and re-run."),
+            "cells_ok": cells_ok,
+            "cells_fixed": cells_fixed,
+        }
 
     # Rewrite ALL code cells in the notebook — not just diffs.
     # The file on disk may have an AIDP_SPARK_CONFIG_CELL prepended by dep
@@ -3626,6 +3801,7 @@ if _p and 'dbutils' in dir():
                     migrated_code = _apply_s3_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _fix_path_replace_idempotency(migrated_code)
+                    migrated_code = _detect_table_to_path_regression(source, migrated_code)
                     migrated_code = _add_missing_imports(migrated_code)
 
                     # Sanity-check the migrated cell for known path-mangling patterns
@@ -4144,6 +4320,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
                         current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
                         current_code = _fix_path_replace_idempotency(current_code)
+                        current_code = _detect_table_to_path_regression(source, current_code)
                         total_tokens += 500
                     except:
                         break
