@@ -38,7 +38,7 @@ TRANSLATE_CONFIGS = {
 
     # AWS -> OCI storage
     "fs.s3a.access.key": ("fs.oci.client.auth.tenantId", None),
-    "fs.s3a.secret.key": (None, "Remove - use OCI resource principal"),
+    "fs.s3a.secret.key": (None, "Remove - configured via OCI API key (config file at /Workspace/sachin-connection-keys/Config)"),
     "fs.s3a.endpoint": (None, "Remove - use OCI Object Storage endpoint"),
     "fs.s3a.impl": ("fs.oci.client.custom.client", "com.oracle.bmc.hdfs.BmcFilesystem"),
 
@@ -46,13 +46,16 @@ TRANSLATE_CONFIGS = {
     "spark.sql.catalog.spark_catalog": ("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"),
 }
 
-# Configs to ADD for AIDP
+# Configs to ADD for AIDP.
+# OCI BmcFilesystem auth is configured at cluster level using API key (config file
+# at /Workspace/sachin-connection-keys/Config, DEFAULT profile). Resource principal
+# auth is NOT used on AIDP. The values below are populated from that config file.
 AIDP_REQUIRED_CONFIGS = {
     # OCI HDFS connector
-    "fs.oci.client.auth.tenantId": "Set via resource principal",
-    "fs.oci.client.auth.userId": "Set via resource principal",
-    "fs.oci.client.auth.fingerprint": "Set via resource principal",
-    "fs.oci.client.auth.pemfilepath": "Set via resource principal",
+    "fs.oci.client.auth.tenantId": "Set from OCI config file (API key auth)",
+    "fs.oci.client.auth.userId": "Set from OCI config file (API key auth)",
+    "fs.oci.client.auth.fingerprint": "Set from OCI config file (API key auth)",
+    "fs.oci.client.auth.pemfilepath": "Set from OCI config file (key_file path)",
     "fs.oci.client.hostname": "https://objectstorage.{region}.oraclecloud.com",
 }
 

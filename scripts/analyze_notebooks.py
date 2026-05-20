@@ -57,7 +57,7 @@ DBUTILS_PATTERNS = {
         "pattern": r"dbutils\.credentials\.\w+",
         "severity": "HIGH",
         "description": "IAM role credential passthrough",
-        "migration": "Replace with OCI resource principal or instance principal"
+        "migration": "Replace with OCI API key auth (oci.config.from_file('/Workspace/sachin-connection-keys/Config', 'DEFAULT') + oci.signer.Signer). Do NOT use resource principal."
     },
     "dbutils.data": {
         "pattern": r"dbutils\.data\.\w+",

@@ -422,42 +422,16 @@ async def main():
                 cluster = _mod_cs.ClusterSession()
             tprint("cluster_session loaded via download API (FUSE cache bypass)")
 
-    # Bootstrap snippets — replayed on every fresh connect / cluster switch
+    # Bootstrap snippets — replayed on every fresh connect / cluster switch.
+    # The third snippet (built by jm.build_oidlutils_bridge_snippet) installs
+    # the oidlUtils wrapper that intercepts `getParameter` and reads from
+    # task_values.json + manifest_params.json. Same helper is used by
+    # job_migrate.py's per-task connect path so both stay in sync.
     tv_file = f"{args.output_base}/{job_name}/task_values.json"
     _bootstrap_snippets = [
         "from aidp_compat import dbutils, displayHTML, sql, translate_path",
         f"import os; os.makedirs('{args.output_base}', exist_ok=True)",
-        # Inject file-backed oidlUtils.parameters so taskValues persist across
-        # tasks and survive restarts. During normal AIDP workflow execution,
-        # oidlUtils.parameters stores values at the workflow engine level (in-memory).
-        # Our migration runs tasks outside the workflow engine, so we override with
-        # a disk-backed implementation that reads/writes a shared JSON file.
-        f"""
-import oidlUtils, json, os
-
-_TV_FILE = {json.dumps(tv_file)}
-os.makedirs(os.path.dirname(_TV_FILE), exist_ok=True)
-
-class _FileBackedParams:
-    def setTaskValue(self, key, value):
-        data = {{}}
-        if os.path.exists(_TV_FILE):
-            with open(_TV_FILE) as f:
-                data = json.load(f)
-        data[key] = value
-        with open(_TV_FILE, 'w') as f:
-            json.dump(data, f)
-
-    def getParameter(self, key, default=None):
-        if os.path.exists(_TV_FILE):
-            with open(_TV_FILE) as f:
-                data = json.load(f)
-            if key in data:
-                return data[key]
-        return default
-
-oidlUtils.parameters = _FileBackedParams()
-""",
+        jm.build_oidlutils_bridge_snippet(args.output_base, job_name),
     ]
 
     async def _connect_and_bootstrap(cluster_id: str):

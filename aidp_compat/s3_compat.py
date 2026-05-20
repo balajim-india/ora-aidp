@@ -13,7 +13,14 @@ _MAPPING_FILE = os.path.join(
 )
 
 _bucket_map: Optional[dict] = None
-_oci_client = None  # cached ObjectStorageClient — avoids per-call resource principal refresh
+_oci_client = None  # cached ObjectStorageClient — avoids re-reading config + key on every call
+
+# Standard AIDP OCI CLI config location. Override via OCI_CONFIG_FILE / OCI_CONFIG_PROFILE
+# env vars for non-default deployments.
+_AIDP_OCI_CONFIG_FILE = os.environ.get(
+    "OCI_CONFIG_FILE", "/Workspace/sachin-connection-keys/Config"
+)
+_AIDP_OCI_CONFIG_PROFILE = os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT")
 
 
 def _load_mapping() -> dict:
@@ -61,16 +68,32 @@ def _translate_bucket(s3_bucket: str) -> tuple:
 
 
 def _get_oci_client():
-    """Return a cached OCI ObjectStorageClient using resource principal auth.
+    """Return a cached OCI ObjectStorageClient using API key auth.
 
-    Caching avoids an HTTP round-trip to refresh the resource principal token on
-    every read/write call. The client is recreated on first use only.
+    Reads OCI CLI config from _AIDP_OCI_CONFIG_FILE (default
+    /Workspace/sachin-connection-keys/Config, profile DEFAULT) and constructs
+    a Signer from the referenced API key. Override via OCI_CONFIG_FILE /
+    OCI_CONFIG_PROFILE env vars.
+
+    NEVER uses oci.auth.signers.get_resource_principals_signer() — resource
+    principal has known failure modes on AIDP and is forbidden by project
+    policy.
+
+    Caching avoids re-reading config + key file on every read/write call.
+    The client is constructed on first use only.
     """
     global _oci_client
     if _oci_client is None:
         import oci
-        signer = oci.auth.signers.get_resource_principals_signer()
-        _oci_client = oci.object_storage.ObjectStorageClient(config={}, signer=signer)
+        config = oci.config.from_file(_AIDP_OCI_CONFIG_FILE, _AIDP_OCI_CONFIG_PROFILE)
+        signer = oci.signer.Signer(
+            tenancy=config["tenancy"],
+            user=config["user"],
+            fingerprint=config["fingerprint"],
+            private_key_file_location=config["key_file"],
+            pass_phrase=oci.config.get_config_value_or_default(config, "pass_phrase"),
+        )
+        _oci_client = oci.object_storage.ObjectStorageClient(config=config, signer=signer)
     return _oci_client
 
 
@@ -78,7 +101,7 @@ def read_s3_object(bucket: str, key: str) -> bytes:
     """Read an S3 object by routing through OCI Object Storage.
 
     Translates the S3 bucket name to OCI using the bucket mapping,
-    then reads via the OCI Object Storage client with resource principal auth.
+    then reads via the OCI Object Storage client with API key auth.
 
     Args:
         bucket: S3 bucket name

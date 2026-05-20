@@ -103,8 +103,10 @@ A list of strings, each describing a change made.
 ## AIDP Environment:
 - Python 3.11.13, Spark 3.5.0, Scala 2.12.18, Java 17 (GraalVM)
 - JARs installed: Hudi 0.15.0, Spade, FeatureLibrary, UPI Features, SMS Parser, Decrypt UDF, Delta Lake 3.2
-- OCI HDFS connector available (oci:// paths work)
-- Resource principal auth for OCI services
+- OCI HDFS connector available (oci:// paths work; BmcFilesystem configured with API key at cluster level)
+- OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config (DEFAULT).
+  FORBIDDEN: oci.auth.signers.get_resource_principals_signer() — resource principal has known
+  failure modes on AIDP. Always use API key + oci.signer.Signer pattern.
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""

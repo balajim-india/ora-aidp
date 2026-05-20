@@ -308,8 +308,10 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Pre-installed Python: pandas 2.3.3, numpy 2.4.2, requests, oci, nbformat, ray 2.54, slack_sdk, boto3, delta, IPython
 - Installed Python (via requirements.txt): matplotlib, scikit-learn, xgboost, seaborn, plotly, tqdm, etc.
 - MLflow may NOT be pre-installed — install with pip install mlflow (no version pin) if needed
-- Auth: Resource principal for OCI services
-- Filesystem: /Workspace/ is local, oci:// paths work via BmcFilesystem
+- Auth: OCI API key via CLI config file at /Workspace/sachin-connection-keys/Config (DEFAULT profile).
+  FORBIDDEN: oci.auth.signers.get_resource_principals_signer() — resource principal has known
+  failure modes on AIDP and MUST NOT be used. Use API key + Signer pattern always.
+- Filesystem: /Workspace/ is local, oci:// paths work via BmcFilesystem (configured with API key)
 - SparkSession pre-initialized as `spark`, SparkContext as `sc`
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
 - spark.jars is immutable at runtime
@@ -428,17 +430,87 @@ Forbidden regardless of try/except wrapping, regardless of whether you obtained 
 from DESCRIBE FORMATTED, and regardless of whether the table looks "missing" at analysis
 time. If a table is broken, leave the table read as-is and let the runtime error surface.
 
-CRITICAL — AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING, not data):
-When user code extracts a table's storage location — whether via boto3.client('glue').get_table(...),
-get_glue_table_s3_location(...), custom helpers (getTableLocation, fetch_s3_path,
-get_table_uri, etc.), or inline spark.sql("DESCRIBE FORMATTED ...").filter(...) blocks —
-apply a SURGICAL BODY-SWAP at every site:
+CRITICAL — DESCRIBE DETAIL is Delta-only and FAILS on AIDP for non-Delta tables:
+On AIDP, `spark.sql("DESCRIBE DETAIL <tbl>")` raises "Operation not allowed: DESCRIBE
+DETAIL is only supported for Delta tables" whenever the underlying table is parquet,
+ORC, CSV, JSON, Iceberg, or any non-Delta format. Customer codebases commonly call
+DESCRIBE DETAIL on parquet tables (e.g. SaveTableUtils.createTable looks up the existing
+location before appending). Rewrite to DESCRIBE EXTENDED, which works universally on
+AIDP — BUT note the result schema differs and the downstream access must change too:
 
-  - KEEP the function name, signature, parameter names, and return contract identical.
-  - KEEP every call site unchanged. Do NOT rename. Do NOT add imports. Do NOT use an
-    aidp_compat shim. Substitute the extraction inline at every site.
-  - REPLACE ONLY the function body (or the inline extraction lines) with this canonical
-    AIDP snippet, adjusting only the argument names to match the original:
+  DESCRIBE DETAIL    → returns 1 Row with NAMED fields:  row['location'], row['format'], …
+  DESCRIBE EXTENDED  → returns N Rows with col_name/data_type/comment columns;
+                       Location appears as the row where col_name == 'Location'.
+
+Rewrite pattern (apply BOTH the SQL and the result-access change together):
+
+  # Before
+  info = spark.sql(f"DESCRIBE DETAIL {tbl}").collect()[0]
+  path = info['location']
+
+  # After  -- Oracle tool modification: DESCRIBE DETAIL → DESCRIBE EXTENDED (AIDP-safe)
+  rows = spark.sql(f"DESCRIBE EXTENDED {tbl}").collect()
+  path = next(r['data_type'] for r in rows if r['col_name'] == 'Location')
+
+Apply this rewrite IN-PLACE wherever you find `DESCRIBE DETAIL` — inside helper function
+bodies (createTable, etc.) and inline at call sites. NEVER leave `DESCRIBE DETAIL` in
+migrated code. Do NOT rewrite `DESCRIBE EXTENDED`, `DESCRIBE FORMATTED`, or plain
+`DESCRIBE` — only `DESCRIBE DETAIL`.
+
+CRITICAL — AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING, not data):
+
+SCOPE — exactly TWO kinds of locations get touched. Anything else stays byte-identical.
+
+A) FUNCTION DEFINITION SITES — where a helper is `def`-ed:
+       def get_glue_table_s3_location(database, table):
+           <body that calls boto3 Glue / does inline DESCRIBE FORMATTED / etc.>
+   ACTION: replace ONLY the function body with the canonical AIDP snippet below.
+   KEEP the function name, signature, and parameter names IDENTICAL. The function
+   still RETURNS A PATH STRING — just derived from AIDP DESCRIBE FORMATTED instead
+   of AWS Glue.
+
+B) INLINE EXTRACTION BLOCKS — where DESCRIBE FORMATTED is written out in the cell
+   directly, no helper function:
+       df = spark.sql("DESCRIBE FORMATTED ...")
+       loc = df.filter(...).collect()[0][0]
+   ACTION: replace those extraction lines with the canonical snippet.
+
+ABSOLUTELY FORBIDDEN — these are the over-migration mistakes we are correcting:
+
+  - REWRITING A CALL SITE. A line like
+        bfrd_table_path = get_glue_table_s3_location('credit_underwriting', 'bau_flows_response_data')
+    MUST STAY IDENTICAL. NEVER comment it out and replace with
+        bfrd_table_path = "credit_underwriting.bau_flows_response_data"
+    or any other hardcoded catalog identifier. The call expression is correct
+    as-is — the FUNCTION's body is what gets fixed (case A above), not the call.
+
+  - HARDCODING A 3-PART CATALOG NAME ("db.schema.table") AS THE VALUE OF A
+    *_path / *_location / *_uri / *_s3_location variable. These variables are
+    documented to hold PATH STRINGS; downstream code like
+        spark.read.parquet(f'{bfrd_table_path}/load_date=...')
+    depends on them being paths. Hardcoding a catalog identifier corrupts every
+    downstream consumer silently.
+
+  - "BECAUSE AIDP READS FROM CATALOG, REPLACE THE CALL WITH A CATALOG REFERENCE."
+    This reasoning is WRONG. AIDP returns the catalog table's LOCATION via
+    DESCRIBE FORMATTED, which IS A PATH STRING. The function's return-contract
+    is unchanged. Only its implementation moves to DESCRIBE FORMATTED.
+
+WHEN THE FUNCTION DEFINITION IS NOT IN THIS CELL (only call sites are visible):
+   LEAVE THE CALL SITES UNCHANGED. Do not touch them. The function is defined in
+   a %run-ed dep or imported module; that definition gets migrated when the dep
+   is processed. You are NOT allowed to rewrite a call site to compensate for
+   what the dep migration may or may not have done. If the dep is broken, that
+   is the dep's bug to fix, not the caller's.
+
+WHEN A HELPER FUNCTION IS CALLED BUT NEITHER DEFINED LOCALLY NOR PROVIDED BY A
+KNOWN DEP: insert a canonical inline DEFINITION at the top of THIS cell (using
+the snippet below), with the SAME name and signature as the call expects. The
+call site itself still stays unchanged.
+
+Canonical AIDP location-extraction snippet (the body of the function definition,
+or the replacement for an inline extraction block; argument names adjusted to
+match the surrounding signature):
 
       # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED)
       rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
@@ -450,13 +522,16 @@ apply a SURGICAL BODY-SWAP at every site:
           raise ValueError(f"Location not found for {database}.{table}")
       return location
 
-  - Use BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
-  - Use POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
+Snippet rules:
+  - BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+  - POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
     differ slightly from Databricks; positional access is robust.
-  - Use CASE-INSENSITIVE match — AIDP row labels vary in case.
+  - CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP row
+    labels vary in case.
 
-This pattern is ONLY for code that returns a LOCATION STRING. FORBIDDEN to apply to
-spark.read.table() / spark.table() / spark.sql("...FROM...") data reads.
+This pattern is ONLY for code that returns a LOCATION STRING. FORBIDDEN to
+apply to spark.read.table() / spark.table() / spark.sql("...FROM...") data
+reads — those stay as table reads (see the unconditional rule above).
 
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
@@ -488,10 +563,53 @@ would make the cell pass:
   - sys.path.insert/append, !pip install, %pip install in cell code.
   - try/except blocks that silently swallow errors or substitute defaults for code that
     worked in Databricks.
+  - **NEVER inline-define customer writer-wrapper functions** to "fix" a NameError.
+    The wrapper-call redirect at exec-time rewrites literal db/bucket args (e.g.,
+    `createTable(df, 't', 'ujjwal_db', ...)` → `createTable(df, 't', 'oracle_ai_automation_overwrite', ...)`)
+    BEFORE the call is sent to the kernel. If the wrapper function is missing
+    (NameError), defining a fresh copy of the customer's `def createTable(...)`
+    locally in the cell is FORBIDDEN — that copy is NOT what the call site sees
+    (the cell-text redirect has already changed the arg), AND if the rewrite missed
+    something, the inline copy writes to whatever database_name was passed. The
+    forbidden names: createTable, createTableOld, createTableIntermediate,
+    createTableIntermediateOld, createTableIntermediate_append, createTableIntermediate_1,
+    createTableInSpade, createTable_oracle, saveTable, writeTable, write_to_delta,
+    process_source, drop_database, drop_table, delete_table. If any of these are
+    missing at runtime, call make_note() describing the failure and leave the cell
+    code unchanged. The dep needs to be re-loaded — that's a systemic recovery, not
+    a per-cell fix.
 
 If the documented substitutions cannot make the cell pass, call make_note() describing
 the failure and return the migrated code as-is. A failing cell with a clear note is
 better than a "passing" cell with hidden runtime scaffolding.
+
+CRITICAL — NEVER use direct JVM Hadoop FileSystem calls in migrated/fixed code:
+The following patterns FAIL in customer's scheduled workflow runs and MUST NOT appear in any
+cell you produce as a fix:
+  spark._jvm.org.apache.hadoop.fs.FileSystem.get(uri, conf)
+  jvm.org.apache.hadoop.fs.Path(...) + jvm.org.apache.hadoop.fs.FileSystem.get(...)
+  fs.open(p) / fs.exists(p) / fs.listStatus(p) / fs.delete(p) — when `fs` came from the
+    direct jvm.org.apache.hadoop.fs.FileSystem.get(...) call above
+These work during exploratory tool execution but break in workflow because the BmcFilesystem
+JVM class isn't initialized the same way at scheduled-job execution time. Use these instead:
+  - Spark APIs for tabular data: spark.read.parquet("oci://...") / df.write.parquet("oci://...")
+    These ARE safe — Spark wires BmcFilesystem internally for SQL/DataFrame ops.
+  - OCI Python SDK for non-Spark I/O (read a JSON config, list bucket contents, copy objects):
+      import oci
+      _oci_config = oci.config.from_file("/Workspace/sachin-connection-keys/Config", "DEFAULT")
+      _oci_signer = oci.signer.Signer(
+          tenancy=_oci_config["tenancy"], user=_oci_config["user"],
+          fingerprint=_oci_config["fingerprint"],
+          private_key_file_location=_oci_config["key_file"],
+          pass_phrase=oci.config.get_config_value_or_default(_oci_config, "pass_phrase"),
+      )
+      _oci_client = oci.object_storage.ObjectStorageClient(config=_oci_config, signer=_oci_signer)
+      _oci_namespace = _oci_client.get_namespace().data
+      # then use _oci_client.get_object(...) / .list_objects(...) / .put_object(...)
+NEVER substitute boto3/S3 code with direct jvm Hadoop FS — that's the trap Opus fell into
+in past runs and it breaks customer's scheduled workflow. Always use the OCI Python SDK + API
+key pattern above for non-Spark I/O. If a cell fails because customer code used jvm Hadoop FS
+for a non-Spark read/write, REWRITE that body to use the OCI Python SDK.
 
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
@@ -527,8 +645,22 @@ Key AIDP facts:
 - dbutils.notebook.exit() -> oidlUtils.notebook.exit() — NEVER comment out or replace with pass
 - dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
   Comment out the original line and add the oidlUtils replacement below it.
-- oci:// paths work via BmcFilesystem with resource principal (cross-tenancy access OK)
-- Resource principal auth for OCI services
+- oci:// paths work via BmcFilesystem (configured at cluster level with API key auth)
+- OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config
+  (DEFAULT profile). Canonical init pattern when migrating code that creates OCI clients:
+    import oci
+    _oci_config = oci.config.from_file("/Workspace/sachin-connection-keys/Config", "DEFAULT")
+    _oci_signer = oci.signer.Signer(
+        tenancy=_oci_config["tenancy"], user=_oci_config["user"],
+        fingerprint=_oci_config["fingerprint"],
+        private_key_file_location=_oci_config["key_file"],
+        pass_phrase=oci.config.get_config_value_or_default(_oci_config, "pass_phrase"),
+    )
+    _oci_client = oci.object_storage.ObjectStorageClient(config=_oci_config, signer=_oci_signer)
+  FORBIDDEN: oci.auth.signers.get_resource_principals_signer() — resource principal has known
+  failure modes on AIDP and MUST NEVER be used as a replacement for boto3/S3 client or for
+  any new OCI client. If customer code already uses API key auth (oci.config.from_file
+  pointing under /Workspace/), PRESERVE that init code unchanged.
 - Libraries should be installed via cluster libraries section (not pip install at runtime)
 - oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
   No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
@@ -586,25 +718,61 @@ CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
   1. AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING — NOT for data reads).
-     Customer code has many bespoke helpers that extract a table's storage-location string:
-     get_glue_table_s3_location, getTableLocation, fetch_s3_path, get_table_uri, custom
-     wrappers around boto3.client('glue').get_table(...), or inline
-     spark.sql("DESCRIBE FORMATTED ...").filter(...).collect() blocks. ALL of them get the
-     same SURGICAL BODY-SWAP — applied at every site, inline, with NO shim, NO rename,
-     NO import changes, NO call-site changes:
 
-       - KEEP the function name, signature, parameter names, and return contract identical.
-       - KEEP every call site unchanged.
-       - Do NOT add `from aidp_compat import ...` — substitute the extraction inline.
-       - REPLACE ONLY the function body (or the inline extraction lines) with the AIDP
-         canonical snippet below, adjusting only the argument names to match the original.
-       - Use BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
-       - Use POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column names
-         differ slightly from Databricks; positional access is robust.
-       - Use CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP row labels
-         vary in case.
+     SCOPE — exactly TWO kinds of sites get touched. Anything else stays byte-identical.
 
-     Canonical AIDP location-extraction snippet (substitute at every site):
+     A) FUNCTION DEFINITION SITES — where a helper is `def`-ed:
+            def get_glue_table_s3_location(database, table):
+                <body that calls boto3 Glue / does inline DESCRIBE FORMATTED / etc.>
+        ACTION: replace ONLY the function body with the canonical AIDP snippet
+        below. KEEP the function name, signature, and parameter names IDENTICAL.
+        The function STILL RETURNS A PATH STRING — just derived from AIDP
+        DESCRIBE FORMATTED instead of AWS Glue.
+
+     B) INLINE EXTRACTION BLOCKS — where DESCRIBE FORMATTED is written out in
+        the cell, no helper function:
+            df = spark.sql("DESCRIBE FORMATTED ...")
+            loc = df.filter(...).collect()[0][0]
+        ACTION: replace those extraction lines with the canonical snippet.
+
+     ABSOLUTELY FORBIDDEN — these are the over-migration mistakes we are
+     correcting:
+
+       - REWRITING A CALL SITE. A line like
+             bfrd_table_path = get_glue_table_s3_location('credit_underwriting', 'bau_flows_response_data')
+         MUST STAY IDENTICAL. NEVER comment it out and replace with
+             bfrd_table_path = "credit_underwriting.bau_flows_response_data"
+         or any other hardcoded catalog identifier. The call expression is
+         correct as-is — the FUNCTION's body is what gets fixed (case A above),
+         not the call.
+
+       - HARDCODING A 3-PART CATALOG NAME ("db.schema.table") as the VALUE of a
+         *_path / *_location / *_uri / *_s3_location variable. These variables
+         hold PATH STRINGS; downstream code like
+             spark.read.parquet(f'{bfrd_table_path}/load_date=...')
+         depends on them being paths. Hardcoding a catalog identifier corrupts
+         every downstream consumer silently.
+
+       - "BECAUSE AIDP READS FROM CATALOG, REPLACE THE CALL WITH A CATALOG
+         REFERENCE." This reasoning is WRONG. AIDP returns the catalog table's
+         LOCATION via DESCRIBE FORMATTED, which IS A PATH STRING. The function's
+         return-contract is unchanged; only its implementation moves to
+         DESCRIBE FORMATTED.
+
+     WHEN THE FUNCTION DEFINITION IS NOT IN THIS CELL (only call sites are
+     visible): LEAVE THE CALL SITES UNCHANGED. The function is defined in a
+     %run-ed dep or imported module; that definition gets migrated when the
+     dep is processed. You are NOT allowed to rewrite a call site to compensate
+     for what the dep migration may or may not have done.
+
+     WHEN A HELPER FUNCTION IS CALLED BUT NEITHER DEFINED LOCALLY NOR PROVIDED
+     BY A KNOWN DEP: insert a canonical inline DEFINITION at the top of THIS
+     cell (using the snippet below), with the SAME name and signature the call
+     expects. The call site itself still stays unchanged.
+
+     Canonical AIDP location-extraction snippet (the body of the function
+     definition, or the replacement for an inline extraction block; argument
+     names adjusted to match the surrounding signature):
 
        # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED on AIDP metastore)
        rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
@@ -616,12 +784,19 @@ CRITICAL - OCI Path Resolution (only for s3://, s3a://, oci:// paths):
            raise ValueError(f"Location not found for {database}.{table}")
        return location
 
-     Comment out (do not delete) the original boto3 imports and Glue client setup with
-     "# Oracle tool modification: AWS SDK not available on AIDP".
+     Snippet rules:
+       - BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+       - POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column
+         names differ slightly from Databricks; positional access is robust.
+       - CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP
+         row labels vary in case.
+
+     Comment out (do not delete) the original boto3 imports and Glue client
+     setup with "# Oracle tool modification: AWS SDK not available on AIDP".
 
      THIS PATTERN IS ONLY FOR PATH-STRING-RETURNING CODE. FORBIDDEN to apply to
-     spark.read.table() / spark.table() / spark.sql("...FROM...") data reads — those
-     stay as table reads (see the unconditional rule above).
+     spark.read.table() / spark.table() / spark.sql("...FROM...") data reads —
+     those stay as table reads (see the unconditional rule above).
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -800,7 +975,7 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
 OCI_PATH_TOOLS = [
     {
         "name": "explore_path",
-        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem with resource principal auth (cross-tenancy access supported). Use this to verify whether data is available before writing code that reads from it. IMPORTANT: Do NOT use this for /Workspace/, /Volumes/, or /tmp/ paths — those are local FUSE mounts, not OCI object storage. Only use for oci://, s3://, s3a://, or hdfs:// paths.",
+        "description": "Explore an OCI, S3, or HDFS path on the AIDP cluster. Checks if the path exists, lists directory contents, or expands glob/wildcard patterns. Runs on the cluster using Spark's Hadoop filesystem (BmcFilesystem is configured at cluster level with API key auth). Use this to verify whether data is available before writing code that reads from it. IMPORTANT: Do NOT use this for /Workspace/, /Volumes/, or /tmp/ paths — those are local FUSE mounts, not OCI object storage. Only use for oci://, s3://, s3a://, or hdfs:// paths.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -891,6 +1066,64 @@ OCI_PATH_TOOLS = [
                 }
             },
             "required": ["schema"],
+            "additionalProperties": False
+        }
+    },
+    {
+        "name": "submit_data_recovery_plan",
+        "description": (
+            "Submit a plan to substitute hardcoded dates in a cell with actual "
+            "available dates from the upstream table. ONLY call this when a "
+            "cell has failed with an empty-data signature (IndexError after "
+            "indexed-access on a query, AnalysisException about missing path, "
+            "etc.) and the failure is caused by hardcoded date filter values "
+            "that the upstream table simply doesn't have data for. "
+            "Your job is to IDENTIFY: (1) the upstream table being queried, "
+            "(2) the column used to filter by date, and (3) the cell-scope "
+            "variable(s) that hold the date filter values. Do NOT modify the "
+            "cell's code. The framework will query the table for actually "
+            "available dates and build the substitution override at execution "
+            "time only — the saved cell stays byte-identical to the original. "
+            "Use describe_table and run_on_cluster tools to confirm the table "
+            "name and date column before submitting."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "table": {
+                    "type": "string",
+                    "description": "Fully-qualified table the cell queries, e.g. 'default.db.tbl' or 'corp_analytics.tbl'. Must be a real table verified via describe_table."
+                },
+                "date_column": {
+                    "type": "string",
+                    "description": "The column name in the table that holds the date the cell is filtering by, e.g. 'load_date', 'partition_date', 'decision_date'."
+                },
+                "overrides": {
+                    "type": "array",
+                    "description": "List of cell-scope variables whose values should be replaced with actual dates from the table.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "variable": {
+                                "type": "string",
+                                "description": "Name of the variable in the cell (e.g. 'uw_fct_date_list', 'start_date')."
+                            },
+                            "is_list": {
+                                "type": "boolean",
+                                "description": "True if the variable is a list of dates (e.g. uw_fct_date_list = ['2026-04-01', ...]); False if it's a single date string."
+                            },
+                            "max_dates": {
+                                "type": "integer",
+                                "description": "For is_list=True: how many recent dates to include in the substituted list (capped at 14)."
+                            }
+                        },
+                        "required": ["variable", "is_list", "max_dates"],
+                        "additionalProperties": False
+                    }
+                }
+            },
+            "required": ["table", "date_column", "overrides"],
             "additionalProperties": False
         }
     },
@@ -1276,6 +1509,13 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
     if tool_name == "submit_code":
         # This is handled specially in call_opus_with_tools - should not reach here
         return "Code submitted"
+
+    if tool_name == "submit_data_recovery_plan":
+        # Also handled specially in call_opus_with_tools (early-return) — this
+        # path is only reached if Opus calls the tool twice or in an unexpected
+        # context. Return a harmless ack so the tool-use loop continues without
+        # exception.
+        return "Data recovery plan recorded."
 
     if tool_name == "explore_path":
         path = tool_input.get("path", "")
@@ -1858,6 +2098,18 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                         _log(f"Tool loop done after {round_num+1} round(s), {total_usage['input']+total_usage['output']} tokens")
                     return code, total_usage
 
+        # Check if submit_data_recovery_plan was called — return the plan as
+        # a JSON-encoded string (caller will json.loads it). Parallel handling
+        # to submit_code: a "submit" tool signals "Opus is done, here's the
+        # answer."
+        for block in response.content:
+            if block.type == "tool_use" and block.name == "submit_data_recovery_plan":
+                plan = block.input
+                _log(f"submit_data_recovery_plan: table={plan.get('table')!r} date_column={plan.get('date_column')!r} overrides={len(plan.get('overrides', []))}")
+                if round_num > 0:
+                    _log(f"Tool loop done after {round_num+1} round(s), {total_usage['input']+total_usage['output']} tokens")
+                return json.dumps(plan), total_usage
+
         # Handle other tool calls
         messages.append({"role": "assistant", "content": response.content})
 
@@ -2013,6 +2265,226 @@ The code field must contain ONLY valid executable Python."""
             return "".join(text_parts)
         resp = await loop.run_in_executor(None, _call_streaming)
         return _extract_code_from_response(resp)
+
+
+# ── Data recovery (test-only date substitution) ──────────────────────
+#
+# When a cell fails with an empty-data signature, the framework calls
+# attempt_data_recovery() to get a one-shot override block that substitutes
+# the cell's date-filter variables with dates that ACTUALLY have data in the
+# upstream table. The override is prepended to the cell's exec code ONLY;
+# the saved cell stays byte-identical to the customer's original.
+#
+# Flow:
+#   1. Opus inspects the cell + error, uses describe_table / run_on_cluster
+#      to identify the table, date column, and cell-scope date variables.
+#   2. Opus submits a plan via submit_data_recovery_plan (table, date_column,
+#      list of variable overrides).
+#   3. Framework queries the table for distinct recent dates.
+#   4. Framework builds the override block (with begin/end markers) and
+#      returns it. Caller prepends it to exec code, re-runs the cell.
+#   5. If the query returns no rows: recovery fails (data truly unavailable);
+#      caller falls through to the regular fix loop / DATA_UNAVAILABLE path.
+
+DATA_RECOVERY_PROMPT = """You are diagnosing an EMPTY-DATA failure in a cell migrated to OCI AIDP (Spark 3.5.0, Python 3.11).
+
+The cell's CODE is correct. The problem is that the cell hardcodes specific dates (in a list, a string, or a range) and the upstream table simply has no rows for those dates. Your job is NOT to modify the cell. Your job is to identify, exactly:
+
+  1. The fully-qualified TABLE the cell is reading from (e.g. "default.db.tbl").
+  2. The COLUMN in that table that the cell is filtering by date (e.g. "load_date", "partition_date").
+  3. The cell-scope VARIABLES that hold the date filter values (e.g. "uw_fct_date_list", "start_date").
+
+You have these tools:
+  - describe_table: get schema of a Spark table (use to confirm the date column name and type).
+  - run_on_cluster: execute PySpark on cluster (use to verify the table exists, the column exists, what the column's type/format is).
+  - read_notebook_source: read the cell's notebook if needed for context.
+
+When you have identified all three pieces, call the submit_data_recovery_plan tool with:
+  - "table": the FQ table name (string).
+  - "date_column": the column name to filter on (string).
+  - "overrides": a list of {variable, is_list, max_dates} entries — one per cell-scope variable that holds date values.
+
+Rules:
+  - Do NOT modify the cell's code. The framework will inject a test-only override at execution time; the saved cell stays as-is.
+  - Confirm the table actually exists via describe_table or run_on_cluster BEFORE submitting. If the table genuinely doesn't exist, don't submit — let the cell fail through the normal path.
+  - is_list=true: variable is a list of date strings (e.g. `uw_fct_date_list = ['2026-04-01', '2026-04-02', ...]`). max_dates: how many recent available dates to include (3-14 typical).
+  - is_list=false: variable is a single date string (e.g. `start_date = "2026-04-01"`). max_dates: always 1 in this case.
+  - Date format: use whatever format the table's column uses (typically YYYY-MM-DD).
+  - If multiple cell-scope variables need overrides (e.g. start_date AND end_date), include all of them in overrides.
+  - If you cannot identify the table or date column with high confidence, do not submit. The cell will fall through to DATA_UNAVAILABLE handling, which is the correct outcome.
+
+Return ONLY the tool call. No prose."""
+
+
+async def attempt_data_recovery(
+    cell_source: str,
+    error_output: str,
+    session,
+    notebook_path: str = "",
+    log_fn=None,
+    max_dates_cap: int = 14,
+) -> Optional[str]:
+    """Identify date-substitution overrides for an empty-data cell failure and
+    return an EXEC-only override block (BEGIN/END marker-bracketed) that the
+    caller prepends to the cell's exec code. Returns None if recovery is not
+    possible (Opus couldn't identify the table, table query returned no rows,
+    plan was malformed, etc.).
+
+    The returned block is a Python snippet of the form:
+
+        # === AIDP_DATA_RECOVERY_OVERRIDE_BEGIN (test-only — not saved) ===
+        # Source table: <fq>, date column: <col>, dates: <values from cluster>
+        uw_fct_date_list = ['2024-12-08', '2024-12-07', ...]
+        start_date = '2024-12-08'
+        # === AIDP_DATA_RECOVERY_OVERRIDE_END ===
+
+    The caller injects this BEFORE the cell's code, executes, and on success
+    saves the cell's code WITHOUT this block (via _strip_data_recovery_block).
+    """
+    import json as _json
+
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg)
+
+    if not session:
+        _log("[data-recovery] no cluster session — skipping")
+        return None
+
+    # Build the Opus user message
+    ctx = f"\n\nSource notebook path: {notebook_path}\n" if notebook_path else ""
+    recovery_input = f"""A cell failed on the AIDP cluster with what looks like an empty-data signature (the code is correct, the data isn't there for the hardcoded dates).
+
+The cell source:
+```python
+{cell_source[:6000]}
+```
+
+The error output:
+```
+{(error_output or "")[:3000]}
+```
+{ctx}
+
+Identify the table, date column, and date-holding variables in this cell. Confirm the table exists. Then call submit_data_recovery_plan with your findings. If you cannot identify these with confidence, do not call the tool — the cell will be marked DATA_UNAVAILABLE which is the correct outcome."""
+
+    # Call Opus with the recovery prompt. call_opus_with_tools returns the
+    # plan as a JSON-encoded string when submit_data_recovery_plan is called.
+    try:
+        resp, _ = await call_opus_with_tools(
+            DATA_RECOVERY_PROMPT, recovery_input,
+            session=session, max_tokens=64000, max_tool_rounds=10, log_fn=log_fn,
+        )
+    except Exception as e:
+        _log(f"[data-recovery] Opus call failed: {str(e)[:200]}")
+        return None
+
+    # Parse the plan
+    try:
+        plan = _json.loads(resp)
+    except (ValueError, TypeError):
+        _log(f"[data-recovery] Opus returned non-JSON (likely chose not to submit a plan)")
+        return None
+
+    table = plan.get("table", "").strip()
+    date_column = plan.get("date_column", "").strip()
+    overrides = plan.get("overrides", [])
+    if not table or not date_column or not overrides:
+        _log(f"[data-recovery] plan missing required fields: {plan}")
+        return None
+
+    # Safety: identifier hygiene (prevent SQL injection via Opus). Allow only
+    # alphanumerics, dots, underscores in table/column names.
+    import re as _re
+    _SAFE_IDENT = _re.compile(r"^[A-Za-z_][A-Za-z_0-9.]*$")
+    if not _SAFE_IDENT.match(table):
+        _log(f"[data-recovery] unsafe table identifier: {table!r} — aborting")
+        return None
+    if not _SAFE_IDENT.match(date_column):
+        _log(f"[data-recovery] unsafe date_column identifier: {date_column!r} — aborting")
+        return None
+
+    # Determine how many distinct dates we need to fetch (cap across all overrides).
+    requested_max = 1
+    for ov in overrides:
+        if not isinstance(ov, dict):
+            _log(f"[data-recovery] malformed override: {ov!r}")
+            return None
+        var = ov.get("variable", "").strip()
+        if not _SAFE_IDENT.match(var):
+            _log(f"[data-recovery] unsafe variable identifier: {var!r}")
+            return None
+        n = int(ov.get("max_dates", 1) or 1)
+        if n > requested_max:
+            requested_max = min(n, max_dates_cap)
+
+    # Query the cluster for the most recent distinct dates that exist in the
+    # column. This is the GROUND TRUTH that drives the substitution.
+    query_code = f"""
+import json as _j
+try:
+    rows = spark.sql("SELECT DISTINCT `{date_column}` AS d FROM `{table.replace('.', '`.`')}` WHERE `{date_column}` IS NOT NULL ORDER BY `{date_column}` DESC LIMIT {requested_max}").collect()
+    vals = [str(r[0]) for r in rows if r[0] is not None]
+    print(_j.dumps({{"ok": True, "dates": vals}}))
+except Exception as _e:
+    print(_j.dumps({{"ok": False, "error": str(_e)[:300]}}))
+""".strip()
+    try:
+        from aidp_executor import format_outputs
+        result = await session.execute(query_code, timeout=120)
+        raw = format_outputs(result.get("outputs", [])).strip()
+        # Last line is the JSON print result
+        json_line = raw.split("\n")[-1] if raw else ""
+        probe = _json.loads(json_line)
+    except Exception as e:
+        _log(f"[data-recovery] cluster probe failed: {str(e)[:200]}")
+        return None
+
+    if not probe.get("ok"):
+        _log(f"[data-recovery] cluster probe returned error: {probe.get('error', '?')}")
+        return None
+
+    available_dates = probe.get("dates", [])
+    if not available_dates:
+        _log(f"[data-recovery] table {table} has NO available dates in column {date_column} — recovery not possible")
+        return None
+
+    # Build the override block. Each variable gets its slice of available_dates.
+    lines = [
+        "# === AIDP_DATA_RECOVERY_OVERRIDE_BEGIN (test-only — not saved) ===",
+        f"# Source table: {table}, date column: {date_column}",
+        f"# Available dates (most recent first): {available_dates[:3]}{'...' if len(available_dates) > 3 else ''}",
+    ]
+    for ov in overrides:
+        var = ov["variable"].strip()
+        is_list = bool(ov.get("is_list", False))
+        n = min(int(ov.get("max_dates", 1) or 1), len(available_dates))
+        if n < 1:
+            n = 1
+        if is_list:
+            slice_ = available_dates[:n]
+            lines.append(f"{var} = {repr(slice_)}")
+        else:
+            lines.append(f"{var} = {repr(available_dates[0])}")
+    lines.append("# === AIDP_DATA_RECOVERY_OVERRIDE_END ===")
+    block = "\n".join(lines) + "\n"
+
+    # Defensive: ensure the built block compiles as valid Python. Guards
+    # against pathological edge cases (Opus returning a variable name that
+    # is a Python reserved keyword like "class" or "for"; a date value with
+    # a control character; etc.) that would otherwise turn the cell failure
+    # from "empty data" into "SyntaxError in injected code" and confuse the
+    # downstream fix loop.
+    try:
+        compile(block, "<aidp-data-recovery-override>", "exec")
+    except SyntaxError as _se:
+        _log(f"[data-recovery] override block failed compile check: {_se} — aborting recovery")
+        return None
+
+    _log(f"[data-recovery] built override: table={table} col={date_column} dates={available_dates[:3]} vars={[ov['variable'] for ov in overrides]}")
+    return block
 
 
 def _extract_code_from_response(resp: str) -> str:

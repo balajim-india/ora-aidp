@@ -122,12 +122,16 @@ DATABRICKS_PATTERNS = [
     # sc.addJar() — cannot add JARs at runtime on AIDP
     {"pattern": r"sc\.addJar\s*\(|spark\._jsc\.addJar\s*\(",
      "action": "Comment out sc.addJar() / spark._jsc.addJar() — AIDP does not support runtime JAR loading. JARs must be installed via cluster libraries API before cluster start. Tag: # Oracle tool modification: sc.addJar() not supported — JAR must be pre-installed via cluster libraries API"},
-    # get_glue_table_s3_location — returns S3 path; AIDP reads from Unity Catalog not S3
+    # get_glue_table_s3_location — keep call sites UNCHANGED. The function is
+    # a path-returning helper; on AIDP its DEFINITION body uses DESCRIBE FORMATTED
+    # (see the AIDP LOCATION EXTRACTION rule in CELL_MIGRATE_PROMPT). Do NOT
+    # rewrite call sites or replace the variable value with a catalog identifier.
     {"pattern": r"get_glue_table_s3_location\s*\(",
-     "action": "Auto-converted by migration tool: var = get_glue_table_s3_location('db','tbl') -> var = 'db.tbl' (catalog ref). spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Works across cells."},
-    # spark.read.format('org.apache.hudi') — Hudi S3 reads not supported on AIDP
+     "action": "KEEP call sites unchanged. <var> = get_glue_table_s3_location('db','tbl') stays as-is. The function DEFINITION (if found in this cell or a %run dep) is body-swapped to use DESCRIBE FORMATTED on the AIDP metastore via the prompt's AIDP LOCATION EXTRACTION rule. Downstream `spark.read.parquet(<var>)` etc. continue to work because <var> still holds a path string."},
+    # Hudi reads — supported on AIDP (the Hudi 0.15.0 Spark-3.5 bundle JAR is
+    # pre-installed). Leave path reads as-is; do NOT convert to spark.read.table.
     {"pattern": r"spark\.read\.format\s*\(\s*[\"'](?:org\.apache\.)?hudi[\"']\s*\)",
-     "action": "Auto-converted by migration tool: spark.read.format('org.apache.hudi').load(var) -> spark.read.table(var). Original line commented out with # Oracle tool modification note."},
+     "action": "KEEP spark.read.format('hudi').load(<path>) AS-IS. Hudi is supported on AIDP via the pre-installed hudi-spark3.5-bundle_2.12-0.15.0 JAR. Do NOT convert to spark.read.table; do NOT comment out. The OCI path translation already handles the underlying storage URI."},
 ]
 
 # Additional risk patterns — flagged in cell_plan["risks"] for Opus to handle
@@ -260,9 +264,11 @@ RISK_PATTERNS = [
         "severity": "HIGH",
         "fix": (
             "AWS credentials detected — not available on OCI AIDP. "
-            "AIDP uses OCI Resource Principal auth (no keys needed). "
+            "AIDP uses OCI API key auth via config file at /Workspace/sachin-connection-keys/Config "
+            "(DEFAULT profile). NEVER use oci.auth.signers.get_resource_principals_signer() — "
+            "resource principal has known failure modes on AIDP. "
             "Comment out AWS credential setup. For S3 access use aidp_compat.s3_compat or translate_path() + spark.read. "
-            "Tag: # Oracle tool modification: AWS credentials not available on OCI — using Resource Principal"
+            "Tag: # Oracle tool modification: AWS credentials not available on OCI — using API key auth"
         ),
     },
     {
