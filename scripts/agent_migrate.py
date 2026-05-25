@@ -318,7 +318,17 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - aidp_compat installed as a cluster library (just import it, no sys.path needed)
 
 ## AIDP Compatibility Features (DO NOT flag these):
-- display() - available via aidp_compat
+- display() - native on AIDP, Spark DataFrames ONLY. For other types, use the
+  library's NATIVE display function:
+    Spark DataFrame:    `df.display()`   -> `display(df)`           (AIDP native)
+    Pandas DataFrame:   `df.display()`   -> `df` as last expression (auto-render)
+    matplotlib figure:  `fig.display()`  -> `plt.show()`            (matplotlib native)
+    plotly figure:      `fig.display()`  -> `fig.show()`            (plotly native)
+    PIL Image:          `img.display()`  -> `img.show()`            (PIL native)
+    numpy / dict / etc: `obj.display()`  -> `print(obj)`            (Python native)
+  Rule: NEVER pass non-Spark objects to AIDP's display(). Use the library's own
+  display function for the type at hand.
+  NEVER add a `DataFrame.display = _display_patch` monkey-patch (toPandas-based shims are slow).
 - dbutils.fs - available via aidp_compat
 - aidp_dbutils - Navi's existing shim
 - %run magic - available on AIDP
@@ -538,6 +548,51 @@ Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
+
+SCYLLADB → AIDP METASTORE (applies when the failing cell uses Cassandra/Scylla patterns):
+The migration policy is a TEMPORARY mapping — every ScyllaDB keyspace is mirrored to the
+AIDP metastore as a schema with the same name; every Scylla table is registered as a Spark
+table with the same name. Keyspace = schema; table name preserved; reference shape
+spark.sql("…  $keyspace.$table  …").
+
+If the failure traces back to a Cassandra pattern that wasn't fully migrated, apply the
+substitutions below (preserve %scala magic if present — do NOT port to Python):
+  - REMOVE: CassandraConnector(...).withSessionDo { session => BODY } → inline BODY at top level
+  - REMOVE: any com.datastax.spark.connector.* imports; remove Cluster/Session construction
+  - session.execute("DROP TABLE $ks.$t")          → spark.sql(s"DROP TABLE IF EXISTS $ks.$t")
+  - session.execute("TRUNCATE $ks.$t")            → spark.sql(s"TRUNCATE TABLE $ks.$t")
+  - session.execute("DELETE FROM $ks.$t WHERE …") → spark.sql(s"DELETE FROM $ks.$t WHERE …")  // Delta only
+  - session.execute("UPDATE $ks.$t SET … WHERE …")→ spark.sql(s"UPDATE $ks.$t SET … WHERE …") // Delta only
+  - session.execute("INSERT INTO $ks.$t (…) VALUES (…)") → spark.sql(s"INSERT OVERWRITE $ks.$t VALUES (…)")
+  - session.execute("SELECT … FROM $ks.$t …")     → spark.sql(s"SELECT … FROM $ks.$t …").collect()
+  - SELECT … FROM system_schema.tables WHERE keyspace_name='$ks'
+                                                  → spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1))
+  - spark.read.format("org.apache.spark.sql.cassandra").options(Map("keyspace"->ks,"table"->t)).load()
+                                                  → spark.read.table(s"$ks.$t")
+  - df.write.format("org.apache.spark.sql.cassandra").options(...).save()
+                                                  → df.write.mode("overwrite").saveAsTable(s"$ks.$t")
+  - PreparedStatement / BoundStatement → strip wrapper, build SQL string for spark.sql or use DataFrame write
+  - BEGIN BATCH … APPLY BATCH → unroll to sequential spark.sql(…) calls
+  - ALLOW FILTERING → drop the clause
+  - USING TTL / USING TIMESTAMP / lightweight txn IF EXISTS on UPDATE/INSERT → call make_note (no equivalent)
+
+WRITE-MODE rule: ALL writes to a Scylla-mirrored table use .mode("overwrite") (DataFrame) or
+INSERT OVERWRITE (SQL). This is temporary — comment every write with:
+  // Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).
+  // Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.
+
+EXISTENCE GUARDS: if the failure is "Schema not found" or "Table not found" on a Scylla-
+mirrored keyspace/table, wrap the offending op with the guard:
+  val _schemas = spark.sql("SHOW SCHEMAS").collect().map(_.getString(0)).toSet
+  if (!_schemas.contains(keyspace)) { println(s"AIDP: schema '$keyspace' not in metastore — skipping"); }
+  else { /* original body */ }
+For per-table failures, additionally check SHOW TABLES IN $ks before the per-table op.
+
+After applying, the cell must have ZERO references to: cassandra, Cluster, Session,
+SimpleStatement, withSessionDo, system_schema, com.datastax. If a Scylla-related failure
+cannot be resolved with these substitutions, call make_note() with the specific blocker and
+return the cell as-is.
+
 
 CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
 The fix you write here is PERSISTED to the saved notebook forever. Apply ONLY the

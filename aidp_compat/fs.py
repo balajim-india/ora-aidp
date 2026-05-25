@@ -96,6 +96,25 @@ def _is_oci_uri(path: str) -> bool:
     return _parse_oci_uri(path) is not None
 
 
+def _is_already_exists_error(exc: BaseException) -> bool:
+    """Detect 'already exists' style errors across backends.
+
+    Python's standard `FileExistsError` is caught by `os.makedirs(exist_ok=True)`,
+    but AIDP's /Volumes FUSE mount and OCI Object Storage can raise non-standard
+    exceptions for the same condition (`VolumeFileAlreadyExistsException`,
+    OCI ServiceError code 'BucketAlreadyExists'/'ObjectAlreadyExists', etc.).
+    Used by mkdirs to stay idempotent like Databricks' dbutils.fs.mkdirs.
+    """
+    if isinstance(exc, FileExistsError):
+        return True
+    msg = str(exc).lower()
+    if "already exists" in msg or "alreadyexists" in msg:
+        return True
+    if "fileexists" in msg or "filealreadyexists" in msg:
+        return True
+    return False
+
+
 @dataclass
 class FileInfo:
     """Mirrors Databricks FileInfo."""
@@ -448,11 +467,17 @@ class AIDPFileSystemUtils:
         return True
 
     def mkdirs(self, path: str) -> bool:
-        """Create directory and parents.
+        """Create directory and parents — idempotent like Databricks' dbutils.fs.mkdirs.
 
         OCI Object Storage has no real directory concept (it's flat). Writing
         a zero-byte placeholder object ending with '/' is the conventional way
         to make 'directory' visible in object listings. Local paths use os.makedirs.
+
+        Idempotency: returns True if the target already exists. Python's
+        `os.makedirs(exist_ok=True)` swallows the standard `FileExistsError`,
+        but AIDP's /Volumes FUSE mount can raise `VolumeFileAlreadyExistsException`
+        (non-standard) when the directory exists. We pre-check + tolerate any
+        "already exists" style error so the call behaves like dbutils.fs.mkdirs.
         """
         translated = self._translate_path(path)
         parsed = _parse_oci_uri(translated)
@@ -464,10 +489,23 @@ class AIDPFileSystemUtils:
                 # Bucket-level "mkdir" — bucket already exists (assumed). No-op.
                 return True
             marker = key if key.endswith("/") else key + "/"
-            client.put_object(namespace, bucket, marker, b"")
+            try:
+                client.put_object(namespace, bucket, marker, b"")
+            except Exception as _e:
+                if not _is_already_exists_error(_e):
+                    raise
             return True
 
-        os.makedirs(translated, exist_ok=True)
+        # Local / FUSE-mounted path. Fast-path: already a directory → no-op.
+        if os.path.isdir(translated):
+            return True
+        try:
+            os.makedirs(translated, exist_ok=True)
+        except Exception as _e:
+            # FUSE-specific "already exists" errors aren't FileExistsError,
+            # so exist_ok=True doesn't swallow them. Tolerate them here.
+            if not _is_already_exists_error(_e):
+                raise
         return True
 
     def head(self, path: str, max_bytes: int = 65536) -> str:

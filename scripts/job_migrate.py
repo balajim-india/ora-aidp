@@ -146,6 +146,18 @@ class _AIDPParams:
         data[name] = value
         with open(_TV_FILE, 'w') as f:
             json.dump(data, f)
+    def getTaskValue(self, taskKey, name, default=""):
+        # Mirror of setTaskValue's flat storage: look up by name only.
+        # `taskKey` arg is accepted for API parity with Databricks /
+        # native oidlUtils but ignored (we don't shard task_values.json
+        # by source task — names are unique per-job in practice).
+        tv = self._read(_TV_FILE)
+        if name in tv:
+            return tv[name]
+        mp = self._read(_MP_FILE)
+        if name in mp:
+            return mp[name]
+        return default
     def __getattr__(self, attr):
         return getattr(self._native, attr)
 
@@ -1037,7 +1049,23 @@ Rules:
   by the migration tool via the AIDP cluster libraries API.
 - Convert %sh to subprocess.run
 - Replace aidp_dbutils imports with: from aidp_compat import dbutils, displayHTML, sql, translate_path
-- display is available natively on AIDP — do NOT import it from aidp_compat
+- display is available natively on AIDP — do NOT import it from aidp_compat.
+  CRITICAL: AIDP's native `display()` works on **Spark DataFrames ONLY**.
+  For everything else, use the library's OWN native display function:
+    * Spark DataFrame      : `df.display()`     → `display(df)`           (AIDP native)
+    * Pandas DataFrame     : `df.display()`     → `df` as last expression (pandas/IPython auto-render)
+                              or explicit form  → `print(df.to_string())`
+    * matplotlib figure    : `fig.display()`    → `plt.show()`            (matplotlib native)
+    * plotly figure        : `fig.display()`    → `fig.show()`            (plotly native)
+    * PIL Image            : `img.display()`    → `img.show()`            (PIL native)
+    * numpy array / dict   : `arr.display()`    → `print(arr)`            (Python native)
+    * Anything else        : use that library's own show/render/print method.
+  Rule: NEVER pass a non-Spark object to AIDP's `display()`. Always use the
+  library's NATIVE display function for the object type at hand.
+  NEVER monkey-patch `DataFrame.display = ...` (no `_display_patch`, no
+  `pyspark.sql.DataFrame.display = ...`, no `df.toPandas()`-backed shim).
+  Such patches force `toPandas()`-style materialization which is extremely slow
+  on chained Spark transforms and adds zero value during migration.
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
@@ -1113,8 +1141,126 @@ CRITICAL - MLFLOW:
 # --- END FUSE WORKAROUNDS ---
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%scala, %sql):
-%scala and %sql cells are handled automatically — they are preserved as-is and will NOT be sent to you for migration.
-AIDP supports Scala and SQL natively. Do NOT convert %scala or %sql cells to PySpark/Python.
+AIDP supports Scala and SQL natively. By default, %scala and %sql cells are preserved as-is
+and NOT sent for migration. Do NOT convert %scala or %sql cells to PySpark/Python.
+
+EXCEPTION — %scala cells that use the Cassandra/ScyllaDB Spark connector (any of:
+CassandraConnector, withSessionDo, session.execute, SimpleStatement,
+com.datastax.spark.connector.*, "org.apache.spark.sql.cassandra" format string,
+system_schema.tables enumeration) MUST be migrated to AIDP metastore Spark SQL while
+KEEPING THE %scala MAGIC. Do NOT port to Python. Only swap the Cassandra API for
+spark.sql / Spark DataFrame APIs. See "SCYLLADB → AIDP METASTORE MIGRATION" section
+below for exact substitutions.
+
+=== SCYLLADB → AIDP METASTORE MIGRATION (Cassandra-bearing %scala cells only) ===
+
+Assumption: every ScyllaDB keyspace is mirrored to the AIDP metastore as a schema with
+the same name; every Scylla table is registered as a Spark table with the same name.
+Reference shape:  spark.sql("…  $keyspace.$table  …") — keyspace becomes schema.
+
+THIS IS A TEMPORARY MAPPING. Mark every migrated cell with this header (immediately
+after the %scala magic line):
+
+  // Oracle tool modification: ScyllaDB → AIDP metastore (temporary).
+  //   Cassandra Cluster/Session calls removed; reads/writes now go through the
+  //   Spark catalog (keyspace = schema, table name preserved). Existence guards
+  //   added so the cell no-ops if the metastore mirror is not yet populated.
+  //   Revisit if Scylla becomes directly reachable on AIDP.
+
+REMOVE entirely:
+  import com.datastax.spark.connector.cql.CassandraConnector
+  import com.datastax.spark.connector.*                  // any cassandra-spark-connector import
+  import scala.collection.JavaConverters._               // only when used ONLY for Cassandra ResultSet conversion
+  val cluster = ...; val session = ...                   // any Cassandra cluster/session construction
+  CassandraConnector(spark.sparkContext).withSessionDo { session => BODY }
+    → inline BODY at the top level (no wrapper); reference `spark` directly
+
+REPLACE — reads:
+  session.execute(s"SELECT table_name FROM system_schema.tables WHERE keyspace_name = '$ks'")
+    .all().asScala.map(_.getString("table_name"))
+  → spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1))   // col 1 = tableName
+
+  session.execute(s"SELECT col1, col2 FROM $ks.$t WHERE …")
+  → spark.sql(s"SELECT col1, col2 FROM $ks.$t WHERE …").collect()    // or .toDF() for DataFrame chain
+
+  session.execute(simpleStatement)                       // SimpleStatement-wrapped CQL
+  → strip the SimpleStatement(...) wrapper; pass the bare query string to spark.sql(...)
+
+  spark.read.format("org.apache.spark.sql.cassandra")
+       .options(Map("keyspace" -> ks, "table" -> t)).load()
+  → spark.read.table(s"$ks.$t")
+
+REPLACE — writes (ALWAYS use mode("overwrite") — see Write-Mode rule below):
+  session.execute(s"INSERT INTO $ks.$t (col1, col2) VALUES ('a', 1)")
+  → spark.sql(s"INSERT OVERWRITE $ks.$t VALUES ('a', 1)")             // overwrite, not append
+
+  session.execute(s"UPDATE $ks.$t SET col=val WHERE pk=?", bindings)
+  → spark.sql(s"UPDATE $ks.$t SET col=val WHERE pk=…")                // Delta only; call make_note if non-Delta
+
+  session.execute(s"DELETE FROM $ks.$t WHERE …")
+  → spark.sql(s"DELETE FROM $ks.$t WHERE …")                          // Delta only; call make_note if non-Delta
+
+  df.write.format("org.apache.spark.sql.cassandra")
+        .options(Map("keyspace" -> ks, "table" -> t)).save()
+  → df.write.mode("overwrite").saveAsTable(s"$ks.$t")                 // ALWAYS overwrite — temporary mapping
+                                                                       // add Write-Mode comment (see below)
+
+REPLACE — DDL:
+  session.execute(s"DROP TABLE $ks.$t")
+  → spark.sql(s"DROP TABLE IF EXISTS $ks.$t")                         // ALWAYS add IF EXISTS
+
+  session.execute(s"TRUNCATE $ks.$t")
+  → spark.sql(s"TRUNCATE TABLE $ks.$t")
+
+  session.execute(s"CREATE TABLE $ks.$t (col1 TYPE, col2 TYPE, PRIMARY KEY (col1)) WITH …")
+  → spark.sql(s"CREATE TABLE IF NOT EXISTS $ks.$t (col1 TYPE, col2 TYPE) USING DELTA")
+    // drop CQL-specific PRIMARY KEY / clustering / WITH options; preserve column types
+
+PreparedStatement / BoundStatement:
+  val ps = session.prepare("INSERT INTO …"); session.execute(ps.bind(a, b))
+  → strip the prepare/bind dance; build the SQL string and pass to spark.sql(...)
+  Prefer DataFrame writes for bulk inserts: bind values → Row → spark.createDataFrame(...).write...
+
+Batch statements:
+  BEGIN BATCH stmt1; stmt2; … APPLY BATCH
+  → unroll: spark.sql(stmt1); spark.sql(stmt2); … (no transactional guarantee — acceptable for temporary mapping)
+
+WRITE-MODE rule (mandatory for ALL writes to a Scylla-mirrored table):
+  Always use .mode("overwrite") for DataFrame writes and INSERT OVERWRITE for SQL writes.
+  Original Cassandra default is upsert; closest temporary Spark-side equivalent that gives
+  deterministic results is overwrite. Mark every write with this exact inline comment:
+    // Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).
+    // Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.
+
+EXISTENCE GUARDS — mandatory; inject before any operation that touches $ks.*:
+  - Before SHOW TABLES IN $ks / any read on $ks.* / any DDL on $ks.*:
+      val _schemas = spark.sql("SHOW SCHEMAS").collect().map(_.getString(0)).toSet
+      if (!_schemas.contains(keyspace)) {
+        println(s"AIDP: schema '$keyspace' not in metastore — skipping cell.")
+      } else {
+        // ... migrated body ...
+      }
+  - DROP statements ALWAYS use IF EXISTS (covers single-table absence).
+  - For per-table reads/writes/updates/deletes (operating on a known table name), wrap with:
+      val _tables = spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1)).toSet
+      if (!_tables.contains(tableName)) {
+        println(s"AIDP: table $ks.$tableName not present — skipping")
+      } else {
+        // ... read/write logic ...
+      }
+
+CQL-SPECIFIC SYNTAX HANDLING:
+  - ALLOW FILTERING                              → drop the clause (Spark scans by default)
+  - USING TTL / USING TIMESTAMP                  → drop and call make_note (no Spark equivalent)
+  - IF EXISTS / IF NOT EXISTS lightweight txn    → drop and call make_note (not supported in Spark)
+  - BEGIN BATCH … APPLY BATCH                    → unroll to sequential spark.sql(…) calls
+  - Materialized views / secondary indexes / UDTs → call make_note for manual review
+
+AFTER MIGRATION: cell MUST have ZERO references to: cassandra, Cluster, Session,
+SimpleStatement, withSessionDo, system_schema, com.datastax. If any survive, call
+make_note() to flag the cell for manual review.
+
+=== END SCYLLADB → AIDP METASTORE MIGRATION ===
 
 CRITICAL - DO NOT CHANGE CUSTOMER CODE LOGIC:
 - Do NOT convert pandas to PySpark (e.g. pd.read_csv → spark.read.format('csv') is WRONG)
@@ -3628,6 +3774,159 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
 
     modified = pattern.sub(_replace, source)
 
+    # ── Cassandra/Scylla → AIDP metastore (deterministic safety net) ──
+    # Handles the most common Cassandra patterns before the cell is sent to Opus, so
+    # we get correct output even if the LLM drifts. Applied ONLY to %scala cells
+    # that actually contain Cassandra references (no-op otherwise — cheap check).
+    # This is a TEMPORARY mapping: keyspace → schema, table name preserved.
+    # Anything fancier than the patterns below falls through to Opus + CELL_MIGRATE_PROMPT
+    # rules (see SCYLLADB → AIDP METASTORE MIGRATION section).
+    _has_cassandra = bool(_re.search(
+        r'\b(CassandraConnector|withSessionDo|SimpleStatement|session\.execute|'
+        r'system_schema|com\.datastax|org\.apache\.spark\.sql\.cassandra)\b',
+        modified,
+    ))
+    if _has_cassandra:
+        _scylla_changed = False
+        # 0a. Strip Cassandra/datastax imports — connector is not available on runtime cluster.
+        _before = modified
+        modified = _re.sub(
+            r'^\s*import\s+com\.datastax\.spark\.connector\..*$\n?',
+            '// Oracle tool modification: removed cassandra-spark-connector import (AIDP metastore migration)\n',
+            modified,
+            flags=_re.MULTILINE,
+        )
+        if modified != _before:
+            _scylla_changed = True
+
+        # 0b. Strip CassandraConnector(...).withSessionDo { ... } wrapper, keeping the body.
+        # The body has already been translated to use spark.sql() by the substitutions below,
+        # so `session` is no longer referenced — the wrapper is dead weight that ALSO requires
+        # cassandra-spark-connector to be present on the runtime cluster. Strip with
+        # brace-counting (regex can't reliably handle nested braces in the body).
+        def _strip_withsession_wrapper(text):
+            """Find CassandraConnector(...).withSessionDo { session => BODY } and inline BODY.
+            Hard-bounded to MAX_ITER strips per cell so a regression in the replacement
+            string can never cause an infinite loop."""
+            MAX_ITER = 32
+            anchor = _re.compile(r'CassandraConnector\s*\([^)]*\)\s*\.withSessionDo\s*\{')
+            out = text
+            iter_count = 0
+            while iter_count < MAX_ITER:
+                iter_count += 1
+                m = anchor.search(out)
+                if not m:
+                    return out, out != text
+                start = m.start()
+                brace_open = m.end() - 1  # position of '{'
+                depth = 1
+                i = brace_open + 1
+                while i < len(out) and depth > 0:
+                    c = out[i]
+                    if c == '{':
+                        depth += 1
+                    elif c == '}':
+                        depth -= 1
+                    i += 1
+                if depth != 0:
+                    # Unmatched brace — bail out without modifying
+                    return out, out != text
+                brace_close = i - 1
+                # Detect optional arrow: "session =>" or "_ =>" at start of body
+                inner = out[brace_open+1:brace_close]
+                arrow_m = _re.match(r'\s*(?:\w+|_)\s*=>\s*', inner)
+                body_offset = arrow_m.end() if arrow_m else 0
+                body = out[brace_open+1+body_offset:brace_close].strip("\n")
+                # Replace the entire `CassandraConnector(...).withSessionDo { ... }` with
+                # a comment + the de-wrapped body. The comment must NOT contain the literal
+                # regex anchor (CassandraConnector...withSessionDo...{) — otherwise the next
+                # iteration of the outer while-loop would re-match its own replacement string
+                # and recurse forever. Use safe paraphrasing instead.
+                replacement = (
+                    "// Oracle tool modification: Cassandra session wrapper stripped "
+                    "(AIDP metastore migration -- session variable is no longer used "
+                    "after body translation).\n"
+                    + body
+                )
+                out = out[:start] + replacement + out[brace_close+1:]
+            # unreachable
+
+        _before = modified
+        modified, _w_changed = _strip_withsession_wrapper(modified)
+        if _w_changed:
+            _scylla_changed = True
+
+        # 1. session.execute("DROP TABLE …") → spark.sql with IF EXISTS
+        _before = modified
+        modified = _re.sub(
+            r'session\.execute\(\s*s?"DROP TABLE\s+([^"]+?)"\s*\)',
+            r'spark.sql(s"DROP TABLE IF EXISTS \1")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 2. session.execute("TRUNCATE …") → spark.sql("TRUNCATE TABLE …")
+        _before = modified
+        modified = _re.sub(
+            r'session\.execute\(\s*s?"TRUNCATE\s+([^"]+?)"\s*\)',
+            r'spark.sql(s"TRUNCATE TABLE \1")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 3. system_schema.tables enumeration → SHOW TABLES IN $ks (handles both
+        #    .map(_.getString("table_name")) and .map(_.getString(0)) trailing forms)
+        _before = modified
+        modified = _re.sub(
+            r"session\.execute\(\s*s?\"SELECT table_name FROM system_schema\.tables "
+            r"WHERE keyspace_name\s*=\s*'\$(\w+)'\"\s*\)"
+            r"\s*\.all\(\)\s*\.asScala"
+            r"\s*\.map\(_\.getString\((?:\"table_name\"|0)\)\)",
+            r'spark.sql(s"SHOW TABLES IN $\1").collect().map(_.getString(1))',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 4. Bulk DataFrame Cassandra read → spark.read.table
+        _before = modified
+        modified = _re.sub(
+            r'spark\.read\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
+            r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
+            r'\s*\.load\(\s*\)',
+            r'spark.read.table(s"$\1.$\2")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 5. Bulk DataFrame Cassandra write → saveAsTable with overwrite (temporary mapping)
+        _before = modified
+        modified = _re.sub(
+            r'(\b\w+)\.write\s*\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
+            r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
+            r'\s*\.save\(\s*\)',
+            r'\1.write.mode("overwrite").saveAsTable(s"$\2.$\3")  '
+            r'// Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).'
+            r' Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # If anything changed, prepend the temporary-mapping marker just below the %scala magic.
+        if _scylla_changed:
+            _marker = (
+                "// Oracle tool modification: ScyllaDB → AIDP metastore (temporary).\n"
+                "//   Cassandra Cluster/Session calls replaced with Spark catalog access\n"
+                "//   (keyspace = schema, table name preserved). Existence guards may be\n"
+                "//   needed at the call site if the metastore mirror is not yet populated.\n"
+                "//   Revisit if Scylla becomes directly reachable on AIDP."
+            )
+            _lines = modified.split("\n")
+            if _lines and _lines[0].strip().startswith("%scala"):
+                _lines.insert(1, _marker)
+            else:
+                _lines.insert(0, _marker)
+            modified = "\n".join(_lines)
+
     # Table refs → 3-part. spark.sql("...") / spark.table("...") usage in Scala
     # follows the same pattern as Python; the regex is language-agnostic.
     modified, _tbl_changed = _normalize_table_refs(modified)
@@ -4855,6 +5154,9 @@ async def process_notebook(
             log.log(f"Analysis complete: {len(cell_plans)} cell plans")
 
         # ── Step 1b: Install missing Python packages upfront ──
+        local_module_src_roots = []
+        local_mirror_root_orig = ""
+        local_mirror_root_dst = ""
         if run_all and not DIRECT_EXECUTE:
             all_imports = set()
             for plan in cell_plans:
@@ -4863,11 +5165,21 @@ async def process_notebook(
                 try:
                     from cluster_lifecycle import ensure_requirements_installed
                     job_output_path = f"{OUTPUT_BASE}/{job_name}"
-                    installed = await ensure_requirements_installed(
+                    install_result = await ensure_requirements_installed(
                         session.cluster_id, session, list(all_imports),
-                        job_output_path, timeout=600)
+                        job_output_path, timeout=600,
+                        notebook_paths=[notebook_path],
+                        migrated_base=MIGRATED_BASE)
+                    installed = install_result.get("installed", [])
+                    local_module_src_roots = install_result.get("src_roots", [])
+                    local_mirror_root_orig = install_result.get("mirror_root_orig", "")
+                    local_mirror_root_dst = install_result.get("mirror_root_dst", "")
                     if installed:
                         log.log(f"Installed {len(installed)} missing packages: {', '.join(installed)}")
+                    if local_module_src_roots:
+                        log.log(f"Local-module src roots (will be added to sys.path): {', '.join(local_module_src_roots)}")
+                    if local_mirror_root_dst:
+                        log.log(f"Local source MIRRORED: {local_mirror_root_orig} -> {local_mirror_root_dst}")
                 except Exception as e:
                     log.log(f"Package install warning: {e}")
 
@@ -4877,10 +5189,23 @@ async def process_notebook(
                 params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
                 await session.execute(params_code, timeout=30)
             notebook_dir = os.path.dirname(notebook_path)
+            # Local in-tree modules: prepend their src roots to sys.path so
+            # `import system_config` / `from modules.config import …` resolve
+            # without Opus having to add them manually each retry.
+            local_syspath_block = ""
+            if local_module_src_roots:
+                local_syspath_block = (
+                    "import sys as _sys\n"
+                    + "".join(
+                        f"if {root!r} not in _sys.path: _sys.path.insert(0, {root!r})\n"
+                        for root in local_module_src_roots
+                    )
+                )
             bootstrap = (
                 "from aidp_compat import dbutils, displayHTML, sql, translate_path, set_notebook_dir\n"
                 # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
                 + f"set_notebook_dir({notebook_dir!r})\n"
+                + local_syspath_block
                 # Spark performance configs — also prepended as the first artifact cell (see below)
                 # so they apply both during migration testing and when customers run the artifact.
                 + AIDP_SPARK_CONFIG_CELL
@@ -5027,9 +5352,25 @@ else:
             cell_plan = cell_plans[i] if i < len(cell_plans) else {}
             cell_plan_text = render_cell_plan(cell_plan) if cell_plan else ""
             accumulated_ctx = cell_context.render() if cell_context else ""
+            # Local-module mirror context — included in every cell migrate / fix
+            # so Opus only writes to the mirror copy, never the customer source.
+            mirror_ctx = ""
+            if local_mirror_root_dst:
+                mirror_ctx = (
+                    "\n=== LOCAL MODULE SOURCE MIRROR ===\n"
+                    f"Customer source tree (READ-ONLY, NEVER MODIFY): {local_mirror_root_orig}\n"
+                    f"Mirror copy (writable, ALL patches go here): {local_mirror_root_dst}\n"
+                    "Rules:\n"
+                    f"- sys.path is already configured to load local modules from {local_mirror_root_dst}.\n"
+                    "- If you need to patch a local .py file (e.g. fix a syntax error, comment out\n"
+                    "  Databricks-only code), rewrite the path so it points at the MIRROR copy.\n"
+                    f"  Example: '{local_mirror_root_orig}/modules/utils/foo.py'\n"
+                    f"       →  '{local_mirror_root_dst}/modules/utils/foo.py'\n"
+                    f"- NEVER write to any path that starts with {local_mirror_root_orig}.\n"
+                )
             # TODO: table names are same on AIDP (just default. prefix for 3-part names), full catalog not needed
             # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
-            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}"
+            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}{mirror_ctx}"
 
             # ── Check if this is a Slack/notification/external URL cell — preserve as Raw ──
             stripped_source = source.strip()
@@ -5793,7 +6134,8 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                             log.log(f"  [auto-install] Missing module '{_missing_mod}' — installing via cluster libraries API ({len(_auto_installed_modules)}/{_MAX_AUTO_INSTALLS})...")
                             _installed = await install_missing_package(
                                 session.cluster_id, session, _missing_mod,
-                                job_output_path, timeout=600)
+                                job_output_path, timeout=600,
+                                notebook_paths=[notebook_path])
                             if _installed:
                                 log.log(f"  [auto-install] {_missing_mod} installed — retrying cell")
                                 continue  # retry same attempt without incrementing
@@ -5933,6 +6275,17 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         if spark_logs:
                             fix_context += f"\n\n{spark_logs}"
                         fix_context += f"\n\nVerification issues: {issue_summary}"
+                        # Local-module mirror — Opus must patch the MIRROR, not the customer source
+                        if local_mirror_root_dst:
+                            fix_context += (
+                                "\n\n=== LOCAL MODULE SOURCE MIRROR ===\n"
+                                f"Customer source tree (READ-ONLY, NEVER MODIFY): {local_mirror_root_orig}\n"
+                                f"Mirror copy (writable, ALL patches go here): {local_mirror_root_dst}\n"
+                                f"- sys.path already loads local modules from {local_mirror_root_dst}.\n"
+                                "- If you need to patch a local .py file (syntax fix, comment out Databricks-only code),\n"
+                                f"  rewrite the path to point at the mirror, replacing the '{local_mirror_root_orig}' prefix with '{local_mirror_root_dst}'.\n"
+                                f"- NEVER write to any path that starts with {local_mirror_root_orig}.\n"
+                            )
                         # Include evaluator's fix suggestion
                         eval_fix = locals().get('eval_fix_suggestion', '')
                         if eval_fix:
@@ -6005,17 +6358,36 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         _current_cell_notes.clear()
 
             if job_should_stop:
-                # Real code error: preserve remaining cells as-is (existing
-                # behavior). Note: this path is NOT taken when task_validation_stop
-                # is set — DATA_UNAVAILABLE doesn't set job_should_stop, so the
-                # outer for-loop continues and the top-of-loop check picks up
-                # task_validation_stop to switch each remaining cell to code-only.
+                # Real code error: stop executing further cells, but still apply
+                # deterministic code-only migration (S3→OCI paths, workspace path
+                # rewrites, missing imports, regression detectors) to the remaining
+                # cells so the saved artifact is fully translated rather than half
+                # Databricks / half AIDP. Opus is NOT called on these cells —
+                # verification is impossible after a hard failure, so we keep
+                # things cheap/fast and rely on deterministic transforms only.
+                # Customer can hand-polish anything tricky after data is restored.
                 remaining = total_cells - i - 1
-                log.log(f"JOB FAILED: stopping, {remaining} cells remaining (preserved as-is)")
+                log.log(f"JOB FAILED: stopping execution, code-only migrating {remaining} remaining cells (no Opus, no execution)")
                 for j in range(i + 1, total_cells):
-                    cell_results.append({"cell": j, "status": "blocked"})
-                    # Preserve blocked cells in migrated notebook (unmigrated)
-                    migrated_cells.append(cells[j])
+                    _orig_cell = cells[j]
+                    _new_cell = dict(_orig_cell)
+                    if _orig_cell.get("cell_type") == "code":
+                        _src = "".join(_orig_cell.get("source", []))
+                        if _src.strip():
+                            try:
+                                _migrated = _apply_s3_translations(_src)
+                                _migrated = _rewrite_internal_paths(_migrated, MIGRATED_BASE, notebook_path, dep_path_map)
+                                _migrated = _fix_path_replace_idempotency(_migrated)
+                                _migrated = _detect_table_to_path_regression(_src, _migrated)
+                                _migrated = _detect_path_returning_to_identifier_regression(_src, _migrated)
+                                _migrated = _add_missing_imports(_migrated)
+                                _new_cell["source"] = [_migrated]
+                            except Exception as _e:
+                                # On any transform error, keep the original cell as-is —
+                                # safer than emitting partially-mangled code.
+                                log.log(f"  [post-fail] Cell {j}: transform error: {str(_e)[:200]} — preserving as-is")
+                    cell_results.append({"cell": j, "status": "blocked_code_only"})
+                    migrated_cells.append(_new_cell)
                 break
 
         cells_skipped = skip_markdown + skip_raw + skip_empty
@@ -6198,7 +6570,33 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             # migrated notebook is self-contained, no /Workspace/dbc dependency).
             stripped_cells = _ensure_invoke_job_helper(stripped_cells)
 
-            final_nb["cells"] = [config_cell] + stripped_cells
+            # Artifact-time sys.path cell — only added when local modules were
+            # detected. Hardcodes the absolute mirror paths so the cloned/
+            # deployed workflow can resolve `from modules.config import ...`
+            # without any external setup. Mirror lives under the migration
+            # output dir which the customer retains.
+            prepend_cells = [config_cell]
+            if local_module_src_roots:
+                syspath_src = (
+                    "# AIDP local-module sys.path — added automatically by migration tool.\n"
+                    "# Mirrors the customer's in-tree .py source so package-style imports\n"
+                    "# (e.g. `from modules.config import system_config`) resolve when this\n"
+                    "# notebook is cloned/executed.\n"
+                    "import sys as _sys\n"
+                    + "".join(
+                        f"if {root!r} not in _sys.path: _sys.path.insert(0, {root!r})\n"
+                        for root in local_module_src_roots
+                    )
+                )
+                local_syspath_cell = {
+                    "cell_type": "code",
+                    "source": [syspath_src],
+                    "outputs": [],
+                    "metadata": {},
+                    "execution_count": None,
+                }
+                prepend_cells.append(local_syspath_cell)
+            final_nb["cells"] = prepend_cells + stripped_cells
             with open(final_nb_path, 'w') as f:
                 json.dump(final_nb, f, indent=1)
 
@@ -6683,7 +7081,8 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
 
 def normalize_nb_path(path: str) -> str:
     """Normalize a notebook path to workspace-relative form.
-    Strips /Workspace/ prefix and the JOB_ROOT staging prefix if set.
+    Strips /Workspace/ prefix only — preserves the rest of the path as-is
+    (Users/..., Repos/..., Git/..., or whatever subtree the customer uses).
     Replaces spaces with underscores for the *normalized* (key) form;
     actual file lookups via download_notebook() try both space and underscore
     variants, so the source filename can have either."""
@@ -6691,11 +7090,6 @@ def normalize_nb_path(path: str) -> str:
         path = path[len("/Workspace/"):]
     if path.startswith("/"):
         path = path[1:]
-    # Strip the job's workspace root prefix (e.g. "testing/param/automation/.../migration_staging")
-    if JOB_ROOT:
-        root = JOB_ROOT.rstrip("/") + "/"
-        if path.startswith(root):
-            path = path[len(root):]
     # Normalized (canonical) form uses underscores. Lookups handle both.
     path = path.replace(" ", "_")
     return path

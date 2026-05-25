@@ -105,6 +105,18 @@ class PathTranslator:
             path = path[5:]  # Strip /dbfs (keep leading /)
             return self._translate_dbfs(path)
 
+        # Databricks root-level aliases for /dbfs/ paths.
+        # In Databricks /FileStore/x resolves to /dbfs/FileStore/x because
+        # /dbfs is mounted at root. On AIDP no such mount exists, so these
+        # bare paths must be translated to the same Volume location as the
+        # corresponding /dbfs/ path. Honors AIDP_DBFS_CATALOG/SCHEMA env vars
+        # via the shared _translate_dbfs helper (no hard-coded /default/default).
+        for _dbfs_alias in ("/FileStore/",):
+            if path.startswith(_dbfs_alias):
+                # Pass the path through unchanged — _translate_dbfs prepends
+                # the configured /Volumes/{catalog}/{schema}/dbfs root.
+                return self._translate_dbfs(path)
+
         # /Volumes/ (Unity Catalog Volumes)
         if path.startswith("/Volumes/"):
             return self._translate_volumes(path)
