@@ -16,6 +16,7 @@ Usage:
 """
 
 import anthropic
+import ast
 import asyncio
 import json
 import os
@@ -97,6 +98,83 @@ OCI_PROFILE = "NAVI"
 DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
+
+
+def build_oidlutils_bridge_snippet(output_base: str, job_name: str) -> str:
+    """Build the cluster-session bootstrap snippet that installs the
+    `_AIDPOidlWrapper` global. SHARED between job_migrate.py (per-task connect)
+    and job_migrate_from_workflow.py (startup connect) — both call this so the
+    snippet stays in sync.
+
+    The wrapper reads getParameter from two files (lookup order):
+      1. task_values.json    — written by setTaskValue (cross-task, mutable)
+      2. manifest_params.json — written by process_notebook at task start
+
+    Idempotent via `type(oidlUtils).__name__ == '_AIDPOidlWrapper'` check.
+    See tests/test_oidlutils_wrapper.py + /tmp/test_bootstrap_snippet_aidp.py.
+    """
+    tv_file = f"{output_base}/{job_name}/task_values.json"
+    mp_file = f"{output_base}/{job_name}/manifest_params.json"
+    return f"""
+import json, os
+
+_TV_FILE = {json.dumps(tv_file)}
+_MP_FILE = {json.dumps(mp_file)}
+os.makedirs(os.path.dirname(_TV_FILE), exist_ok=True)
+
+class _AIDPParams:
+    def __init__(self, native):
+        self._native = native
+    def _read(self, path):
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    return json.load(f)
+            except Exception:
+                return {{}}
+        return {{}}
+    def getParameter(self, name, default=None):
+        tv = self._read(_TV_FILE)
+        if name in tv:
+            return tv[name]
+        mp = self._read(_MP_FILE)
+        if name in mp:
+            return mp[name]
+        return default
+    def setTaskValue(self, name, value):
+        data = self._read(_TV_FILE)
+        data[name] = value
+        with open(_TV_FILE, 'w') as f:
+            json.dump(data, f)
+    def getTaskValue(self, taskKey, name, default=""):
+        # Mirror of setTaskValue's flat storage: look up by name only.
+        # `taskKey` arg is accepted for API parity with Databricks /
+        # native oidlUtils but ignored (we don't shard task_values.json
+        # by source task — names are unique per-job in practice).
+        tv = self._read(_TV_FILE)
+        if name in tv:
+            return tv[name]
+        mp = self._read(_MP_FILE)
+        if name in mp:
+            return mp[name]
+        return default
+    def __getattr__(self, attr):
+        return getattr(self._native, attr)
+
+class _AIDPOidlWrapper:
+    def __init__(self, native):
+        self._native = native
+        self.parameters = _AIDPParams(native.parameters)
+    def __getattr__(self, attr):
+        return getattr(self._native, attr)
+
+if type(oidlUtils).__name__ != '_AIDPOidlWrapper':
+    oidlUtils = _AIDPOidlWrapper(oidlUtils)
+    print('[AIDP-BRIDGE] OK (INSTALLED, tv=' + _TV_FILE + ', mp=' + _MP_FILE + ')')
+else:
+    print('[AIDP-BRIDGE] OK (ALREADY_WRAPPED)')
+"""
+
 
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
 ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); set via --only-tasks
@@ -311,7 +389,7 @@ def claude():
 # Import the prompts from agent_migrate.py
 from agent_migrate import (
     ANALYSIS_PROMPT, MIGRATION_PROMPT, FIX_PROMPT,
-    call_opus, call_fix, call_opus_with_tools,
+    call_opus, call_fix, call_opus_with_tools, attempt_data_recovery,
     read_notebook as parse_notebook, _extract_code_from_response,
     _cell_history, _current_cell_notes, register_replay_fn, _summarize_cell_code,
     set_current_task_key, set_job_manifest, set_current_task_params,
@@ -370,8 +448,14 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
     final_status = "error"
 
     for attempt in range(MAX_REPLAY_RETRIES):
+        # Write-redirect on replay too — replay re-executes a previously-
+        # migrated cell during a fixup_cell rewind. The cell may write,
+        # and the saved final_code is clean (no redirects); we MUST add
+        # redirects here so production data is never touched.
+        exec_code = _apply_write_redirects(current_code, source_op_hint=f"replay-cell-{entry.get('cell_idx', '?')}")
+        exec_code = _apply_read_redirects(exec_code)
         try:
-            result = await session.execute(current_code, timeout=14400)
+            result = await session.execute(exec_code, timeout=14400)
         except Exception as e:
             result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(e)[:200]}]}
 
@@ -412,12 +496,16 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                 f"Do not revert fixes already applied to this cell."
             )
             try:
+                _pre_fix_code = current_code
                 current_code = await call_fix(
                     current_code, _compact_output_for_llm(output) or "error",
                     [], attempt + 1,
                     extra_context=rewind_ctx, session=session, log_fn=log_fn,
                     notebook_path=entry.get("notebook_path", "")
                 )
+                current_code = _fix_path_replace_idempotency(current_code)
+                current_code = _detect_table_to_path_regression(_pre_fix_code, current_code)
+                current_code = _detect_path_returning_to_identifier_regression(_pre_fix_code, current_code)
             except Exception:
                 break
 
@@ -523,6 +611,62 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
 
 CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
 
+CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
+The migrated notebook must contain ONLY changes explicitly authorized by the rules in
+this prompt. If a cell works in Databricks, its migrated equivalent should be the same
+logic with these EXPLICIT substitutions applied — and nothing else:
+  - dbutils.* → oidlUtils.* / aidp_compat.* (API renames listed below)
+  - s3://, s3a://, dbfs:// → OCI paths via translate_path / suggest_oci_path
+  - %run / notebook.run paths → migrated-path equivalents (MIGRATED DEPENDENCY PATHS)
+  - Unsupported APIs → commented out with "# Oracle tool modification: <reason>"
+
+Do NOT add anything else, even if it would make a failing cell pass. The fix you write
+gets persisted to the saved notebook forever. Specifically FORBIDDEN:
+  - Reading os.environ.get("AIDP_PARAMS") in user code. oidlUtils.parameters.getParameter()
+    already reads AIDP_PARAMS internally. Any parallel json.loads(os.environ['AIDP_PARAMS'])
+    is forbidden.
+  - "if not X: X = json.loads(...) / os.environ.get(...)" defensive fallbacks for values
+    that came from oidlUtils.parameters.* or dbutils.widgets.*. Empty means the parameter
+    was not passed; surface that, do not paper over it.
+  - **TABLE READS STAY AS TABLE READS — UNCONDITIONAL.** spark.read.table(X),
+    spark.table(X), and spark.sql("...SELECT...FROM X") must NEVER be rewritten as
+    spark.read.parquet(...), spark.read.format(...).load(...), spark.read.load(...),
+    spark.read.csv(...), spark.read.json(...), or any other path-based read. AIDP
+    supports Unity Catalog identifiers identically to Databricks — the table read
+    IS the migration. This applies regardless of try/except wrapping, regardless
+    of whether you obtained the path from DESCRIBE FORMATTED / DESCRIBE TABLE
+    EXTENDED / describe_table tool, and regardless of whether the table appears
+    "missing" or "empty" at probe time. If a table is broken, call make_note()
+    and let the original Spark error fire — do not invent a parquet/path rescue.
+  - "if len(df.columns) == 0" defensive empty-schema checks anywhere. Trust spark.read.table().
+  - Inlining the body of a dbutils.notebook.run() / oidlUtils.notebook.run() target into
+    the calling cell. If the call fails, fix the path or arguments — never paste the
+    child notebook's cells into the parent. The dep is migrated separately; a clean
+    oidlUtils.notebook.run(<migrated_path>, ...) is the correct migration.
+  - sys.path.insert/append, !pip install, %pip install in cell code — these go in
+    cluster libraries, not in the notebook.
+  - try/except blocks that swallow errors silently or substitute defaults for code that
+    worked in Databricks.
+  - **NEVER inline-define customer writer-wrapper functions** to "fix" a NameError.
+    The wrapper-call redirect at exec-time rewrites literal db/bucket args (e.g.,
+    `createTable(df, 't', 'ujjwal_db', ...)` → `createTable(df, 't', 'oracle_ai_automation_overwrite', ...)`)
+    BEFORE the call is sent to the kernel. If the wrapper function is missing
+    (NameError), defining a fresh copy of the customer's `def createTable(...)`
+    locally in the cell is FORBIDDEN — that copy is NOT what the call site sees
+    (the cell-text redirect has already changed the arg), AND if the rewrite missed
+    something, the inline copy writes to whatever database_name was passed. The
+    forbidden names: createTable, createTableOld, createTableIntermediate,
+    createTableIntermediateOld, createTableIntermediate_append, createTableIntermediate_1,
+    createTableInSpade, createTable_oracle, saveTable, writeTable, write_to_delta,
+    process_source, drop_database, drop_table, delete_table. If any of these are
+    missing at runtime, call make_note() describing the failure and leave the cell
+    code unchanged. The dep needs to be re-loaded — that's a systemic recovery, not
+    a per-cell fix.
+
+If the documented substitutions cannot make the cell pass, call make_note() describing
+the failure and return the migrated code as-is. A failing cell with a clear note is
+better than a "passing" cell with hidden runtime scaffolding that ships to production.
+
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
 the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
@@ -530,6 +674,20 @@ must remain in the notebook. Utility cells often define helpers (functions, cons
 that downstream cells or other notebooks (via %run) depend on; silently dropping such a
 cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
 migrate a cell's logic, comment all of it out — never delete.
+
+CRITICAL — Path rewriting safety for %run / dbutils.notebook.run / oidlUtils.notebook.run:
+1. NEVER prepend the MIGRATED_BASE prefix to a path that already starts with it. If the
+   target path already begins with the migrated-base prefix (e.g.,
+   "/Workspace/.../sigmoid_ai_notebook_migration/.../notebooks/"), use it as-is. Doubled
+   prefixes like ".../notebooks/.../notebooks/..." are always wrong.
+2. When matching a `%run` token (e.g., `M90`) against the MIGRATED DEPENDENCY PATHS list,
+   match by EXACT basename equality only — never by prefix. A `%run M90` lookup must
+   NOT resolve to the entry for `M9` and append the remainder, producing
+   ".../M9.ipynb0.ipynb". If the exact name isn't in the list, leave the original `%run`
+   token untouched and call make_note describing the missing dep.
+3. Every migrated `%run` path must end in exactly one ".ipynb" suffix. Patterns like
+   ".ipynb<digit>.ipynb" (e.g., "M9.ipynb0.ipynb") or ".ipynb.ipynb" indicate a path
+   construction bug — never emit such paths.
 
 CRITICAL — AWS / boto3 / Glue dependencies have NO AWS SDK on AIDP:
 ANY AWS-specific code (boto3.client('glue'/'s3'/'secretsmanager'/'sts'/etc.), boto3.resource,
@@ -545,12 +703,75 @@ Common patterns:
 For services not listed, define a local AIDP equivalent inline using Spark catalog,
 aidp_compat, or OCI SDK — keep the function signature identical so callers don't break.
 
+CRITICAL — DESCRIBE DETAIL is Delta-only and FAILS on AIDP for non-Delta tables:
+On AIDP, `spark.sql("DESCRIBE DETAIL <tbl>")` raises "Operation not allowed: DESCRIBE
+DETAIL is only supported for Delta tables" whenever the underlying table is parquet,
+ORC, CSV, JSON, Iceberg, or any non-Delta format. Customer codebases commonly call
+DESCRIBE DETAIL on parquet tables (e.g. SaveTableUtils.createTable looks up the existing
+location before appending). Rewrite to DESCRIBE EXTENDED, which works universally on
+AIDP — BUT note the result schema differs and the downstream access must change too:
+
+  DESCRIBE DETAIL    → returns 1 Row with NAMED fields:  row['location'], row['format'], …
+  DESCRIBE EXTENDED  → returns N Rows with col_name/data_type/comment columns;
+                       Location appears as the row where col_name == 'Location'.
+
+Rewrite pattern (apply BOTH the SQL and the result-access change together):
+
+  # Before
+  info = spark.sql(f"DESCRIBE DETAIL {tbl}").collect()[0]
+  path = info['location']
+
+  # After  -- Oracle tool modification: DESCRIBE DETAIL → DESCRIBE EXTENDED (AIDP-safe)
+  rows = spark.sql(f"DESCRIBE EXTENDED {tbl}").collect()
+  path = next(r['data_type'] for r in rows if r['col_name'] == 'Location')
+
+Apply this rewrite IN-PLACE wherever you find `DESCRIBE DETAIL` — both inside helper
+function bodies (createTable, etc.) and inline at call sites. If the cell only contains
+the SQL call and the result-access is in a downstream cell, rewrite both cells in the
+same migration pass. NEVER leave `DESCRIBE DETAIL` in migrated code. Do NOT rewrite
+`DESCRIBE EXTENDED`, `DESCRIBE FORMATTED`, or `DESCRIBE` (plain) — only `DESCRIBE DETAIL`.
+
 Context:
 - aidp_compat is installed as a cluster library (just import it, no sys.path needed)
 - spark and sc are pre-initialized
 - /Workspace/ paths work as-is for local file access. ALL notebooks and files are under /Workspace/
-- OCI paths (oci://) work via BmcFilesystem with resource principal auth (cross-tenancy access OK)
+- OCI paths (oci://) work via BmcFilesystem (configured at cluster level with API key auth)
+- OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config
+  (DEFAULT profile). Canonical init pattern when migrating code that creates OCI clients:
+    import oci
+    _oci_config = oci.config.from_file("/Workspace/sachin-connection-keys/Config", "DEFAULT")
+    _oci_signer = oci.signer.Signer(
+        tenancy=_oci_config["tenancy"], user=_oci_config["user"],
+        fingerprint=_oci_config["fingerprint"],
+        private_key_file_location=_oci_config["key_file"],
+        pass_phrase=oci.config.get_config_value_or_default(_oci_config, "pass_phrase"),
+    )
+    _oci_client = oci.object_storage.ObjectStorageClient(config=_oci_config, signer=_oci_signer)
+  FORBIDDEN: oci.auth.signers.get_resource_principals_signer() — resource principal has known
+  failure modes on AIDP and MUST NEVER be used. If customer code already uses the API-key init
+  pattern (oci.config.from_file pointing under /Workspace/), PRESERVE that init code unchanged.
 - All Navi JARs are on classpath (Hudi, Spade, FeatureLibrary, UPI, SMS Parser, Decrypt UDF)
+
+CRITICAL — NEVER use direct JVM Hadoop FileSystem calls in migrated notebooks:
+The following patterns FAIL in customer's scheduled workflow runs and MUST NOT appear in any
+migrated cell:
+  spark._jvm.org.apache.hadoop.fs.FileSystem.get(uri, conf)
+  spark.sparkContext._jsc.hadoopConfiguration()  # when used to construct an FS object
+  jvm.org.apache.hadoop.fs.Path(...) + jvm.org.apache.hadoop.fs.FileSystem.get(...)
+  fs.open(p) / fs.exists(p) / fs.listStatus(p) / fs.delete(p) / fs.rename(p) — when `fs` came
+    from the direct jvm.org.apache.hadoop.fs.FileSystem.get(...) call above
+These work during exploratory tool execution but break in workflow because the BmcFilesystem
+JVM class isn't initialized the same way at scheduled-job execution time. Use these instead:
+  - Spark APIs for tabular data: spark.read.parquet("oci://...") / df.write.parquet("oci://...")
+    These ARE safe — Spark wires BmcFilesystem internally for SQL/DataFrame ops.
+  - OCI Python SDK for non-Spark I/O (read a JSON config, list bucket contents, copy objects):
+    Use the API key init pattern above + oci.object_storage.ObjectStorageClient methods like
+    .get_object(...), .list_objects(...), .put_object(...). These work in both interactive
+    and scheduled execution.
+If you migrate boto3/S3 code to OCI, use the OCI Python SDK — NEVER substitute with direct
+jvm Hadoop FS calls (that's the trap Opus fell into in past runs). If existing customer code
+already uses jvm Hadoop FS for non-Spark I/O, REPLACE it with OCI Python SDK + API key (it
+worked interactively in Databricks but won't work in AIDP workflow).
 
 CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebook.run):
 - %run is supported on AIDP — keep %run cells as-is, do NOT convert to dbutils.notebook.run().
@@ -578,9 +799,12 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   SQL: -- line comments
   Commented-out s3:// paths, boto3 imports, dbutils calls are dead code from previous migrations.
   Only migrate ACTIVE (uncommented) code. This saves significant time and money.
-- If a notebook path is NOT in the migrated dependency list, do NOT call it.
-  Instead, use read_notebook_source tool to check what that notebook does,
-  and inline the relevant logic or raise an error explaining the dependency is missing.
+- If a notebook path is NOT in the migrated dependency list, do NOT call it AND do NOT
+  inline its body. Use read_notebook_source to check what the notebook does, then either
+  (a) leave the original notebook.run() / %run call commented out and call make_note()
+  so the dependency can be migrated and the call restored later, or (b) raise an error
+  explaining the dependency is missing. Inlining the child's cells into the parent is
+  forbidden — it produces an opaque migrated notebook and divergent execution semantics.
 - NEVER convert %run to dbutils.notebook.run() or oidlUtils.notebook.run(). Keep %run as %run.
 - AIDP does not support spaces in paths. Replace spaces with underscores in ALL /Workspace/ paths
   in the code — %run paths, file open() paths, string literals referencing /Workspace/ directories, etc.
@@ -612,6 +836,40 @@ Two scenarios:
    path = translate_path(raw)
    AND call make_note("dbfs_path_from_config: path from DB — verify translation at runtime")
 
+CRITICAL — Path-prefix replacements MUST be idempotent:
+NEVER write an unconditional .replace() to translate a path prefix. .replace() runs
+on every call and on every occurrence — if the same value is fed in twice (e.g. in a
+loop, or because the variable was already translated upstream), or if the prefix
+appears inside an already-translated path, the result is mangled.
+
+API REMINDER (don't confuse .startswith with .replace):
+  str.startswith(prefix) -> bool          # ONLY tests; does NOT modify the string
+  str.replace(old, new)  -> str           # returns a NEW string with all occurrences swapped
+You CANNOT do `s = s.startswith("/dbfs/", "/Volumes/...")` — that passes the second
+arg as the `start` index (must be an int) and the call returns a bool. ALWAYS use
+.startswith inside an `if` guard, then explicitly build the new string.
+
+FORBIDDEN patterns (all produce wrong / mangled output):
+  path = path.replace('/dbfs/', '/Volumes/default/default/dbfs/')        # non-idempotent
+  path = path.replace('dbfs:/', '/Volumes/default/default/dbfs/')        # non-idempotent
+  path = path.replace('s3://bucket', 'oci://oci-bucket@namespace')       # non-idempotent
+  path = path.startswith('/dbfs/', '/Volumes/default/default/dbfs/')     # TypeError — wrong API
+
+CORRECT — use one of these forms:
+
+  # Option A — startswith guard, then build the new path explicitly:
+  if path.startswith('/dbfs/'):
+      path = '/Volumes/default/default/dbfs/' + path[len('/dbfs/'):]
+
+  # Option B (PREFERRED) — translate_path() from aidp_compat. It is idempotent:
+  # calling translate_path() on an already-translated path is a no-op. Handles
+  # /dbfs/, dbfs:/, /mnt/, s3://, s3a://, /Volumes/, oci:// uniformly.
+  from aidp_compat import translate_path
+  path = translate_path(path)
+
+Same rule for /mnt/, s3://, s3a://, /Workspace/ prefix substitutions: never use
+unconditional .replace() — always guard with .startswith() or delegate to translate_path().
+
 CRITICAL - TABLE READINESS (cell_plan changes_needed: MISSING or EMPTY SCHEMA):
 If the cell_plan flags a table as MISSING or EMPTY_SCHEMA, the cell WILL fail at runtime.
 DO NOT attempt to fix this in code — it requires data infra action.
@@ -626,8 +884,12 @@ not synced from source catalog. Requires infra investigation.
 Action: call make_note("TABLE_BLOCKED: <table_name> is MISSING/EMPTY_SCHEMA — cannot
 proceed until registered in AIDP catalog"). If ALL table refs in the cell are blocked, raise:
   RuntimeError("AIDP: Table <name> not available — add to tables_to_migrate.csv and re-run")
-If SOME table refs are available, migrate the code normally but wrap the blocked table access
-in a try/except with a clear error message so the notebook can be re-run after data sync.
+If SOME table refs are available, migrate the rest of the code normally. For the blocked
+table access itself: leave the spark.read.table() / spark.sql() call as-is (do NOT wrap
+it in try/except, do NOT add DESCRIBE TABLE EXTENDED probes, do NOT add spark.read.parquet
+location fallbacks, do NOT add "if len(df.columns) == 0" checks). At the top of the cell,
+add make_note() identifying the blocked table. The cell will fail at runtime with the
+original Spark error, which is the correct signal that data infra action is required.
 
 CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - OCI bucket/namespace resolution ONLY applies when the code contains s3://, s3a://, or oci:// paths.
@@ -658,29 +920,87 @@ CRITICAL - OCI STORAGE PATH RULES (only for s3://, s3a://, oci:// paths):
 - CROSS-TENANCY ACCESS: In AIDP, cross-tenancy OCI buckets require a registered table (real or dummy)
   for access. Direct spark.read from oci://bucket@namespace/... will fail with BucketNotFound even if
   the bucket exists. Therefore:
-  1. AWS GLUE / boto3 TABLE LOOKUPS: Functions like get_glue_table_s3_location(database, table) that
-     depend on boto3.client('glue') will NOT work on AIDP (no AWS SDK). All Glue tables are migrated
-     to the AIDP Hive metastore — they can be referenced by the same {database}.{table} name, with
-     their storage location resolvable via the Spark catalog. Replace such helpers IN-PLACE (in the
-     SAME notebook) with an AIDP-native equivalent — DO NOT comment out as "unused". Utility notebooks
-     define functions that parent notebooks call via %run; "unused-in-this-notebook" is NEVER a safe
-     assumption. Example replacement:
+  1. AIDP LOCATION EXTRACTION (for code that returns a LOCATION STRING — NOT for data reads).
 
-       # Oracle tool modification: replaced AWS Glue lookup with AIDP metastore equivalent.
-       # All Glue tables are available on AIDP metastore — refer by database and table name.
-       def get_glue_table_s3_location(database_name, table_name):
-           # OCI/AIDP replacement for boto3 Glue lookup. Returns OCI table location
-           # via DESCRIBE FORMATTED on the registered AIDP metastore table.
-           try:
-               df = spark.sql(f"DESCRIBE FORMATTED {database_name}.{table_name}")
-               location = df.filter(df.col_name == "Location").select("data_type").collect()[0][0]
-               location = location.replace("-__PLACEHOLDER__", "")
-               return location
-           except Exception as error:
-               raise error
+     SCOPE — exactly TWO kinds of sites get touched. Anything else stays byte-identical.
 
-     Comment out (do not delete) the original boto3 imports and Glue client setup with
-     "# Oracle tool modification: AWS SDK not available on AIDP".
+     A) FUNCTION DEFINITION SITES — where a helper is `def`-ed:
+            def get_glue_table_s3_location(database, table):
+                <body that calls boto3 Glue / does inline DESCRIBE FORMATTED / etc.>
+        ACTION: replace ONLY the function body with the canonical AIDP snippet
+        below. KEEP the function name, signature, and parameter names IDENTICAL.
+        The function STILL RETURNS A PATH STRING — just derived from AIDP
+        DESCRIBE FORMATTED instead of AWS Glue.
+
+     B) INLINE EXTRACTION BLOCKS — where DESCRIBE FORMATTED is written out in
+        the cell, no helper function:
+            df = spark.sql("DESCRIBE FORMATTED ...")
+            loc = df.filter(...).collect()[0][0]
+        ACTION: replace those extraction lines with the canonical snippet.
+
+     ABSOLUTELY FORBIDDEN — these are the over-migration mistakes we are
+     correcting:
+
+       - REWRITING A CALL SITE. A line like
+             bfrd_table_path = get_glue_table_s3_location('credit_underwriting', 'bau_flows_response_data')
+         MUST STAY IDENTICAL. NEVER comment it out and replace with
+             bfrd_table_path = "credit_underwriting.bau_flows_response_data"
+         or any other hardcoded catalog identifier. The call expression is
+         correct as-is — the FUNCTION's body is what gets fixed (case A above),
+         not the call.
+
+       - HARDCODING A 3-PART CATALOG NAME ("db.schema.table") as the VALUE of a
+         *_path / *_location / *_uri / *_s3_location variable. These variables
+         hold PATH STRINGS; downstream code like
+             spark.read.parquet(f'{bfrd_table_path}/load_date=...')
+         depends on them being paths. Hardcoding a catalog identifier corrupts
+         every downstream consumer silently.
+
+       - "BECAUSE AIDP READS FROM CATALOG, REPLACE THE CALL WITH A CATALOG
+         REFERENCE." This reasoning is WRONG. AIDP returns the catalog table's
+         LOCATION via DESCRIBE FORMATTED, which IS A PATH STRING. The function's
+         return-contract is unchanged; only its implementation moves to
+         DESCRIBE FORMATTED.
+
+     WHEN THE FUNCTION DEFINITION IS NOT IN THIS CELL (only call sites are
+     visible): LEAVE THE CALL SITES UNCHANGED. The function is defined in a
+     %run-ed dep or imported module; that definition gets migrated when the
+     dep is processed. You are NOT allowed to rewrite a call site to compensate
+     for what the dep migration may or may not have done.
+
+     WHEN A HELPER FUNCTION IS CALLED BUT NEITHER DEFINED LOCALLY NOR PROVIDED
+     BY A KNOWN DEP: insert a canonical inline DEFINITION at the top of THIS
+     cell (using the snippet below), with the SAME name and signature the call
+     expects. The call site itself still stays unchanged.
+
+     Canonical AIDP location-extraction snippet (the body of the function
+     definition, or the replacement for an inline extraction block; argument
+     names adjusted to match the surrounding signature):
+
+       # Oracle tool modification: AIDP location extraction (DESCRIBE FORMATTED on AIDP metastore)
+       rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()
+       location = next(
+           (r[1].strip() for r in rows if r[0].strip().lower() == "location"),
+           None,
+       )
+       if not location:
+           raise ValueError(f"Location not found for {database}.{table}")
+       return location
+
+     Snippet rules:
+       - BACKTICKS around `{db}`.`{tbl}` for reserved-word safety.
+       - POSITIONAL row[0] / row[1] access — AIDP's DESCRIBE FORMATTED column
+         names differ slightly from Databricks; positional access is robust.
+       - CASE-INSENSITIVE match (r[0].strip().lower() == "location") — AIDP
+         row labels vary in case.
+
+     Comment out (do not delete) the original boto3 imports and Glue client
+     setup with "# Oracle tool modification: AWS SDK not available on AIDP".
+
+     THIS PATTERN IS ONLY FOR PATH-STRING-RETURNING CODE. It is FORBIDDEN to
+     apply this pattern to spark.read.table() / spark.table() /
+     spark.sql("...FROM...") data reads — those stay as table reads (see the
+     unconditional rule above).
   2. If search_catalog says a table does not exist, do NOT explore OCI paths for that data — direct
      bucket access will fail anyway. Use make_note to record the missing table and keep original code.
   3. Never hardcode oci:// paths as a replacement for table-based data access.
@@ -729,7 +1049,23 @@ Rules:
   by the migration tool via the AIDP cluster libraries API.
 - Convert %sh to subprocess.run
 - Replace aidp_dbutils imports with: from aidp_compat import dbutils, displayHTML, sql, translate_path
-- display is available natively on AIDP — do NOT import it from aidp_compat
+- display is available natively on AIDP — do NOT import it from aidp_compat.
+  CRITICAL: AIDP's native `display()` works on **Spark DataFrames ONLY**.
+  For everything else, use the library's OWN native display function:
+    * Spark DataFrame      : `df.display()`     → `display(df)`           (AIDP native)
+    * Pandas DataFrame     : `df.display()`     → `df` as last expression (pandas/IPython auto-render)
+                              or explicit form  → `print(df.to_string())`
+    * matplotlib figure    : `fig.display()`    → `plt.show()`            (matplotlib native)
+    * plotly figure        : `fig.display()`    → `fig.show()`            (plotly native)
+    * PIL Image            : `img.display()`    → `img.show()`            (PIL native)
+    * numpy array / dict   : `arr.display()`    → `print(arr)`            (Python native)
+    * Anything else        : use that library's own show/render/print method.
+  Rule: NEVER pass a non-Spark object to AIDP's `display()`. Always use the
+  library's NATIVE display function for the object type at hand.
+  NEVER monkey-patch `DataFrame.display = ...` (no `_display_patch`, no
+  `pyspark.sql.DataFrame.display = ...`, no `df.toPandas()`-backed shim).
+  Such patches force `toPandas()`-style materialization which is extremely slow
+  on chained Spark transforms and adds zero value during migration.
 - Comment out spark.databricks.* configs
 - Keep logic identical, only change Databricks-specific APIs
 
@@ -805,8 +1141,126 @@ CRITICAL - MLFLOW:
 # --- END FUSE WORKAROUNDS ---
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%scala, %sql):
-%scala and %sql cells are handled automatically — they are preserved as-is and will NOT be sent to you for migration.
-AIDP supports Scala and SQL natively. Do NOT convert %scala or %sql cells to PySpark/Python.
+AIDP supports Scala and SQL natively. By default, %scala and %sql cells are preserved as-is
+and NOT sent for migration. Do NOT convert %scala or %sql cells to PySpark/Python.
+
+EXCEPTION — %scala cells that use the Cassandra/ScyllaDB Spark connector (any of:
+CassandraConnector, withSessionDo, session.execute, SimpleStatement,
+com.datastax.spark.connector.*, "org.apache.spark.sql.cassandra" format string,
+system_schema.tables enumeration) MUST be migrated to AIDP metastore Spark SQL while
+KEEPING THE %scala MAGIC. Do NOT port to Python. Only swap the Cassandra API for
+spark.sql / Spark DataFrame APIs. See "SCYLLADB → AIDP METASTORE MIGRATION" section
+below for exact substitutions.
+
+=== SCYLLADB → AIDP METASTORE MIGRATION (Cassandra-bearing %scala cells only) ===
+
+Assumption: every ScyllaDB keyspace is mirrored to the AIDP metastore as a schema with
+the same name; every Scylla table is registered as a Spark table with the same name.
+Reference shape:  spark.sql("…  $keyspace.$table  …") — keyspace becomes schema.
+
+THIS IS A TEMPORARY MAPPING. Mark every migrated cell with this header (immediately
+after the %scala magic line):
+
+  // Oracle tool modification: ScyllaDB → AIDP metastore (temporary).
+  //   Cassandra Cluster/Session calls removed; reads/writes now go through the
+  //   Spark catalog (keyspace = schema, table name preserved). Existence guards
+  //   added so the cell no-ops if the metastore mirror is not yet populated.
+  //   Revisit if Scylla becomes directly reachable on AIDP.
+
+REMOVE entirely:
+  import com.datastax.spark.connector.cql.CassandraConnector
+  import com.datastax.spark.connector.*                  // any cassandra-spark-connector import
+  import scala.collection.JavaConverters._               // only when used ONLY for Cassandra ResultSet conversion
+  val cluster = ...; val session = ...                   // any Cassandra cluster/session construction
+  CassandraConnector(spark.sparkContext).withSessionDo { session => BODY }
+    → inline BODY at the top level (no wrapper); reference `spark` directly
+
+REPLACE — reads:
+  session.execute(s"SELECT table_name FROM system_schema.tables WHERE keyspace_name = '$ks'")
+    .all().asScala.map(_.getString("table_name"))
+  → spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1))   // col 1 = tableName
+
+  session.execute(s"SELECT col1, col2 FROM $ks.$t WHERE …")
+  → spark.sql(s"SELECT col1, col2 FROM $ks.$t WHERE …").collect()    // or .toDF() for DataFrame chain
+
+  session.execute(simpleStatement)                       // SimpleStatement-wrapped CQL
+  → strip the SimpleStatement(...) wrapper; pass the bare query string to spark.sql(...)
+
+  spark.read.format("org.apache.spark.sql.cassandra")
+       .options(Map("keyspace" -> ks, "table" -> t)).load()
+  → spark.read.table(s"$ks.$t")
+
+REPLACE — writes (ALWAYS use mode("overwrite") — see Write-Mode rule below):
+  session.execute(s"INSERT INTO $ks.$t (col1, col2) VALUES ('a', 1)")
+  → spark.sql(s"INSERT OVERWRITE $ks.$t VALUES ('a', 1)")             // overwrite, not append
+
+  session.execute(s"UPDATE $ks.$t SET col=val WHERE pk=?", bindings)
+  → spark.sql(s"UPDATE $ks.$t SET col=val WHERE pk=…")                // Delta only; call make_note if non-Delta
+
+  session.execute(s"DELETE FROM $ks.$t WHERE …")
+  → spark.sql(s"DELETE FROM $ks.$t WHERE …")                          // Delta only; call make_note if non-Delta
+
+  df.write.format("org.apache.spark.sql.cassandra")
+        .options(Map("keyspace" -> ks, "table" -> t)).save()
+  → df.write.mode("overwrite").saveAsTable(s"$ks.$t")                 // ALWAYS overwrite — temporary mapping
+                                                                       // add Write-Mode comment (see below)
+
+REPLACE — DDL:
+  session.execute(s"DROP TABLE $ks.$t")
+  → spark.sql(s"DROP TABLE IF EXISTS $ks.$t")                         // ALWAYS add IF EXISTS
+
+  session.execute(s"TRUNCATE $ks.$t")
+  → spark.sql(s"TRUNCATE TABLE $ks.$t")
+
+  session.execute(s"CREATE TABLE $ks.$t (col1 TYPE, col2 TYPE, PRIMARY KEY (col1)) WITH …")
+  → spark.sql(s"CREATE TABLE IF NOT EXISTS $ks.$t (col1 TYPE, col2 TYPE) USING DELTA")
+    // drop CQL-specific PRIMARY KEY / clustering / WITH options; preserve column types
+
+PreparedStatement / BoundStatement:
+  val ps = session.prepare("INSERT INTO …"); session.execute(ps.bind(a, b))
+  → strip the prepare/bind dance; build the SQL string and pass to spark.sql(...)
+  Prefer DataFrame writes for bulk inserts: bind values → Row → spark.createDataFrame(...).write...
+
+Batch statements:
+  BEGIN BATCH stmt1; stmt2; … APPLY BATCH
+  → unroll: spark.sql(stmt1); spark.sql(stmt2); … (no transactional guarantee — acceptable for temporary mapping)
+
+WRITE-MODE rule (mandatory for ALL writes to a Scylla-mirrored table):
+  Always use .mode("overwrite") for DataFrame writes and INSERT OVERWRITE for SQL writes.
+  Original Cassandra default is upsert; closest temporary Spark-side equivalent that gives
+  deterministic results is overwrite. Mark every write with this exact inline comment:
+    // Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).
+    // Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.
+
+EXISTENCE GUARDS — mandatory; inject before any operation that touches $ks.*:
+  - Before SHOW TABLES IN $ks / any read on $ks.* / any DDL on $ks.*:
+      val _schemas = spark.sql("SHOW SCHEMAS").collect().map(_.getString(0)).toSet
+      if (!_schemas.contains(keyspace)) {
+        println(s"AIDP: schema '$keyspace' not in metastore — skipping cell.")
+      } else {
+        // ... migrated body ...
+      }
+  - DROP statements ALWAYS use IF EXISTS (covers single-table absence).
+  - For per-table reads/writes/updates/deletes (operating on a known table name), wrap with:
+      val _tables = spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1)).toSet
+      if (!_tables.contains(tableName)) {
+        println(s"AIDP: table $ks.$tableName not present — skipping")
+      } else {
+        // ... read/write logic ...
+      }
+
+CQL-SPECIFIC SYNTAX HANDLING:
+  - ALLOW FILTERING                              → drop the clause (Spark scans by default)
+  - USING TTL / USING TIMESTAMP                  → drop and call make_note (no Spark equivalent)
+  - IF EXISTS / IF NOT EXISTS lightweight txn    → drop and call make_note (not supported in Spark)
+  - BEGIN BATCH … APPLY BATCH                    → unroll to sequential spark.sql(…) calls
+  - Materialized views / secondary indexes / UDTs → call make_note for manual review
+
+AFTER MIGRATION: cell MUST have ZERO references to: cassandra, Cluster, Session,
+SimpleStatement, withSessionDo, system_schema, com.datastax. If any survive, call
+make_note() to flag the cell for manual review.
+
+=== END SCYLLADB → AIDP METASTORE MIGRATION ===
 
 CRITICAL - DO NOT CHANGE CUSTOMER CODE LOGIC:
 - Do NOT convert pandas to PySpark (e.g. pd.read_csv → spark.read.format('csv') is WRONG)
@@ -1001,6 +1455,1071 @@ for _k, _v in [
         pass  # static config — set at cluster level
 """
 
+# Marker substring identifying the AIDP config cell that process_notebook()
+# prepends to every saved notebook ([config_cell] + stripped_cells). Used by
+# _inline_child_notebook() to skip the config cell when re-loading a previously
+# migrated dep notebook from disk — without this skip, child_cells would include
+# the config cell and the save-back's `code_idx - config_offset` index math
+# would shift every real cell by one (duplicating the config cell at position 1
+# and dropping the last cell's migration).
+_CONFIG_MARKER = "# AIDP performance configuration"
+
+# ── Data-recovery override block markers ─────────────────────────────
+#
+# When a cell fails with an empty-data signature (e.g. IndexError after a
+# .collect()[0] on a date-filtered query), the migration tool attempts a
+# one-shot "data recovery": query the upstream table for actual available
+# dates and prepend an override block to the EXEC code that redefines the
+# date variables. The cell then runs with the overrides; on success, the
+# cell is tagged OK_DATA_SUBSTITUTED. The override block is BRACKETED by
+# these markers so it can be reliably stripped before the migrated cell is
+# saved to disk — the saved notebook must contain the customer's ORIGINAL
+# date filter, not our test-only substitution.
+_DATA_RECOVERY_BEGIN = "# === AIDP_DATA_RECOVERY_OVERRIDE_BEGIN (test-only — not saved) ==="
+_DATA_RECOVERY_END   = "# === AIDP_DATA_RECOVERY_OVERRIDE_END ==="
+
+# Regex that matches the whole override block including surrounding newlines.
+# Strict: requires both markers; if END is missing, leaves source untouched
+# (fail-safe — never accidentally strip user code).
+_DATA_RECOVERY_BLOCK_RE = re.compile(
+    rf"(?:^|\n){re.escape(_DATA_RECOVERY_BEGIN)}\n.*?\n{re.escape(_DATA_RECOVERY_END)}(?:\n|$)",
+    re.DOTALL,
+)
+
+
+def _strip_data_recovery_block(source: str) -> str:
+    """Remove any AIDP_DATA_RECOVERY_OVERRIDE block from source.
+
+    Used before persisting a migrated cell to disk so the override (which
+    exists only to make migration-time execution succeed) does NOT end up in
+    the customer's saved notebook. Safe to call on sources that don't have
+    the block — it's a no-op in that case. Fail-safe: requires both markers
+    to strip; an orphan BEGIN with no END is left intact (rather than
+    swallowing the rest of the cell).
+    """
+    if not source or _DATA_RECOVERY_BEGIN not in source:
+        return source
+    return _DATA_RECOVERY_BLOCK_RE.sub("\n", source).lstrip("\n")
+
+
+# ── Empty-data failure classifier ────────────────────────────────────
+#
+# A cell that does `result = spark.sql(...).filter(...).collect()[0]` and
+# whose filter returns 0 rows will raise `IndexError: list index out of
+# range` at the indexed-access line. This is NOT a code error; the code is
+# correct, the data is missing. We classify these failures distinctly so
+# the fix loop can attempt a data-recovery substitution (different dates)
+# instead of burning Opus retries trying to "fix" the unfixable.
+_EMPTY_DATA_OUTPUT_PATTERNS = (
+    "IndexError: list index out of range",
+    "IllegalArgumentException: requirement failed: Required input is empty",
+    "AnalysisException: Path does not exist",
+    "PartitionNotFoundException",
+)
+_INDEXED_ACCESS_RE = re.compile(
+    r"\.(?:collect\(\)\s*\[\s*\d+\s*\]|first\(\)|head\(\s*\d*\s*\))"
+)
+
+
+def _is_empty_data_failure(output: str, exec_code: str) -> bool:
+    """Classify a cell failure as 'empty data' (not 'code error').
+
+    Returns True when one of the following is observed:
+      - `IndexError: list index out of range` appears in the output AND the
+        executed source contains an indexed-access pattern after a query
+        (.collect()[0], .first(), .head()).
+      - The output contains a direct empty-result/partition-missing
+        exception signature.
+
+    Conservative: a cell with NO indexed access that raises IndexError is
+    likely a real bug (not a data issue) — don't classify as empty-data.
+    """
+    if not output:
+        return False
+    out = output[:6000]  # bound scan
+    # Direct empty-result exceptions
+    for pat in _EMPTY_DATA_OUTPUT_PATTERNS[1:]:
+        if pat in out:
+            return True
+    # IndexError requires the indexed-access pattern in the cell
+    if "IndexError: list index out of range" in out:
+        if exec_code and _INDEXED_ACCESS_RE.search(exec_code):
+            return True
+    return False
+
+
+# ── Write-cell heuristic ─────────────────────────────────────────────
+#
+# Data-recovery substitution is only safe for READ_ONLY cells. A cell that
+# WRITES (saveAsTable, .write.*, INSERT, DROP, etc.) with substituted dates
+# would write to actual destinations with the wrong dates. Conservative:
+# any write-like signature → not a candidate for data recovery.
+_WRITE_OP_RE = re.compile(
+    r"\.\s*write\s*\.|"
+    r"\.saveAsTable\s*\(|"
+    r"\.insertInto\s*\(|"
+    r"\.writeTo\s*\(|"
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?TABLE|"
+    r"DROP\s+TABLE|"
+    r"DELETE\s+FROM|"
+    r"INSERT\s+(?:INTO|OVERWRITE)|"
+    r"TRUNCATE\s+TABLE|"
+    r"\bput_object\s*\(|"
+    r"\bdelete_object\s*\(|"
+    r"os\.remove\s*\(|"
+    r"shutil\.rmtree\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _is_write_cell(source: str) -> bool:
+    """Heuristic: does this cell perform any write/destructive operation?
+
+    Returns True if any write/DDL/destructive signature is found in the
+    cell's active (uncommented) source. Conservative — better to skip
+    data-recovery for a borderline cell than to write with substituted
+    dates to a real destination.
+    """
+    if not source:
+        return False
+    active = _active_lines(source)
+    return bool(_WRITE_OP_RE.search(active))
+
+
+# ── Write-redirect (tool-only): never touch production data ───────────
+#
+# During migration tool execution, every write/INSERT/UPDATE/DELETE/MERGE/
+# CREATE/DROP/TRUNCATE on a real OCI path or catalog table is redirected to
+# a TOOL-OWNED destination so customer production data is never touched.
+# The SAVED notebook keeps the customer's original paths/tables intact;
+# only the cluster-executed code (`exec_code`) is rewritten.
+#
+# Redirect targets:
+#   • Tables: default.oracle_ai_automation_overwrite.<db>_<tbl>
+#             where <db>_<tbl> comes from canonicalizing the customer's
+#             identifier (1-/2-/3-part → 3-tuple → schema_table). Catalog
+#             is dropped because AIDP only uses "default" anyway.
+#   • Paths:  oci://oracle_ai_automation@bmhoofc0wv5e/<orig-suffix>
+#             where <orig-suffix> is everything after `bucket@ns/` in the
+#             original — preserves file/folder structure for predictability.
+#
+# Read semantics (Option A — data isolation):
+#   • A read of `T` consults the redirect map. If a prior cell in this job
+#     wrote to `T`, the read substitutes to `T'` (the redirect target).
+#   • If `T` was NEVER written by the tool in this job, the read is left
+#     as-is (reads customer's production — non-destructive).
+#   • Net effect: tool never WRITES to production. Reads of "not-yet-
+#     redirected" targets go to production. Downstream cells that depend
+#     on the appended/inserted data see only what the tool itself wrote
+#     (not the union with prior production data). Customer accepts this
+#     because at customer-runtime the original code reads/writes production
+#     as intended.
+#
+# Scope:
+#   • Map is module-level and persists across tasks within the same job.
+#     Reset between jobs via `clear_write_redirect_map()`.
+#   • Skip `/Volumes/...`, `/Workspace/...` (AIDP-local FUSE; not OCI).
+#   • Skip targets already in the tool namespace (idempotency on retries).
+
+_REDIRECT_TABLE_PREFIX  = "default.oracle_ai_automation_overwrite"
+_REDIRECT_BUCKET        = "oracle_ai_automation"
+_REDIRECT_NAMESPACE     = "bmhoofc0wv5e"   # AIDP workspace namespace
+
+# Module-level state. Reset via clear_write_redirect_map() between jobs.
+# Two maps keyed by canonical form; the redirect-substitution functions
+# normalize incoming identifiers to the canonical form before lookup so
+# 2-part and 3-part references to the same logical table hit the same
+# entry.
+_write_redirect_table_map: Dict[Tuple[str, str, str], str] = {}
+_write_redirect_path_map:  Dict[str, str] = {}
+_write_redirect_log: List[Dict] = []         # per-entry audit for migration_report
+_write_redirect_collisions: List[Dict] = []  # entries flagged for review
+
+
+def clear_write_redirect_map() -> None:
+    """Reset the job-wide write-redirect state. Call at the start of each
+    new job migration. (Within a single job, the map persists across tasks
+    so cross-task reads of tool-written tables resolve to the redirected
+    target.)"""
+    _write_redirect_table_map.clear()
+    _write_redirect_path_map.clear()
+    _write_redirect_log.clear()
+    _write_redirect_collisions.clear()
+
+
+def _strip_backticks(s: str) -> str:
+    """Strip backticks and whitespace from a SQL-quoted identifier part."""
+    return s.strip().strip("`").strip()
+
+
+def _canonicalize_table_id(raw: str) -> Optional[Tuple[str, str, str]]:
+    """Normalize a 1/2/3-part table identifier to (catalog, db, tbl).
+
+      "tbl"             → ("default", "default", "tbl")
+      "db.tbl"          → ("default", "db",      "tbl")
+      "catalog.db.tbl"  → ("catalog", "db",      "tbl")
+
+    Handles backtick-quoted identifiers. Returns None if the identifier is
+    malformed (>3 parts, empty parts after stripping) so callers can skip.
+    """
+    if not raw or not raw.strip():
+        return None
+    parts = [_strip_backticks(p) for p in raw.split(".")]
+    if any(not p for p in parts):
+        return None
+    if len(parts) == 1:
+        return ("default", "default", parts[0])
+    if len(parts) == 2:
+        return ("default", parts[0], parts[1])
+    if len(parts) == 3:
+        return (parts[0], parts[1], parts[2])
+    return None
+
+
+def _redirect_target_for_table(canonical: Tuple[str, str, str]) -> str:
+    """Build the redirected 3-part table name for a canonical identifier.
+    Format: default.oracle_ai_automation_overwrite.<db>_<tbl>.
+    Catalog from the canonical tuple is intentionally dropped because AIDP
+    uses 'default' uniformly."""
+    _, db, tbl = canonical
+    return f"{_REDIRECT_TABLE_PREFIX}.{db}_{tbl}"
+
+
+# Match oci://bucket@namespace/suffix. Bucket and namespace are captured
+# separately; everything after the first '/' after namespace is the suffix.
+_OCI_URI_RE = re.compile(
+    r"oci://(?P<bucket>[^/@\s\"']+)@(?P<ns>[^/\s\"']+)/(?P<suffix>[^\s\"']*)"
+)
+
+
+def _canonicalize_path(raw: str) -> Optional[str]:
+    """Return the normalized form of an OCI path used as the redirect map
+    key. Currently this is the input verbatim with surrounding whitespace
+    stripped — two writes to byte-identical strings collide on the same
+    map entry, which is what we want. (We do NOT canonicalize trailing
+    slashes or case because OCI is case-sensitive and a trailing slash can
+    change semantics for some readers.)"""
+    if not raw:
+        return None
+    return raw.strip()
+
+
+def _redirect_target_for_path(orig: str) -> Optional[str]:
+    """Map an oci://bucket@ns/suffix path to
+    oci://oracle_ai_automation@bmhoofc0wv5e/<orig-bucket>/<orig-suffix>.
+
+    The original bucket name is preserved as the first path segment in
+    the redirected URI. This prevents collisions when two source paths
+    in different buckets share an identical suffix:
+
+      oci://navi-prod@ns1/sales/2024/  →  oci://oracle_ai_automation@bmhoofc0wv5e/navi-prod/sales/2024/
+      oci://other-prod@ns2/sales/2024/ →  oci://oracle_ai_automation@bmhoofc0wv5e/other-prod/sales/2024/
+
+    Returns None for inputs that are not valid OCI URIs.
+    """
+    m = _OCI_URI_RE.match(orig.strip())
+    if not m:
+        return None
+    bucket = m.group("bucket")
+    suffix = m.group("suffix") or ""
+    return f"oci://{_REDIRECT_BUCKET}@{_REDIRECT_NAMESPACE}/{bucket}/{suffix}"
+
+
+def _is_volume_or_workspace_path(p: str) -> bool:
+    """Skip predicate for redirect: AIDP-local FUSE paths are never
+    redirected (they're not in OCI object storage)."""
+    s = (p or "").strip()
+    return s.startswith("/Volumes/") or s.startswith("/Workspace/")
+
+
+def _is_already_redirected_table(raw: str) -> bool:
+    """Idempotency: a table identifier whose canonicalized 3-tuple has db
+    == 'oracle_ai_automation_overwrite' is already in the tool namespace.
+    Don't redirect again."""
+    canon = _canonicalize_table_id(raw)
+    if not canon:
+        return False
+    _, db, _ = canon
+    return db.lower() == "oracle_ai_automation_overwrite"
+
+
+def _is_already_redirected_path(raw: str) -> bool:
+    """Idempotency: paths in oracle_ai_automation@bmhoofc0wv5e are the
+    tool's own namespace — don't redirect again."""
+    return f"oci://{_REDIRECT_BUCKET}@" in (raw or "")
+
+
+# Detection regexes for write/DML/DDL targets. Each pattern captures the
+# quoted identifier or path so we can extract and redirect. The regexes
+# are intentionally LITERAL — dynamic destinations (f-strings, variables)
+# are not redirected by Phase 1 (logged in migration_report so the user
+# can manually review).
+
+# Python writer: matches df.write.<chain>.saveAsTable("X") /
+# .insertInto("X") / .writeTo("X"). The chain between .write and the
+# terminal call may contain .mode(...), .format(...), .partitionBy(...),
+# .option(...), etc.
+_WRITER_TABLE_RE = re.compile(
+    r"""\.write
+        (?:\s*\.\s*[A-Za-z_]\w*\s*\([^)]*\))*       # chained .option(), .mode(), etc.
+        \s*\.\s*(?:saveAsTable|insertInto|writeTo)
+        \s*\(\s*(["'`])((?:(?!\1).)+?)\1            # quoted identifier
+        \s*\)
+    """,
+    re.VERBOSE,
+)
+
+# Python writer to a path: .parquet("oci://...") / .csv(...) / .json(...) /
+# .orc(...) / .text(...) / .save("oci://...") / .save() with .option("path", ...)
+_WRITER_PATH_RE = re.compile(
+    r"""\.write
+        (?:\s*\.\s*[A-Za-z_]\w*\s*\([^)]*\))*
+        \s*\.\s*(?:parquet|csv|json|orc|text|save|saveAsTextFile)
+        \s*\(\s*(["'])((?:(?!\1).)+?)\1
+        \s*[),]
+    """,
+    re.VERBOSE,
+)
+
+# .option("path", "oci://...") in a writer chain — captures the path.
+_WRITER_OPTION_PATH_RE = re.compile(
+    r"""\.option\s*\(\s*(["'])path\1\s*,\s*(["'])((?:(?!\2).)+?)\2\s*\)""",
+    re.VERBOSE,
+)
+
+# SQL reserved keywords that the SQL-rewriting regexes (`_SQL_TABLE_OPS_RE`,
+# `_SQL_KEYWORDS_RE`) can mistakenly capture as the table identifier when
+# the actual identifier is a placeholder like `{}` / f-string `{var}` that
+# doesn't match `[A-Za-z_]\w*`. The regex backtracks to a shorter `op`
+# alternative and then captures the NEXT keyword (IF/EXISTS/OR/etc.) as
+# the ident. Substituting these as if they were table names produces
+# invalid SQL (e.g. `DROP TABLE default.default.IF EXISTS {}`).
+#
+# Every `_sub` callback MUST short-circuit when ident.upper() is in this
+# set. Covers:
+#   - existence clauses: IF / NOT / EXISTS
+#   - CREATE OR REPLACE / INSERT INTO|OVERWRITE / VIEW
+#   - DESCRIBE modifiers: TABLE / EXTENDED / FORMATTED / DETAIL / HISTORY / PARTITION
+#   - JOIN/ON/USING/AS
+#   - query clauses: SELECT / WHERE / GROUP / BY / ORDER / HAVING / LIMIT
+#   - misc: VALUES / SET / WITH
+_SQL_KEYWORD_NEVER_AS_IDENT = {
+    "IF", "NOT", "EXISTS",
+    "OR", "REPLACE", "VIEW",
+    "INTO", "OVERWRITE",
+    "TABLE", "EXTENDED", "FORMATTED", "DETAIL", "HISTORY", "PARTITION",
+    "AS", "ON", "USING",
+    "SELECT", "WHERE", "GROUP", "BY", "ORDER", "HAVING", "LIMIT",
+    "VALUES", "SET", "WITH",
+    "FROM", "JOIN",
+}
+
+
+# SQL DDL/DML — matches the table identifier following the keyword.
+# Captures both quoted (`"corp"."sales_fct"` or ``corp`.`sales_fct``) and
+# unquoted (`corp.sales_fct`) forms. The identifier-capturing group is
+# non-greedy and stops at whitespace, parentheses, commas, or end of line.
+_SQL_TABLE_OPS_RE = re.compile(
+    r"""\b(?P<op>CREATE\s+(?:OR\s+REPLACE\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?
+            |INSERT\s+INTO
+            |INSERT\s+OVERWRITE(?:\s+TABLE)?
+            |UPDATE
+            |DELETE\s+FROM
+            |MERGE\s+INTO
+            |TRUNCATE\s+TABLE
+            |DROP\s+TABLE(?:\s+IF\s+EXISTS)?
+            |ALTER\s+TABLE
+        )\s+
+        (?P<ident>`[^`]+`(?:\.`[^`]+`){0,2}      # all-backticked 1/2/3-part
+                |[A-Za-z_]\w*(?:\.\w+){0,2})     # bareword 1/2/3-part
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# SQL FROM <table>, JOIN <table>, INTO <table> (for SELECT side of MERGE) —
+# captures reads.
+_SQL_READ_RE = re.compile(
+    r"""\b(?P<op>FROM|JOIN|USING)\s+
+        (?P<ident>`[^`]+`(?:\.`[^`]+`){0,2}
+                |[A-Za-z_]\w*(?:\.\w+){0,2})
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# Python reader: spark.read.<chain>.table("X") / .parquet("oci://...") / etc.
+_READER_TABLE_RE = re.compile(
+    r"""(?:spark|\w+)\s*\.\s*(?:read\s*\.\s*table|table)
+        \s*\(\s*(["'`])((?:(?!\1).)+?)\1\s*\)
+    """,
+    re.VERBOSE,
+)
+
+_READER_PATH_RE = re.compile(
+    r"""(?:spark|\w+)\s*\.\s*read
+        (?:\s*\.\s*[A-Za-z_]\w*\s*\([^)]*\))*
+        \s*\.\s*(?:parquet|csv|json|orc|text|load)
+        \s*\(\s*(["'])((?:(?!\1).)+?)\1\s*[),]
+    """,
+    re.VERBOSE,
+)
+
+
+def _record_redirect(kind: str, original: str, redirected: str, source_op: str) -> None:
+    """Audit log + collision detection for the migration_report. Called
+    every time a NEW entry is added to the redirect map."""
+    if kind == "table":
+        # Check if any prior entry maps to the same redirected target —
+        # that's the cross-catalog/cross-schema collision case.
+        collisions = [k for k, v in _write_redirect_table_map.items() if v == redirected]
+        if len(collisions) > 1:
+            _write_redirect_collisions.append({
+                "kind": "table",
+                "redirected": redirected,
+                "originals": [".".join(c) for c in collisions],
+                "note": "Multiple source tables redirect to the same target — last writer wins.",
+            })
+    elif kind == "path":
+        collisions = [k for k, v in _write_redirect_path_map.items() if v == redirected]
+        if len(collisions) > 1:
+            _write_redirect_collisions.append({
+                "kind": "path",
+                "redirected": redirected,
+                "originals": collisions,
+                "note": "Multiple source paths redirect to the same target — last writer wins.",
+            })
+    _write_redirect_log.append({
+        "kind": kind, "original": original, "redirected": redirected, "op": source_op,
+    })
+    # Live signal: one line per NEW redirect entry so the migration log
+    # shows redirect activity as it happens (not just at task end).
+    tprint(f"  [write-redirect] {kind}: {original!r} -> {redirected!r} ({source_op})")
+
+
+def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> str:
+    """AST-based cell-text rewrite of customer writer-wrapper function calls.
+
+    Reads reports/writer_wrappers.json — for every Call node whose function
+    name is in the actionable catalog, redirect literal-string args at the
+    declared db/bucket/path/full_id positions or matching kwargs to the
+    tool's temp schema/bucket. Variable / non-literal args are left untouched
+    (we cannot safely rewrite them; the runtime value is unknown at
+    code-rewrite time).
+
+    Why this exists (and replaces the older runtime monkey-patch approach):
+      - Pure cell-text transform: no kernel-namespace state dependency.
+      - Survives session restart / kernel re-creation transparently.
+      - Saved customer code is NOT modified — rewrite is applied only to
+        the exec_code sent to the kernel, NOT the cell source written back.
+
+    Behaviour:
+      - Unparseable code → return unchanged (don't crash the cell).
+      - No catalog → return unchanged (graceful degradation).
+      - Method calls (`is_method: true` in catalog): positions in the call
+        are offset by -1 relative to the def (self is implicit).
+      - Idempotent: if a literal is already the redirect target, it's left
+        alone — no double rewrite.
+    """
+    if not exec_code:
+        return exec_code
+    catalog = _load_writer_wrappers_catalog()
+    if not catalog.get("actionable"):
+        return exec_code
+
+    # Build lookup: function_name -> {is_method, positional_args, args}
+    actionable: Dict[str, dict] = {}
+    for entry in catalog.get("actionable", []):
+        if isinstance(entry, dict) and entry.get("name"):
+            actionable[entry["name"]] = {
+                "is_method": entry.get("is_method", False),
+                "positional_args": entry.get("positional_args", []),
+                "args": entry.get("args", {}),
+            }
+    if not actionable:
+        return exec_code
+
+    try:
+        tree = ast.parse(exec_code)
+    except SyntaxError:
+        # Cell isn't valid Python at this stage (probably a magic command or
+        # mid-transform state). Skip silently.
+        return exec_code
+
+    _AIDP_REDIRECT_DB = _REDIRECT_TABLE_PREFIX.split(".", 1)[1]
+    _AIDP_REDIRECT_BUCKET_NAME = _REDIRECT_BUCKET
+
+    def _resolve_role(spec: dict, kw_name: Optional[str], pos_index: Optional[int]) -> Optional[str]:
+        """Given a Call arg (kwarg name OR positional index), return the
+        declared role from the catalog, or None if no role applies."""
+        roles = spec["args"]
+        if kw_name is not None:
+            return roles.get(kw_name)
+        positional = spec["positional_args"]
+        offset = 1 if spec["is_method"] else 0
+        def_idx = pos_index + offset
+        if def_idx < 0 or def_idx >= len(positional):
+            return None
+        return roles.get(positional[def_idx])
+
+    def _redirect_for_role(role: str, current: str) -> Optional[str]:
+        """Compute the redirected value for `current` given the role.
+        Returns None if no redirect applies (current already redirected,
+        local path, etc.)."""
+        if role == "db":
+            if current == _AIDP_REDIRECT_DB:
+                return None  # idempotent
+            return _AIDP_REDIRECT_DB
+        if role == "bucket":
+            if current == _AIDP_REDIRECT_BUCKET_NAME:
+                return None
+            return _AIDP_REDIRECT_BUCKET_NAME
+        if role == "path":
+            # Leave Volume/Workspace paths and non-OCI paths alone.
+            if _is_volume_or_workspace_path(current):
+                return None
+            if not current.startswith("oci://"):
+                return None
+            redirected = _redirect_target_for_path(current)
+            return redirected if redirected != current else None
+        if role == "full_id":
+            # 'tbl' / 'db.tbl' / 'cat.db.tbl' → rewrite db slot to temp.
+            canon = _canonicalize_table_id(current)
+            if not canon:
+                return None
+            cat, db, tbl = canon
+            if db == _AIDP_REDIRECT_DB:
+                return None  # idempotent
+            # Use catalog convention: 2-part `<temp_db>.<orig_db>_<tbl>`
+            # to match _redirect_target_for_table behavior, but for full_id
+            # form we just rewrite the db component (no underscore-merging).
+            return f"{_AIDP_REDIRECT_DB}.{tbl}"
+        return None
+
+    changed: List[str] = []  # for logging
+
+    def _maybe_rewrite_constant(node: ast.AST, role: str, fn_name: str) -> bool:
+        """If `node` is a string Constant whose value should be redirected
+        per `role`, replace its value in-place. Returns True if changed."""
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            return False
+        current = node.value
+        new_value = _redirect_for_role(role, current)
+        if new_value is None:
+            return False
+        node.value = new_value
+        changed.append(f"{fn_name}:{role} {current!r}->{new_value!r}")
+        return True
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        # Determine the function name being called.
+        fn = node.func
+        if isinstance(fn, ast.Name):
+            fn_name = fn.id
+        elif isinstance(fn, ast.Attribute):
+            fn_name = fn.attr
+        else:
+            continue
+        spec = actionable.get(fn_name)
+        if spec is None:
+            continue
+        # Positional args
+        for i, arg in enumerate(node.args):
+            role = _resolve_role(spec, None, i)
+            if role is None:
+                continue
+            _maybe_rewrite_constant(arg, role, fn_name)
+        # Keyword args
+        for kw in node.keywords:
+            if kw.arg is None:  # **kwargs splat
+                continue
+            role = _resolve_role(spec, kw.arg, None)
+            if role is None:
+                continue
+            _maybe_rewrite_constant(kw.value, role, fn_name)
+
+    if not changed:
+        return exec_code  # no-op
+    try:
+        new_code = ast.unparse(tree)
+    except Exception:
+        # ast.unparse failure on some pathological tree — skip rewrite
+        # silently rather than emitting broken code.
+        return exec_code
+    # Live signal: one line per cell that had any wrapper-arg rewritten.
+    op = source_op_hint or "wrapper-call"
+    tprint(f"  [wrapper-redirect] ({op}): {', '.join(changed[:6])}"
+           + ("..." if len(changed) > 6 else ""))
+    # Best-effort: also record the redirected destinations in the
+    # write-redirect map so subsequent _apply_read_redirects calls in the
+    # same job see them. Walk the rewritten args.
+    # (Detailed per-arg recording is complex; the cell-text SQL redirect
+    # below will capture saveAsTable / INSERT / spark.sql DDL targets
+    # — which is the read-side requirement.)
+    return new_code
+
+
+def _apply_write_redirects(exec_code: str, source_op_hint: str = "") -> str:
+    """Detect every write/DDL/DML target in `exec_code`, register a
+    redirect entry for it, and substitute the redirected destination in
+    the EXEC code. Idempotent: targets already in the tool namespace are
+    skipped. Returns the modified exec_code (the saved cell is unchanged
+    — callers pass exec_code, not current_code).
+    """
+    if not exec_code:
+        return exec_code
+
+    # Wrapper-call redirect runs FIRST: rewrites customer-wrapper call
+    # args (createTable, drop_table, etc.) at literal-string positions.
+    # The subsequent SQL/path regex passes then catch any inline writes
+    # in the wrapper-rewritten code (e.g., spark.sql calls that quote
+    # the now-redirected db name from a downstream f-string).
+    exec_code = _apply_wrapper_call_redirect(exec_code, source_op_hint)
+
+    modified = exec_code
+
+    # ── Python writer → table ──
+    for m in list(_WRITER_TABLE_RE.finditer(exec_code)):
+        ident = m.group(2)
+        if _is_already_redirected_table(ident):
+            continue
+        canon = _canonicalize_table_id(ident)
+        if not canon:
+            continue
+        redirected = _redirect_target_for_table(canon)
+        if canon not in _write_redirect_table_map:
+            _write_redirect_table_map[canon] = redirected
+            _record_redirect("table", ident, redirected, source_op_hint or "py-writer")
+        # Substitute the literal identifier in the code. Match the same
+        # quote style. Use string replace (safe — ident is captured from
+        # the source, exists verbatim).
+        quote = m.group(1)
+        old_lit = f"{quote}{ident}{quote}"
+        new_lit = f"{quote}{redirected}{quote}"
+        modified = modified.replace(old_lit, new_lit)
+
+    # ── Python writer → path ──
+    for m in list(_WRITER_PATH_RE.finditer(exec_code)):
+        path = m.group(2)
+        if _is_volume_or_workspace_path(path) or _is_already_redirected_path(path):
+            continue
+        if not path.startswith("oci://"):
+            # Phase 1: only redirect OCI URIs. Other path styles (s3://,
+            # dbfs:/) should already be translated to OCI by upstream
+            # _apply_s3_translations before we see them here.
+            continue
+        redirected = _redirect_target_for_path(path)
+        if not redirected:
+            continue
+        canon = _canonicalize_path(path)
+        if canon and canon not in _write_redirect_path_map:
+            _write_redirect_path_map[canon] = redirected
+            _record_redirect("path", path, redirected, source_op_hint or "py-writer-path")
+        quote = m.group(1)
+        old_lit = f"{quote}{path}{quote}"
+        new_lit = f"{quote}{redirected}{quote}"
+        modified = modified.replace(old_lit, new_lit)
+
+    # ── Python writer .option("path", "...") ──
+    for m in list(_WRITER_OPTION_PATH_RE.finditer(exec_code)):
+        path = m.group(3)
+        if _is_volume_or_workspace_path(path) or _is_already_redirected_path(path):
+            continue
+        if not path.startswith("oci://"):
+            continue
+        redirected = _redirect_target_for_path(path)
+        if not redirected:
+            continue
+        canon = _canonicalize_path(path)
+        if canon and canon not in _write_redirect_path_map:
+            _write_redirect_path_map[canon] = redirected
+            _record_redirect("path", path, redirected, "py-writer-option-path")
+        quote = m.group(2)
+        old_lit = f"{quote}{path}{quote}"
+        new_lit = f"{quote}{redirected}{quote}"
+        modified = modified.replace(old_lit, new_lit)
+
+    # ── SQL DDL/DML ──
+    # All DDL/DML ops (CREATE/INSERT/UPDATE/DELETE/MERGE/DROP/ALTER/TRUNCATE)
+    # go through the same identifier-substitution path: redirect the table
+    # identifier to oracle_ai_automation_overwrite.<db>_<tbl>. Customer data
+    # is never touched because the SQL now references the tool's temp schema.
+    #
+    # Why DROP TABLE no longer gets replaced with a no-op comment:
+    #   Comment-only suppression broke `spark.sql("DROP TABLE ...")` calls —
+    #   spark.sql() can't parse a string that is *only* a comment, raising
+    #   RuntimeException. Substitution is safer: the DROP still executes,
+    #   but against our temp table (which the tool created earlier), so
+    #   customer's real table is untouched and our temp table cleans up.
+    #   The writer-wrapper interceptor (drop_database/drop_table/delete_table)
+    #   already provides an additional layer for wrapper-form DROPs.
+    def _sql_op_sub(match):
+        nonlocal modified
+        # Idempotency guard: skip matches inside a SQL line-comment.
+        full_text = match.string
+        line_start = full_text.rfind("\n", 0, match.start()) + 1
+        line_prefix = full_text[line_start:match.start()]
+        if "--" in line_prefix:
+            return match.group(0)
+
+        op = match.group("op").strip().upper()
+        ident = match.group("ident")
+        # Regex-backtrack guard: when the SQL has a `.format()` / f-string
+        # placeholder like `DROP TABLE IF EXISTS {}`, the `{}` does not
+        # match the ident pattern, so the regex backtracks and treats `IF`
+        # (or `NOT`, `EXISTS`, etc.) as the table identifier. Reject any
+        # ident that is a SQL keyword reserved by the surrounding op clauses.
+        if ident.upper() in _SQL_KEYWORD_NEVER_AS_IDENT:
+            return match.group(0)
+        if _is_already_redirected_table(ident):
+            return match.group(0)
+        canon = _canonicalize_table_id(ident)
+        if not canon:
+            return match.group(0)
+
+        redirected = _redirect_target_for_table(canon)
+        if canon not in _write_redirect_table_map:
+            _write_redirect_table_map[canon] = redirected
+            _record_redirect("table", ident, redirected, f"sql-{op.lower().split()[0]}")
+        # Reconstruct the matched substring with the redirected identifier
+        return match.group(0).replace(ident, redirected, 1)
+
+    modified = _SQL_TABLE_OPS_RE.sub(_sql_op_sub, modified)
+
+    return modified
+
+
+def _apply_read_redirects(exec_code: str) -> str:
+    """For every read target in `exec_code`, if it's in the redirect map
+    (because a prior write registered it), substitute the redirect.
+    Targets NOT in the map are left as-is — they read from the customer's
+    production (read-only, non-destructive)."""
+    if not exec_code or (not _write_redirect_table_map and not _write_redirect_path_map):
+        return exec_code
+
+    modified = exec_code
+
+    # Python reader → table
+    for m in list(_READER_TABLE_RE.finditer(exec_code)):
+        ident = m.group(2)
+        if _is_already_redirected_table(ident):
+            continue
+        canon = _canonicalize_table_id(ident)
+        if not canon or canon not in _write_redirect_table_map:
+            continue
+        redirected = _write_redirect_table_map[canon]
+        quote = m.group(1)
+        old_lit = f"{quote}{ident}{quote}"
+        new_lit = f"{quote}{redirected}{quote}"
+        modified = modified.replace(old_lit, new_lit)
+
+    # Python reader → path
+    for m in list(_READER_PATH_RE.finditer(exec_code)):
+        path = m.group(2)
+        if _is_volume_or_workspace_path(path) or _is_already_redirected_path(path):
+            continue
+        canon = _canonicalize_path(path)
+        if not canon or canon not in _write_redirect_path_map:
+            continue
+        redirected = _write_redirect_path_map[canon]
+        quote = m.group(1)
+        old_lit = f"{quote}{path}{quote}"
+        new_lit = f"{quote}{redirected}{quote}"
+        modified = modified.replace(old_lit, new_lit)
+
+    # SQL FROM/JOIN — substitute identifiers that have a redirect entry.
+    def _sql_read_sub(match):
+        ident = match.group("ident")
+        if _is_already_redirected_table(ident):
+            return match.group(0)
+        canon = _canonicalize_table_id(ident)
+        if not canon or canon not in _write_redirect_table_map:
+            return match.group(0)
+        redirected = _write_redirect_table_map[canon]
+        return match.group(0).replace(ident, redirected, 1)
+
+    modified = _SQL_READ_RE.sub(_sql_read_sub, modified)
+
+    return modified
+
+
+def get_write_redirect_summary() -> Dict:
+    """Snapshot of the current redirect map for migration_report rendering."""
+    return {
+        "tables": dict(_write_redirect_table_map),
+        "paths": dict(_write_redirect_path_map),
+        "log": list(_write_redirect_log),
+        "collisions": list(_write_redirect_collisions),
+    }
+
+
+# ============================================================
+# Customer Writer-Wrapper Interceptors (runtime, kernel-side)
+# ============================================================
+#
+# Cell-text write redirects (above) catch inline writes like
+#   df.write.saveAsTable("real_db.tbl") / spark.sql("INSERT INTO ...")
+# but DO NOT catch customer utility wrappers like
+#   createTable(df, table_name="x", database_name="real_db", ...)
+# because the actual write is hidden inside the function body.
+#
+# This block installs **runtime monkey-patches** on the customer's
+# wrapper functions in the kernel namespace. After a dep notebook
+# defines `createTable`, we replace `globals()["createTable"]` with a
+# thin wrapper that rewrites `database_name`/`bucket_name`/path args
+# before invoking the original. Saved customer code is NOT modified —
+# this is in-kernel only, for the duration of tool execution.
+#
+# The catalog lives in reports/writer_wrappers.json and lists:
+#   - actionable: wrappers with explicit (arg_name → role) mapping
+#                 where role ∈ {table, db, bucket, path, full_id, mode}
+#   - refuse:     wrappers that write to hardcoded targets and CANNOT
+#                 be safely redirected — the interceptor raises if any
+#                 of these are called.
+#
+# Roles redirected by the interceptor:
+#   - db    → "oracle_ai_automation_overwrite"
+#   - bucket→ "oracle_ai_automation"
+#   - path  → oci://oracle_ai_automation@bmhoofc0wv5e/<orig-bucket>/<suffix>
+#   - full_id (e.g. "db.tbl") → "oracle_ai_automation_overwrite.tbl"
+# The interceptor leaves `table`, `mode`, and unknown roles alone.
+#
+# Idempotency:
+#   - Install can be called many times; wrappers already in place are
+#     detected via __aidp_redirected__ / __aidp_refused__ flags and skipped.
+#   - Catalog is loaded once per process (cached at module level).
+
+_WRITER_WRAPPER_CATALOG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "reports", "writer_wrappers.json",
+)
+_writer_wrapper_catalog_cache: Optional[dict] = None
+
+
+def _load_writer_wrappers_catalog() -> dict:
+    """Load and cache reports/writer_wrappers.json. Returns the parsed JSON.
+    On missing file or parse failure, returns an empty {actionable:[], refuse:[]}
+    so callers degrade gracefully (cell-text redirects still apply)."""
+    global _writer_wrapper_catalog_cache
+    if _writer_wrapper_catalog_cache is not None:
+        return _writer_wrapper_catalog_cache
+    try:
+        with open(_WRITER_WRAPPER_CATALOG_PATH) as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict):
+            raise ValueError("catalog root is not a dict")
+        doc.setdefault("actionable", [])
+        doc.setdefault("refuse", [])
+        _writer_wrapper_catalog_cache = doc
+    except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
+        tprint(f"  [writer-wrappers] catalog unavailable ({type(e).__name__}: {e}) — "
+               f"cell-text redirects still apply; runtime wrapper interception disabled.")
+        _writer_wrapper_catalog_cache = {"actionable": [], "refuse": []}
+    return _writer_wrapper_catalog_cache
+
+
+def _build_writer_interceptor_install_code(catalog: dict) -> str:
+    """Render the kernel-side Python that installs the interceptors.
+    The returned string is self-contained — it imports only stdlib `re`/`inspect`
+    and references no symbols from this Python package, because it runs in the
+    AIDP cluster kernel, not in this process."""
+    actionable_dict = {
+        a["name"]: a.get("args", {})
+        for a in catalog.get("actionable", [])
+        if isinstance(a, dict) and a.get("name")
+    }
+    refuse_list = []
+    for r in catalog.get("refuse", []):
+        if isinstance(r, str):
+            refuse_list.append({"name": r, "reason": "no-redirectable-arg"})
+        elif isinstance(r, dict) and r.get("name"):
+            refuse_list.append({"name": r["name"], "reason": r.get("reason", "no-redirectable-arg")})
+
+    return (
+        "# === AIDP runtime writer-wrapper interceptor (auto-installed by tool) ===\n"
+        "import re as _aidp_re\n"
+        "import inspect as _aidp_inspect\n"
+        "import json as _aidp_json\n"
+        "\n"
+        f"_AIDP_REDIRECT_DB = {_REDIRECT_TABLE_PREFIX.split('.', 1)[1]!r}\n"
+        f"_AIDP_REDIRECT_BUCKET = {_REDIRECT_BUCKET!r}\n"
+        f"_AIDP_REDIRECT_NAMESPACE = {_REDIRECT_NAMESPACE!r}\n"
+        "_AIDP_OCI_URI_RE = _aidp_re.compile(\n"
+        "    r\"oci://(?P<bucket>[^/@\\s\\\"']+)@(?P<ns>[^/\\s\\\"']+)/(?P<suffix>[^\\s\\\"']*)\"\n"
+        ")\n"
+        "\n"
+        "def _aidp_redirect_db(name):\n"
+        "    if not isinstance(name, str) or not name.strip():\n"
+        "        return name\n"
+        "    if name == _AIDP_REDIRECT_DB:\n"
+        "        return name\n"
+        "    return _AIDP_REDIRECT_DB\n"
+        "\n"
+        "def _aidp_redirect_bucket(name):\n"
+        "    if not isinstance(name, str) or not name.strip():\n"
+        "        return name\n"
+        "    if name == _AIDP_REDIRECT_BUCKET:\n"
+        "        return name\n"
+        "    return _AIDP_REDIRECT_BUCKET\n"
+        "\n"
+        "def _aidp_redirect_path(p):\n"
+        "    # Only redirect OCI URIs. Leave /Volumes/, /Workspace/, relative paths,\n"
+        "    # bare filenames, and non-OCI URIs unchanged (the customer's wrapper may\n"
+        "    # treat these specially and our rewrite would change semantics).\n"
+        "    if not isinstance(p, str) or not p.strip():\n"
+        "        return p\n"
+        "    if p.startswith('/Volumes/') or p.startswith('/Workspace/'):\n"
+        "        return p\n"
+        "    m = _AIDP_OCI_URI_RE.match(p.strip())\n"
+        "    if not m:\n"
+        "        return p\n"
+        "    bucket = m.group('bucket')\n"
+        "    if bucket == _AIDP_REDIRECT_BUCKET:\n"
+        "        return p\n"
+        "    suffix = m.group('suffix') or ''\n"
+        "    return f'oci://{_AIDP_REDIRECT_BUCKET}@{_AIDP_REDIRECT_NAMESPACE}/{bucket}/{suffix}'\n"
+        "\n"
+        "def _aidp_redirect_full_id(s):\n"
+        "    # 'tbl' / 'db.tbl' / 'catalog.db.tbl' → db slot replaced.\n"
+        "    if not isinstance(s, str) or not s.strip():\n"
+        "        return s\n"
+        "    parts = [p.strip().strip('`') for p in s.split('.')]\n"
+        "    if any(not p for p in parts):\n"
+        "        return s\n"
+        "    if len(parts) == 1:\n"
+        "        return f'{_AIDP_REDIRECT_DB}.{parts[0]}'\n"
+        "    if len(parts) == 2:\n"
+        "        if parts[0] == _AIDP_REDIRECT_DB:\n"
+        "            return s\n"
+        "        return f'{_AIDP_REDIRECT_DB}.{parts[1]}'\n"
+        "    if len(parts) == 3:\n"
+        "        if parts[1] == _AIDP_REDIRECT_DB:\n"
+        "            return s\n"
+        "        return f'{parts[0]}.{_AIDP_REDIRECT_DB}.{parts[2]}'\n"
+        "    return s\n"
+        "\n"
+        "class _AidpWriterRefused(Exception):\n"
+        "    pass\n"
+        "\n"
+        "def _aidp_make_wrapper(orig, arg_roles, fn_name):\n"
+        "    try:\n"
+        "        sig = _aidp_inspect.signature(orig)\n"
+        "    except (ValueError, TypeError):\n"
+        "        sig = None\n"
+        "    def wrapper(*args, **kwargs):\n"
+        "        if sig is None:\n"
+        "            return orig(*args, **kwargs)\n"
+        "        try:\n"
+        "            bound = sig.bind(*args, **kwargs)\n"
+        "        except TypeError:\n"
+        "            return orig(*args, **kwargs)\n"
+        "        bound.apply_defaults()\n"
+        "        replaced = {}\n"
+        "        for arg_name, role in arg_roles.items():\n"
+        "            if arg_name not in bound.arguments:\n"
+        "                continue\n"
+        "            val = bound.arguments[arg_name]\n"
+        "            if role == 'db':\n"
+        "                new = _aidp_redirect_db(val)\n"
+        "            elif role == 'bucket':\n"
+        "                new = _aidp_redirect_bucket(val)\n"
+        "            elif role == 'path':\n"
+        "                new = _aidp_redirect_path(val)\n"
+        "            elif role == 'full_id':\n"
+        "                new = _aidp_redirect_full_id(val)\n"
+        "            else:\n"
+        "                continue\n"
+        "            if new != val:\n"
+        "                bound.arguments[arg_name] = new\n"
+        "                replaced[arg_name] = [val, new]\n"
+        "        if replaced:\n"
+        "            print(f'[AIDP redirect] {fn_name}: ' + _aidp_json.dumps(replaced))\n"
+        "        return orig(*bound.args, **bound.kwargs)\n"
+        "    wrapper.__name__ = fn_name\n"
+        "    wrapper.__wrapped__ = orig\n"
+        "    wrapper.__aidp_redirected__ = True\n"
+        "    wrapper.__aidp_arg_roles__ = dict(arg_roles)\n"
+        "    return wrapper\n"
+        "\n"
+        "def _aidp_make_refusal(fn_name, reason):\n"
+        "    def refused(*args, **kwargs):\n"
+        "        raise _AidpWriterRefused(\n"
+        "            f'AIDP tool refuses to invoke {fn_name!r} during migration: ' + reason + '. '\n"
+        "            f'This function writes to a hardcoded target that cannot be auto-redirected. '\n"
+        "            f'Add it to reports/writer_wrappers.json with explicit arg roles, '\n"
+        "            f'or run the original job outside the tool.'\n"
+        "        )\n"
+        "    refused.__name__ = fn_name\n"
+        "    refused.__aidp_refused__ = True\n"
+        "    return refused\n"
+        "\n"
+        f"_AIDP_WRITER_CATALOG = {actionable_dict!r}\n"
+        f"_AIDP_REFUSE_LIST = {refuse_list!r}\n"
+        "\n"
+        "def _aidp_install_writer_interceptors():\n"
+        "    g = globals()\n"
+        "    installed, refused, skipped = [], [], []\n"
+        "    for fn_name, arg_roles in _AIDP_WRITER_CATALOG.items():\n"
+        "        orig = g.get(fn_name)\n"
+        "        if orig is None:\n"
+        "            skipped.append(fn_name)\n"
+        "            continue\n"
+        "        if getattr(orig, '__aidp_redirected__', False):\n"
+        "            continue\n"
+        "        g[fn_name] = _aidp_make_wrapper(orig, arg_roles, fn_name)\n"
+        "        installed.append(fn_name)\n"
+        "    for item in _AIDP_REFUSE_LIST:\n"
+        "        fn_name, reason = item['name'], item['reason']\n"
+        "        orig = g.get(fn_name)\n"
+        "        if orig is None:\n"
+        "            continue\n"
+        "        if getattr(orig, '__aidp_refused__', False):\n"
+        "            continue\n"
+        "        g[fn_name] = _aidp_make_refusal(fn_name, reason)\n"
+        "        refused.append(fn_name)\n"
+        "    if installed or refused:\n"
+        "        print(f'[AIDP writer-wrappers] installed={installed} refused={refused}')\n"
+        "    return {'installed': installed, 'refused': refused, 'skipped': skipped}\n"
+        "\n"
+        "_aidp_install_writer_interceptors()\n"
+    )
+
+
+async def _install_writer_interceptors(session, log_fn=None) -> dict:
+    """Run the install code in the kernel. Idempotent and cheap (~50ms).
+    Returns a dict with installed/refused/skipped lists, or empty on failure.
+    Safe to call after every dep notebook inline."""
+    catalog = _load_writer_wrappers_catalog()
+    if not catalog.get("actionable") and not catalog.get("refuse"):
+        return {}
+    code = _build_writer_interceptor_install_code(catalog)
+    try:
+        result = await session.execute(code, timeout=30)
+    except Exception as e:
+        if log_fn:
+            log_fn(f"  [writer-wrappers] install failed: {e}")
+        return {}
+    status = result.get("status", "error")
+    if status != "ok":
+        if log_fn:
+            from context_tools import _unwrap_aidp_text
+            log_fn(f"  [writer-wrappers] install non-ok status: "
+                   f"{_unwrap_aidp_text(format_outputs(result.get('outputs', [])))[:300]}")
+        return {}
+    return {"status": "ok"}
+
+# Load-time invariant: AIDP_SPARK_CONFIG_CELL MUST contain _CONFIG_MARKER.
+# _inline_child_notebook() filters cells by marker substring to skip the config
+# cell when re-loading previously migrated dep notebooks. If a future edit ever
+# drops the marker from AIDP_SPARK_CONFIG_CELL, the filter silently no-ops, the
+# config cell is treated as a real cell, and the save-back's off-by-one shift
+# bug returns (one cell duplicated, one cell lost). Fail loud at import.
+assert _CONFIG_MARKER in AIDP_SPARK_CONFIG_CELL, (
+    f"AIDP_SPARK_CONFIG_CELL must contain the marker substring "
+    f"{_CONFIG_MARKER!r} — _inline_child_notebook() relies on it to filter "
+    f"the config cell when loading dep notebooks from disk."
+)
+
 # Object Storage hardening cell — applies CircuitBreaker + retry tuning to the
 # active SparkSession so OCI Object Storage 429 bursts during bulk migration
 # do not cascade to a 30-second total stall. The wave size is read from the
@@ -1088,6 +2607,46 @@ _S3_MAP_CACHE: dict = {}
 _S3_MAP_LOADED: bool = False
 
 
+def _validate_migrated_run_paths(source: str, migrated_base: str) -> list:
+    """Detect malformed `%run` / notebook.run paths produced by buggy migration.
+
+    Catches three specific patterns observed in real failures, none of which can
+    arise from a legitimate path:
+      1. MIGRATED_BASE prepended twice (e.g. ".../notebooks/.../notebooks/...").
+         The migrated_base string is a long unique prefix; appearing twice in a
+         single path always indicates a doubling bug.
+      2. ".ipynb<digit>.ipynb" mangling (e.g. "M9.ipynb0.ipynb") — when a `%run`
+         basename was prefix-matched against dep_path_map and the remainder was
+         appended verbatim.
+      3. Doubled ".ipynb.ipynb" suffix (e.g. "foo.ipynb.ipynb") — basename was
+         already suffixed, then re-suffixed.
+
+    Returns a list of issue strings (empty when the source is clean).
+    Pure inspection — does not modify source. Intended for logging/warning
+    after Opus produces a migrated cell.
+    """
+    issues: list = []
+    if not source or not migrated_base:
+        return issues
+    # Match %run, dbutils.notebook.run, oidlUtils.notebook.run target paths.
+    # Capture: argument up to whitespace or quote close.
+    patterns = [
+        r'%run\s+(\S+)',
+        r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)',
+        r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)',
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, source):
+            path = m.group(1)
+            if migrated_base and path.count(migrated_base) > 1:
+                issues.append(f"MIGRATED_BASE doubled in path: {path}")
+            if re.search(r'\.ipynb\d+\.ipynb$', path):
+                issues.append(f"Mangled basename (digit between .ipynb suffixes): {path}")
+            if path.endswith(".ipynb.ipynb"):
+                issues.append(f"Doubled .ipynb suffix: {path}")
+    return issues
+
+
 def _load_s3_map() -> dict:
     """Load S3→OCI bucket map from reports/s3_to_oci_bucket_mapping.csv (cached).
 
@@ -1144,6 +2703,289 @@ def _apply_s3_translations(source: str) -> str:
 
     # Match s3:// and s3a:// URIs; capture bucket and sub-path separately
     return re.sub(r'\b(s3a?)://([^/\s"\']+)/([^\s"\']*)', _sub, source)
+
+
+# ── DBFS-prefix path-replace idempotency fix ─────────────────────────
+
+def _fix_path_replace_idempotency(source: str) -> str:
+    """Fix non-idempotent / API-misuse path-prefix substitutions.
+
+    Opus occasionally emits two broken patterns when translating /dbfs/ or
+    dbfs:/ paths to /Volumes/...:
+
+      Pattern A (non-idempotent):
+        path = path.replace('/dbfs/', '/Volumes/default/default/dbfs/')
+        - .replace() runs on EVERY occurrence; if `path` is already translated
+          (e.g. via translate_path() upstream, or fed through a loop), the
+          prefix appears mid-string and gets replaced again, producing
+          /Volumes/.../Volumes/.../dbfs/...
+
+      Pattern B (API misuse):
+        path = path.startswith('/dbfs/', '/Volumes/default/default/dbfs/')
+        - .startswith()'s second arg is the integer `start` index. Passing a
+          string raises TypeError at runtime. And .startswith() returns bool,
+          not str, so even if it succeeded `path` would become True/False.
+
+    Both forms are rewritten to the idempotent guarded form:
+      if path.startswith('/dbfs/'):
+          path = '/Volumes/default/default/dbfs/' + path[len('/dbfs/'):]
+    """
+    def _sub(m):
+        indent = m.group(1)
+        lhs    = m.group(2)
+        old_q  = m.group(4)
+        old    = m.group(5)
+        new_q  = m.group(6)
+        new    = m.group(7)
+        return (
+            f"{indent}# Oracle tool modification: idempotent path-prefix substitution\n"
+            f"{indent}if {lhs}.startswith({old_q}{old}{old_q}):\n"
+            f"{indent}    {lhs} = {new_q}{new}{new_q} + {lhs}[len({old_q}{old}{old_q}):]"
+        )
+
+    # `<lhs> = <lhs>.(replace|startswith)("<old_prefix>", "<new_prefix>")`
+    # where <old_prefix> looks like /dbfs/, dbfs:/, /mnt/<x>, etc., and
+    # <new_prefix> looks like /Volumes/... (the AIDP volume mount).
+    # LHS is captured via \w[\w.]* and backref-matched to ensure the call is
+    # on the same variable being assigned.
+    pat = re.compile(
+        r"^([ \t]*)(\w[\w.]*)\s*=\s*\2"
+        r"\.(replace|startswith)\s*\("
+        r"\s*(['\"])(/?(?:dbfs[:/]|mnt/)[^'\"]*)\4"
+        r"\s*,\s*"
+        r"(['\"])(/Volumes/[^'\"]+)\6"
+        r"\s*\)",
+        re.MULTILINE,
+    )
+    return pat.sub(_sub, source)
+
+
+# ── Table-read → path-read regression detector ───────────────────────
+
+# Pattern to detect data-reading APIs that MUST stay as table reads:
+#   spark.read.table("X") / df.read.table("X")
+#   spark.table("X") / df.table("X")
+# (The lookbehind allows the call to be on any object — spark, df, sql_ctx, etc.)
+_TABLE_READ_RE = re.compile(
+    r"\.(?:read\s*\.\s*table|table)\s*\(\s*[\"']",
+    re.IGNORECASE,
+)
+
+# Pattern to detect path-based reads that Opus uses to "rescue" table reads:
+#   spark.read.parquet("...") / .format("...").load(...) / .read.load("...")
+_PATH_READ_RE = re.compile(
+    r"\.read\s*\.\s*(?:parquet|format|load|csv|json|orc|text)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _active_lines(src: str) -> str:
+    """Strip `#`-prefixed comment lines so the detector only sees executable code.
+    Triple-quoted strings are rare in cell-migration context; tolerable false
+    positives are preferable to complex tokenizer logic for a soft warning.
+    """
+    return "\n".join(
+        ln for ln in (src or "").splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+
+
+# Substrings that indicate the cell needs an AI migration pass. If NONE of
+# these appear in the active (uncommented) source, the cell can be tried on
+# the cluster as-is (modulo deterministic transforms) and only migrated if
+# execution fails. This eliminates over-migration on pure-PySpark/Python cells.
+#
+# Lowercased for case-insensitive matching. Conservative — false positives just
+# fall back to the existing Opus migration path (no harm); false negatives are
+# caught by the execute+verify+fix loop's call_fix on the actual failure.
+_DATABRICKS_MARKERS = (
+    # Databricks-specific notebook control (must rename to oidlUtils.*)
+    "dbutils.notebook.",
+    "dbutils.fs.",
+    "dbutils.widgets.",
+    "dbutils.secrets.",
+    "dbutils.library.",
+    "dbutils.credentials.",
+    # Magic commands handled by separate pipelines / require rewrite
+    "%run",
+    "%pip",
+    "%sh",
+    # Databricks-only Spark configs
+    "spark.databricks.",
+    # AWS SDKs not available on AIDP
+    "boto3.",
+    " boto3 ",
+    "import boto3",
+    # AWS Glue references
+    "glue.client", "glue_client", "get_glue_table",
+    # Object-storage URI schemes
+    "s3://", "s3a://", "s3n://",
+    # DBFS / mount paths
+    "/dbfs/", "dbfs:/", "/mnt/",
+    # Databricks-specific imports
+    "from pyspark.dbutils",
+    "from aidp_dbutils",
+    "from databricks.",
+    "import databricks",
+    # Display / HTML helpers (work via aidp_compat at runtime, but the saved
+    # notebook needs the explicit import — easier to let Opus add it)
+    "displayhtml(",
+    # Notebook-level helpers that need rename
+    "notebook.exit(",
+    "notebook.run(",
+    "notebook.getcontext(",
+    # Customer location-extraction patterns (per AIDP body-swap rule)
+    "describe formatted",
+    "describe extended",
+    # DESCRIBE DETAIL is Delta-only; AIDP fails for non-Delta tables.
+    # Must NOT be passed through AS_IS — Opus needs to rewrite to DESCRIBE EXTENDED
+    # plus the matching downstream `.collect()[0][...]` access pattern.
+    "describe detail",
+)
+
+
+def _has_databricks_markers(source: str) -> bool:
+    """Quick check: does the active source contain any pattern that indicates
+    an explicit AIDP migration is required? Used to gate the first-try-as-is
+    optimization — if no markers are found, the cell is tried on the cluster
+    without an upfront Opus call. Comments are stripped first."""
+    if not source:
+        return False
+    active = _active_lines(source).lower()
+    return any(m in active for m in _DATABRICKS_MARKERS)
+
+
+def _detect_table_to_path_regression(original: str, migrated: str) -> str:
+    """Soft-warning detector: when active code drops a `spark.read.table(...)` /
+    `spark.table(...)` call AND adds a `spark.read.parquet/format/load/...`
+    that wasn't in the original, prepend a REGRESSION_DETECTED comment to the
+    migrated source so the regression is visible in the saved notebook and the
+    migration report.
+
+    Never auto-reverts (avoids ripping out other legitimate migrations baked
+    into the same cell). Skips %scala / %sql cells — Python heuristic only.
+
+    Returns the (possibly annotated) migrated source.
+    """
+    if not original or not migrated:
+        return migrated
+    head = migrated.lstrip()
+    if head.startswith("%scala") or head.startswith("%sql"):
+        return migrated
+
+    orig_active = _active_lines(original)
+    mig_active  = _active_lines(migrated)
+
+    n_orig_table = len(_TABLE_READ_RE.findall(orig_active))
+    n_mig_table  = len(_TABLE_READ_RE.findall(mig_active))
+    n_orig_path  = len(_PATH_READ_RE.findall(orig_active))
+    n_mig_path   = len(_PATH_READ_RE.findall(mig_active))
+
+    if (n_orig_table > 0
+            and n_mig_table < n_orig_table
+            and n_mig_path > n_orig_path):
+        warning = (
+            "# Oracle tool modification: REGRESSION_DETECTED — table→path "
+            "conversion. spark.read.table() / spark.table() must NOT be "
+            "rewritten as spark.read.parquet/format/load. Review this cell "
+            "and restore the original table read.\n"
+        )
+        return warning + migrated
+    return migrated
+
+
+# ── Path-returning-call → catalog-identifier regression detector ─────
+
+# Matches `<var_name>_path / _location / _uri / _s3_location = <rhs>` assignments
+# at the top of a line (after stripping comments). We only care about variables
+# whose names declare an intent to hold a path/location string — downstream
+# code that uses these as filesystem paths is what breaks when Opus replaces
+# the RHS with a hardcoded catalog identifier.
+_LOC_VAR_ASSIGN_RE = re.compile(
+    r"^\s*([A-Za-z_]\w*_(?:path|location|uri|s3_location))\s*=\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+
+# A 2- or 3-part dotted catalog identifier: `db.table` or `catalog.db.table`.
+# No slashes, no colons — that's the tell that it's NOT a path string.
+_CATALOG_IDENT_RE = re.compile(
+    r"^[A-Za-z_]\w*\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$"
+)
+
+
+def _detect_path_returning_to_identifier_regression(original: str, migrated: str) -> str:
+    """Soft-warning detector for the over-migration pattern where Opus
+    replaces a path-returning function call with a hardcoded catalog identifier:
+
+        # original (path-returning call):
+        bfrd_table_path = get_glue_table_s3_location('credit_underwriting', 'bau_flows_response_data')
+
+        # migrated (hardcoded catalog ident — wrong):
+        bfrd_table_path = "credit_underwriting.bau_flows_response_data"
+
+    The variable name advertises a PATH (`_path` / `_location` / `_uri` /
+    `_s3_location` suffix); downstream consumers do
+    `spark.read.parquet(f'{bfrd_table_path}/load_date=...')`. Hardcoding a
+    catalog identifier breaks every consumer silently.
+
+    Heuristic: for each `<var>_(path|location|uri|s3_location) = <rhs>` line in
+    the original, if the rhs is a function call (contains parens) AND the
+    migrated assignment for the same var is a 2- or 3-part dotted string
+    literal with no slashes, flag as REGRESSION_DETECTED. Soft warning only —
+    prepends a comment to the migrated source; never auto-reverts. Skips
+    %scala / %sql cells.
+    """
+    if not original or not migrated:
+        return migrated
+    head = migrated.lstrip()
+    if head.startswith("%scala") or head.startswith("%sql"):
+        return migrated
+
+    orig_active = _active_lines(original)
+    mig_active  = _active_lines(migrated)
+
+    orig_vars = {m.group(1): m.group(2).strip() for m in _LOC_VAR_ASSIGN_RE.finditer(orig_active)}
+    mig_vars  = {m.group(1): m.group(2).strip() for m in _LOC_VAR_ASSIGN_RE.finditer(mig_active)}
+
+    regressed = []
+    for var, orig_val in orig_vars.items():
+        mig_val = mig_vars.get(var)
+        if mig_val is None:
+            continue
+        # Original looks like a function call (contains parens)
+        orig_is_call = "(" in orig_val and ")" in orig_val
+        # Migrated is a string literal
+        if not orig_is_call:
+            continue
+        is_string = (
+            (mig_val.startswith('"') and mig_val.endswith('"')) or
+            (mig_val.startswith("'") and mig_val.endswith("'"))
+        )
+        if not is_string:
+            continue
+        # Extract the literal content and check for catalog-identifier shape
+        content = mig_val[1:-1]
+        if "/" in content or ":" in content:
+            continue  # not a catalog ident — looks like a path/URI
+        if _CATALOG_IDENT_RE.match(content):
+            regressed.append((var, orig_val[:60], content))
+
+    if regressed:
+        tprint(f"[regression-check:path→ident] FIRED — {len(regressed)} regressed var(s): {[r[0] for r in regressed]}")
+        details = "; ".join(
+            f"{var} (was '{call}' → now \"{ident}\")"
+            for var, call, ident in regressed[:3]
+        )
+        warning = (
+            f"# Oracle tool modification: REGRESSION_DETECTED — path-returning "
+            f"call replaced with hardcoded catalog identifier. Variables that "
+            f"held path strings now hold catalog names; downstream consumers "
+            f"using them with spark.read.parquet/format/load will break. "
+            f"Affected: {details}. Fix: restore the call sites verbatim and "
+            f"body-swap the FUNCTION DEFINITION instead (never the call site).\n"
+        )
+        return warning + migrated
+    return migrated
 
 
 # ── Internal Notebook Path Rewriting ─────────────────────────────────
@@ -1771,7 +3613,15 @@ _SQL_KEYWORDS_RE = re.compile(
     r'FROM|JOIN|UPDATE|TRUNCATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE|'
     r'CREATE\s+(?:OR\s+REPLACE\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?|'
     r'INSERT\s+(?:INTO|OVERWRITE)(?:\s+TABLE)?|MERGE\s+INTO|'
-    r'DESCRIBE(?:\s+(?:TABLE|EXTENDED))?|DESC|REFRESH\s+TABLE|'
+    # DESCRIBE variants — list ALL the modifier keywords that can appear
+    # between DESCRIBE and the table identifier. Without these listed
+    # explicitly, e.g. `DESCRIBE DETAIL <tbl>` matches keyword=DESCRIBE +
+    # ident=DETAIL, and DETAIL gets a `default.default.` prefix —
+    # producing invalid SQL `DESCRIBE default.default.DETAIL <tbl>`.
+    # Delta Lake: DETAIL, HISTORY. Spark/Hive: TABLE, EXTENDED, FORMATTED,
+    # PARTITION. SHOW analogs are matched below in their own clause.
+    r'DESCRIBE(?:\s+(?:TABLE|EXTENDED|FORMATTED|DETAIL|HISTORY|PARTITION))?|DESC|'
+    r'REFRESH\s+TABLE|'
     r'CACHE\s+TABLE|UNCACHE\s+TABLE|ANALYZE\s+TABLE|MSCK\s+REPAIR\s+TABLE'
     r'))'
     r'\s+(`[^`]+`|[\w]+(?:\.[\w]+){0,2})'
@@ -1809,6 +3659,18 @@ def _normalize_sql_text(sql: str, changed_box: list) -> str:
         # Skip if first segment is a CTE name
         first_seg = ident.replace("`", "").split(".")[0].lower()
         if first_seg in cte_names:
+            return m.group(0)
+        # Regex-backtrack guard: when the SQL contains a `.format()` /
+        # f-string placeholder like `DROP TABLE IF EXISTS {}`, the `{}`
+        # does NOT match the ident pattern, so the regex backtracks and
+        # captures `IF` / `NOT` / `EXISTS` / DESCRIBE modifiers as the
+        # table identifier. Substituting these as if they were table
+        # names produces invalid SQL like
+        #   DESCRIBE default.default.DETAIL <tbl>
+        #   DROP TABLE default.default.IF EXISTS {}
+        # Reject any ident that is a SQL reserved keyword. See the
+        # _SQL_KEYWORD_NEVER_AS_IDENT module-level definition.
+        if ident.replace("`", "").upper() in _SQL_KEYWORD_NEVER_AS_IDENT:
             return m.group(0)
         new_ident, did_change = _to_three_part(ident)
         if did_change:
@@ -1911,6 +3773,159 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
         return f"oidlUtils{middle}{quote}{new_path}{quote}"
 
     modified = pattern.sub(_replace, source)
+
+    # ── Cassandra/Scylla → AIDP metastore (deterministic safety net) ──
+    # Handles the most common Cassandra patterns before the cell is sent to Opus, so
+    # we get correct output even if the LLM drifts. Applied ONLY to %scala cells
+    # that actually contain Cassandra references (no-op otherwise — cheap check).
+    # This is a TEMPORARY mapping: keyspace → schema, table name preserved.
+    # Anything fancier than the patterns below falls through to Opus + CELL_MIGRATE_PROMPT
+    # rules (see SCYLLADB → AIDP METASTORE MIGRATION section).
+    _has_cassandra = bool(_re.search(
+        r'\b(CassandraConnector|withSessionDo|SimpleStatement|session\.execute|'
+        r'system_schema|com\.datastax|org\.apache\.spark\.sql\.cassandra)\b',
+        modified,
+    ))
+    if _has_cassandra:
+        _scylla_changed = False
+        # 0a. Strip Cassandra/datastax imports — connector is not available on runtime cluster.
+        _before = modified
+        modified = _re.sub(
+            r'^\s*import\s+com\.datastax\.spark\.connector\..*$\n?',
+            '// Oracle tool modification: removed cassandra-spark-connector import (AIDP metastore migration)\n',
+            modified,
+            flags=_re.MULTILINE,
+        )
+        if modified != _before:
+            _scylla_changed = True
+
+        # 0b. Strip CassandraConnector(...).withSessionDo { ... } wrapper, keeping the body.
+        # The body has already been translated to use spark.sql() by the substitutions below,
+        # so `session` is no longer referenced — the wrapper is dead weight that ALSO requires
+        # cassandra-spark-connector to be present on the runtime cluster. Strip with
+        # brace-counting (regex can't reliably handle nested braces in the body).
+        def _strip_withsession_wrapper(text):
+            """Find CassandraConnector(...).withSessionDo { session => BODY } and inline BODY.
+            Hard-bounded to MAX_ITER strips per cell so a regression in the replacement
+            string can never cause an infinite loop."""
+            MAX_ITER = 32
+            anchor = _re.compile(r'CassandraConnector\s*\([^)]*\)\s*\.withSessionDo\s*\{')
+            out = text
+            iter_count = 0
+            while iter_count < MAX_ITER:
+                iter_count += 1
+                m = anchor.search(out)
+                if not m:
+                    return out, out != text
+                start = m.start()
+                brace_open = m.end() - 1  # position of '{'
+                depth = 1
+                i = brace_open + 1
+                while i < len(out) and depth > 0:
+                    c = out[i]
+                    if c == '{':
+                        depth += 1
+                    elif c == '}':
+                        depth -= 1
+                    i += 1
+                if depth != 0:
+                    # Unmatched brace — bail out without modifying
+                    return out, out != text
+                brace_close = i - 1
+                # Detect optional arrow: "session =>" or "_ =>" at start of body
+                inner = out[brace_open+1:brace_close]
+                arrow_m = _re.match(r'\s*(?:\w+|_)\s*=>\s*', inner)
+                body_offset = arrow_m.end() if arrow_m else 0
+                body = out[brace_open+1+body_offset:brace_close].strip("\n")
+                # Replace the entire `CassandraConnector(...).withSessionDo { ... }` with
+                # a comment + the de-wrapped body. The comment must NOT contain the literal
+                # regex anchor (CassandraConnector...withSessionDo...{) — otherwise the next
+                # iteration of the outer while-loop would re-match its own replacement string
+                # and recurse forever. Use safe paraphrasing instead.
+                replacement = (
+                    "// Oracle tool modification: Cassandra session wrapper stripped "
+                    "(AIDP metastore migration -- session variable is no longer used "
+                    "after body translation).\n"
+                    + body
+                )
+                out = out[:start] + replacement + out[brace_close+1:]
+            # unreachable
+
+        _before = modified
+        modified, _w_changed = _strip_withsession_wrapper(modified)
+        if _w_changed:
+            _scylla_changed = True
+
+        # 1. session.execute("DROP TABLE …") → spark.sql with IF EXISTS
+        _before = modified
+        modified = _re.sub(
+            r'session\.execute\(\s*s?"DROP TABLE\s+([^"]+?)"\s*\)',
+            r'spark.sql(s"DROP TABLE IF EXISTS \1")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 2. session.execute("TRUNCATE …") → spark.sql("TRUNCATE TABLE …")
+        _before = modified
+        modified = _re.sub(
+            r'session\.execute\(\s*s?"TRUNCATE\s+([^"]+?)"\s*\)',
+            r'spark.sql(s"TRUNCATE TABLE \1")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 3. system_schema.tables enumeration → SHOW TABLES IN $ks (handles both
+        #    .map(_.getString("table_name")) and .map(_.getString(0)) trailing forms)
+        _before = modified
+        modified = _re.sub(
+            r"session\.execute\(\s*s?\"SELECT table_name FROM system_schema\.tables "
+            r"WHERE keyspace_name\s*=\s*'\$(\w+)'\"\s*\)"
+            r"\s*\.all\(\)\s*\.asScala"
+            r"\s*\.map\(_\.getString\((?:\"table_name\"|0)\)\)",
+            r'spark.sql(s"SHOW TABLES IN $\1").collect().map(_.getString(1))',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 4. Bulk DataFrame Cassandra read → spark.read.table
+        _before = modified
+        modified = _re.sub(
+            r'spark\.read\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
+            r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
+            r'\s*\.load\(\s*\)',
+            r'spark.read.table(s"$\1.$\2")',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # 5. Bulk DataFrame Cassandra write → saveAsTable with overwrite (temporary mapping)
+        _before = modified
+        modified = _re.sub(
+            r'(\b\w+)\.write\s*\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
+            r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
+            r'\s*\.save\(\s*\)',
+            r'\1.write.mode("overwrite").saveAsTable(s"$\2.$\3")  '
+            r'// Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).'
+            r' Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.',
+            modified,
+        )
+        if modified != _before:
+            _scylla_changed = True
+        # If anything changed, prepend the temporary-mapping marker just below the %scala magic.
+        if _scylla_changed:
+            _marker = (
+                "// Oracle tool modification: ScyllaDB → AIDP metastore (temporary).\n"
+                "//   Cassandra Cluster/Session calls replaced with Spark catalog access\n"
+                "//   (keyspace = schema, table name preserved). Existence guards may be\n"
+                "//   needed at the call site if the metastore mirror is not yet populated.\n"
+                "//   Revisit if Scylla becomes directly reachable on AIDP."
+            )
+            _lines = modified.split("\n")
+            if _lines and _lines[0].strip().startswith("%scala"):
+                _lines.insert(1, _marker)
+            else:
+                _lines.insert(0, _marker)
+            modified = "\n".join(_lines)
 
     # Table refs → 3-part. spark.sql("...") / spark.table("...") usage in Scala
     # follows the same pattern as Python; the regex is language-agnostic.
@@ -2022,31 +4037,28 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
         if bad in modified:
             modified = modified.replace(bad, good)
 
-    # ── 11b. Triple-quote / unbalanced-quote table reads ───────────────
-    # Common typos:
-    #   spark.read.table("""X"")    → spark.read.table("X")
-    #   spark.read.table("""X""")   → spark.read.table("X")
-    #   spark.sql("""SELECT...")    → leave alone (legit triple-quote)
-    # Only collapse when the closing has FEWER quotes than opening (clear typo)
-    # and the inner content has no newlines (single-line literal).
-    def _fix_triple_quote_typo(m):
-        opener = m.group(1)   # 3 quotes
-        body   = m.group(2)   # content (no quotes inside)
-        closer = m.group(3)   # 1 or 2 quotes (mismatched)
-        # Use single-quote pair for the cleaned-up literal
-        q = opener[0]
-        return f'{q}{body}{q}'
-    modified = _re.sub(
-        r'(?<!["\'])(""")([^"\'\n]+?)(""|")(?!["\'])',
-        _fix_triple_quote_typo,
-        modified,
-    )
-    # Same for triple-single-quote typos
-    modified = _re.sub(
-        r"(?<!['\"])(''')([^\"'\n]+?)(''|')(?!['\"])",
-        _fix_triple_quote_typo,
-        modified,
-    )
+    # ── 11b. Triple-quote / unbalanced-quote table reads ──── REMOVED ──
+    # Previously this transform tried to fix mismatched triple-quote typos
+    # like `spark.read.table("""X"")` → `spark.read.table("X")`. The regex
+    # `(''')([^"'\n]+?)(''|')` looked for `'''<body><single-or-double-quote>`
+    # with body excluding any quote.
+    #
+    # Why this was REMOVED — Bug B (root-cause):
+    # Customer notebooks frequently deactivate code blocks by wrapping them
+    # in `'''...'''`. When the FIRST line of such a block contains an inner
+    # string literal (e.g., `'''lomlo = spark.read.format('org.apache.hudi')...`),
+    # the regex's non-greedy body stops at the first internal `'`, and that
+    # internal `'` is captured as a "mismatched closer". The replacement
+    # then strips TWO of the three opening quotes, producing
+    #   `'lomlo = spark.read.format('org.apache.hudi')...`
+    # which Python reads as an unterminated single-quoted string literal.
+    #
+    # We observed this Bug B firing in run-1 (7 cells) and run-5 (cell 23/201).
+    # Opus's call_fix loop eventually recovered each occurrence, but at the
+    # cost of extra API calls and risk of mis-fix. Removing the transform
+    # entirely is safer than trying to make the regex precise — real
+    # mismatched-triple-quote typos in customer code are very rare, and
+    # Opus's normal migration + fix pipeline handles them when they occur.
 
     # ── 11c. Strip inline comments from %run lines ─────────────────────
     # IPython parses everything after `%run <path>` as args/params — `# foo`
@@ -2128,52 +4140,28 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
             if ws_orig in modified:
                 modified = modified.replace(ws_orig, mig_path)
 
-    # ── 4. get_glue_table_s3_location → Unity Catalog table ref ──────
-    # Pattern A: <var> = get_glue_table_s3_location("db", "table")
-    #   → comment original, set <var> = "db.table" (so downstream spark.read.table(var) works)
-    # Works for same-cell AND different-cell because the variable itself carries the table ref.
-    _GLUE_PATH_RE = _re.compile(
-        r'^([ \t]*)(\w+)\s*=\s*get_glue_table_s3_location\s*\(\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']+)["\']\s*\)[ \t]*$',
-        _re.MULTILINE,
-    )
-
-    def _replace_glue_assign(m):
-        indent, var, db, table = m.group(1), m.group(2), m.group(3), m.group(4)
-        original = m.group(0)
-        return (
-            f"{indent}# Oracle tool modification: S3 path → Unity Catalog table ref (AIDP reads from catalog)\n"
-            f"{indent}# {original.lstrip()}\n"
-            f"{indent}{var} = \"{db}.{table}\""
-        )
-
-    modified = _GLUE_PATH_RE.sub(_replace_glue_assign, modified)
-
-    # ── 5. spark.read.format('org.apache.hudi').load(var) → spark.read.table(var) ──
-    # Pattern B: ..spark.read.format('org.apache.hudi').load(<var>)<chain>..
-    #   → comment original line, replace with spark.read.table(<var>)<chain>
-    # If Pattern A ran in a prior cell, <var> is already "db.table" string → works seamlessly.
-    _HUDI_READ_RE = _re.compile(
-        r'spark\.read\.format\s*\(\s*["\'](?:org\.apache\.)?hudi["\']\s*\)\.load\s*\(\s*(\w+)\s*\)'
-    )
-
-    if _HUDI_READ_RE.search(modified):
-        new_lines = []
-        for line in modified.split("\n"):
-            if _HUDI_READ_RE.search(line):
-                indent = len(line) - len(line.lstrip())
-                pad = " " * indent
-                fixed_line = _HUDI_READ_RE.sub(
-                    lambda m: f"spark.read.table({m.group(1)})",
-                    line,
-                )
-                new_lines.append(
-                    f"{pad}# Oracle tool modification: Hudi S3 read → spark.read.table (AIDP Unity Catalog)\n"
-                    f"{pad}# {line.lstrip()}\n"
-                    f"{fixed_line}"
-                )
-            else:
-                new_lines.append(line)
-        modified = "\n".join(new_lines)
+    # ── 4. get_glue_table_s3_location call-site rewrite REMOVED (2026-05-19) ─
+    # Earlier versions of this preprocess pattern-matched
+    #   <var> = get_glue_table_s3_location("db", "tbl")
+    # and rewrote the line to
+    #   <var> = "db.tbl"
+    # (a hardcoded catalog identifier). That was wrong: the variable name
+    # advertises a PATH (the helper returns a storage-location STRING on
+    # both Databricks and AIDP), and downstream code does
+    #   spark.read.parquet(f'{<var>}/load_date=...')
+    # which breaks when <var> holds a catalog identifier instead of a path.
+    # The function is now expected to be body-swapped at its DEFINITION
+    # SITE (see the AIDP LOCATION EXTRACTION rule in the prompts); call
+    # sites must stay unchanged. This deterministic call-site rewrite
+    # contradicted that contract.
+    #
+    # ── 5. spark.read.format('hudi').load(var) rewrite REMOVED (2026-05-19) ─
+    # Tied to rule 4 above — it converted Hudi path reads into
+    # spark.read.table calls assuming <var> was a catalog identifier
+    # set by rule 4. With rule 4 removed, <var> is still a path string,
+    # so the Hudi → spark.read.table conversion would now be wrong.
+    # Hudi-specific migrations (if needed) are handled by Opus per-cell
+    # with full prompt context.
 
     # ── 6. dbutils.widgets.get(...) → oidlUtils.parameters.getParameter(..., "") ──
     # Comment original line, add oidlUtils replacement directly below.
@@ -2334,7 +4322,7 @@ async def _inline_child_notebook(
                 for cell in nb.get("cells", []):
                     if cell.get("cell_type") == "code":
                         src = "".join(cell.get("source", []))
-                        if src.strip():
+                        if src.strip() and _CONFIG_MARKER not in src:
                             child_cells.append(src)
                 log.log(f"    [child:{child_path.split('/')[-1]}] Loaded from in-memory cache ({len(child_cells)} code cells)")
                 break
@@ -2372,7 +4360,13 @@ if not found_path:
 if found_path:
     with open(found_path) as f:
         nb = json.load(f)
-    code_cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    # Skip the AIDP config cell (prepended at save time by process_notebook).
+    # Including it shifts every real cell by one on save-back.
+    _CFG_MARKER = '# AIDP performance configuration'
+    code_cells = [i for i, c in enumerate(nb.get('cells', []))
+                  if c.get('cell_type') == 'code'
+                  and ''.join(c.get('source', [])).strip()
+                  and _CFG_MARKER not in ''.join(c.get('source', []))]
     print(json.dumps({{'count': len(code_cells), 'indices': code_cells, 'resolved_path': found_path}}))
 """, timeout=30)
             count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
@@ -2408,7 +4402,7 @@ src = ''.join(nb['cells'][{idx}].get('source', []))
 print(src)
 """, timeout=30)
                 cell_src = _unwrap_aidp_text(format_outputs(cell_result.get("outputs", [])))
-                if cell_src.strip():
+                if cell_src.strip() and _CONFIG_MARKER not in cell_src:
                     child_cells.append(cell_src)
 
     # --- Source 3: Try migrated copy via direct open() (bypass FUSE os.path.exists) ---
@@ -2458,7 +4452,13 @@ import json
 try:
     with open('{safe_mig}') as f:
         nb = json.load(f)
-    cells = [i for i, c in enumerate(nb.get('cells', [])) if c.get('cell_type') == 'code' and ''.join(c.get('source', [])).strip()]
+    # Skip the AIDP config cell (prepended at save time). Including it would
+    # shift every real cell by one when the save-back applies migrated_child_cells.
+    _CFG_MARKER = '# AIDP performance configuration'
+    cells = [i for i, c in enumerate(nb.get('cells', []))
+             if c.get('cell_type') == 'code'
+             and ''.join(c.get('source', [])).strip()
+             and _CFG_MARKER not in ''.join(c.get('source', []))]
     print(json.dumps({{'ok': True, 'count': len(cells), 'cells': [{{'src': ''.join(nb['cells'][i].get('source', []))}} for i in cells]}}))
 except FileNotFoundError:
     print(json.dumps({{'ok': False}}))
@@ -2468,7 +4468,8 @@ except Exception as e:
                 read_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
                 read_data = json.loads(read_output)
                 if read_data.get("ok"):
-                    child_cells = [c["src"] for c in read_data["cells"] if c["src"].strip()]
+                    child_cells = [c["src"] for c in read_data["cells"]
+                                   if c["src"].strip() and _CONFIG_MARKER not in c["src"]]
                     log.log(f"    [child:{child_path.split('/')[-1]}] Loaded migrated copy from {os.path.basename(mig_path)} ({len(child_cells)} code cells)")
                     break
             except Exception:
@@ -2646,6 +4647,13 @@ except Exception as e:
         for attempt in range(MAX_CHILD_RETRIES):
             # Strip any existing fix log comment before execution (don't execute comments)
             exec_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            # Write-redirect (tool-only): same protection as the parent cell
+            # path. Child cells may write to OCI/tables too — must be
+            # redirected so customer data is never touched. Reads use any
+            # redirects previously registered by parent or earlier child
+            # cells (job-wide map).
+            exec_code = _apply_write_redirects(exec_code, source_op_hint=f"child-cell-{ci}")
+            exec_code = _apply_read_redirects(exec_code)
 
             try:
                 result = await session.execute(exec_code, timeout=14400)
@@ -2725,6 +4733,9 @@ except Exception as e:
                     current_code = await call_fix(exec_code, _compact_output_for_llm(output), [], attempt + 1,
                                                   extra_context=fix_context, session=session, log_fn=log.log,
                                                   notebook_path=child_path)
+                    current_code = _fix_path_replace_idempotency(current_code)
+                    current_code = _detect_table_to_path_regression(child_source, current_code)
+                    current_code = _detect_path_returning_to_identifier_regression(child_source, current_code)
                     # Record what changed
                     if current_code != prev_code:
                         # Generate a brief diff description
@@ -2843,6 +4854,55 @@ except Exception as e:
         log.log(f"    [child:{child_name}] WARNING: child_path not under MIGRATED_BASE, skipping save-back to protect original: {child_path}")
         return {"status": "ok", "cells_ok": cells_ok, "cells_fixed": cells_fixed}
 
+    # Tripwire: confirm the on-disk file's non-config code-cell count matches
+    # migrated_child_cells before save-back. A mismatch means the file has
+    # drifted (e.g. previously mangled by the config-cell off-by-one bug, or
+    # extra cells crept in). Saving anyway would propagate the corruption.
+    # Skip save-back, surface the drift, and require manual file deletion +
+    # re-run to regenerate the dep cleanly.
+    safe_path_check = child_path.replace("'", "\\'")
+    try:
+        check_result = await session.execute(f"""
+import json
+try:
+    with open('{safe_path_check}') as f:
+        _nb = json.load(f)
+    _CFG_MARKER = '# AIDP performance configuration'
+    _count = 0
+    for c in _nb.get('cells', []):
+        if c.get('cell_type') != 'code':
+            continue
+        _src = ''.join(c.get('source', []))
+        if not _src.strip():
+            continue
+        if _CFG_MARKER in _src:
+            continue
+        _count += 1
+    print(_count)
+except Exception as _e:
+    print('ERR:' + str(_e)[:200])
+""", timeout=30)
+        check_out = _unwrap_aidp_text(format_outputs(check_result.get("outputs", []))).strip()
+        on_disk_count = int(check_out) if check_out.isdigit() else -1
+    except Exception:
+        on_disk_count = -1
+
+    if on_disk_count >= 0 and on_disk_count != len(migrated_child_cells):
+        log.log(
+            f"    [child:{child_name}] TRIPWIRE: on-disk has {on_disk_count} real code cells "
+            f"but migrated_child_cells has {len(migrated_child_cells)} — drift detected, "
+            f"skipping save-back to avoid corrupting the file. "
+            f"Delete {child_path} and re-run to regenerate it cleanly."
+        )
+        return {
+            "status": "error",
+            "error": (f"Cell-count drift for {child_path}: "
+                      f"on-disk={on_disk_count}, migrated={len(migrated_child_cells)}. "
+                      f"Delete the file and re-run."),
+            "cells_ok": cells_ok,
+            "cells_fixed": cells_fixed,
+        }
+
     # Rewrite ALL code cells in the notebook — not just diffs.
     # The file on disk may have an AIDP_SPARK_CONFIG_CELL prepended by dep
     # migration, which shifts code_idx by 1.  If child_cells were loaded from
@@ -2918,6 +4978,18 @@ print(f'Replaced {{replaced}}/{{code_idx}} cells (config_offset={{config_offset}
         import re as _re
         _exit_val_match = _re.search(r'NotebookExit[:\s]*(.+)', exit_output)
         result["exit_value"] = _exit_val_match.group(1).strip().strip("'\"") if _exit_val_match else ""
+
+    # NOTE: Previously called _install_writer_interceptors() here to wrap
+    # customer wrapper functions (createTable, drop_table, etc.) in the
+    # kernel namespace at runtime. That approach was REPLACED with the
+    # cell-text AST rewrite in _apply_wrapper_call_redirect() — the
+    # interceptor's session-state dependency caused data-safety issues when
+    # the AIDP kernel session died mid-task (writes escaped redirect because
+    # Opus inline-defined the wrapper functions without our wrapping).
+    # The cell-text rewrite has no kernel-state dependency; it's applied
+    # to every cell's exec_code before send. The runtime install functions
+    # are kept in the file as dormant code in case of future revival.
+
     return result
 
 
@@ -3082,6 +5154,9 @@ async def process_notebook(
             log.log(f"Analysis complete: {len(cell_plans)} cell plans")
 
         # ── Step 1b: Install missing Python packages upfront ──
+        local_module_src_roots = []
+        local_mirror_root_orig = ""
+        local_mirror_root_dst = ""
         if run_all and not DIRECT_EXECUTE:
             all_imports = set()
             for plan in cell_plans:
@@ -3090,11 +5165,21 @@ async def process_notebook(
                 try:
                     from cluster_lifecycle import ensure_requirements_installed
                     job_output_path = f"{OUTPUT_BASE}/{job_name}"
-                    installed = await ensure_requirements_installed(
+                    install_result = await ensure_requirements_installed(
                         session.cluster_id, session, list(all_imports),
-                        job_output_path, timeout=600)
+                        job_output_path, timeout=600,
+                        notebook_paths=[notebook_path],
+                        migrated_base=MIGRATED_BASE)
+                    installed = install_result.get("installed", [])
+                    local_module_src_roots = install_result.get("src_roots", [])
+                    local_mirror_root_orig = install_result.get("mirror_root_orig", "")
+                    local_mirror_root_dst = install_result.get("mirror_root_dst", "")
                     if installed:
                         log.log(f"Installed {len(installed)} missing packages: {', '.join(installed)}")
+                    if local_module_src_roots:
+                        log.log(f"Local-module src roots (will be added to sys.path): {', '.join(local_module_src_roots)}")
+                    if local_mirror_root_dst:
+                        log.log(f"Local source MIRRORED: {local_mirror_root_orig} -> {local_mirror_root_dst}")
                 except Exception as e:
                     log.log(f"Package install warning: {e}")
 
@@ -3104,10 +5189,23 @@ async def process_notebook(
                 params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
                 await session.execute(params_code, timeout=30)
             notebook_dir = os.path.dirname(notebook_path)
+            # Local in-tree modules: prepend their src roots to sys.path so
+            # `import system_config` / `from modules.config import …` resolve
+            # without Opus having to add them manually each retry.
+            local_syspath_block = ""
+            if local_module_src_roots:
+                local_syspath_block = (
+                    "import sys as _sys\n"
+                    + "".join(
+                        f"if {root!r} not in _sys.path: _sys.path.insert(0, {root!r})\n"
+                        for root in local_module_src_roots
+                    )
+                )
             bootstrap = (
                 "from aidp_compat import dbutils, displayHTML, sql, translate_path, set_notebook_dir\n"
                 # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
                 + f"set_notebook_dir({notebook_dir!r})\n"
+                + local_syspath_block
                 # Spark performance configs — also prepended as the first artifact cell (see below)
                 # so they apply both during migration testing and when customers run the artifact.
                 + AIDP_SPARK_CONFIG_CELL
@@ -3117,6 +5215,49 @@ async def process_notebook(
                 + AIDP_THROTTLE_HARDENING_CELL
             )
             await session.execute(bootstrap, timeout=30)
+            # ── Write per-task manifest_params.json on the cluster ─────
+            # The `oidlUtils` global is already wrapped by the cluster-session
+            # bootstrap snippet (in job_migrate_from_workflow.py). That wrapper
+            # reads from `manifest_params.json` on each `getParameter` call.
+            # Here we write the current task's manifest parameters so the
+            # wrapper picks them up. The wrapper survives cluster-session
+            # recycles because the snippet is replayed on every fresh kernel,
+            # and the file on /Workspace persists across kernels.
+            #
+            # The verification probe runs through the wrapper and prints the
+            # verdict to the migration log so we can detect silent breakage.
+            if parameters:
+                mp_file = f"{OUTPUT_BASE}/{job_name}/manifest_params.json"
+                write_mp_code = f"""
+import json, os
+_MP_FILE = {mp_file!r}
+_params = {parameters!r}
+os.makedirs(os.path.dirname(_MP_FILE), exist_ok=True)
+with open(_MP_FILE, 'w') as _f:
+    json.dump(_params, _f)
+# Verification probe — confirm the wrapper picks up the new params
+_probe_key = next(iter(_params)) if _params else None
+if _probe_key:
+    _probe = oidlUtils.parameters.getParameter(_probe_key, '__SENTINEL_NOT_BRIDGED__')
+    _expected = _params.get(_probe_key)
+    _wrapper_type = type(oidlUtils).__name__
+    if _probe == _expected:
+        print(f'[AIDP-BRIDGE] OK (manifest_params written, {{len(_params)}} params, wrapper={{_wrapper_type}}, probe-match on {{_probe_key!r}})')
+    elif _probe == '__SENTINEL_NOT_BRIDGED__':
+        print(f'[AIDP-BRIDGE] FAIL (wrapper={{_wrapper_type}}, probe sentinel returned — bootstrap snippet did not install wrapper)')
+    else:
+        print(f'[AIDP-BRIDGE] FAIL (wrapper={{_wrapper_type}}, probe returned unexpected: {{_probe!r}})')
+else:
+    print(f'[AIDP-BRIDGE] noop (no params)')
+"""
+                _r = await session.execute(write_mp_code, timeout=30)
+                _bridge_stdout = format_outputs(_r.get("outputs", [])).strip()
+                for _line in _bridge_stdout.splitlines():
+                    if "[AIDP-BRIDGE]" in _line:
+                        log.log(_line)
+                        break
+                else:
+                    log.log(f"[AIDP-BRIDGE] WARNING: no verdict in manifest-params write: {_bridge_stdout[:200]!r}")
             # Runtime-only toPandas() safety — prevents driver OOM during execution.
             # NOT saved in the migrated notebook.
             await session.execute(AIDP_TOPANDAS_SAFETY, timeout=30)
@@ -3139,6 +5280,15 @@ async def process_notebook(
         monitor_decisions = []
         job_should_stop = False
         migration_notes = []
+        # Data-recovery state (per-task):
+        #   cells_data_substituted — passed via OK_DATA_SUBSTITUTED path
+        #   cells_data_unavailable — failed after recovery exhausted dates
+        #   cells_not_validated    — migrated code-only after task_validation_stop
+        #   task_validation_stop   — once True, remaining cells skip execution
+        cells_data_substituted = 0
+        cells_data_unavailable = 0
+        cells_not_validated = 0
+        task_validation_stop = False
 
         # Track whether an unconditional notebook.exit() has been seen in a prior cell.
         # If yes, all subsequent cells are unreachable — copy them as-is, skip analysis/migration/execution.
@@ -3202,16 +5352,46 @@ async def process_notebook(
             cell_plan = cell_plans[i] if i < len(cell_plans) else {}
             cell_plan_text = render_cell_plan(cell_plan) if cell_plan else ""
             accumulated_ctx = cell_context.render() if cell_context else ""
+            # Local-module mirror context — included in every cell migrate / fix
+            # so Opus only writes to the mirror copy, never the customer source.
+            mirror_ctx = ""
+            if local_mirror_root_dst:
+                mirror_ctx = (
+                    "\n=== LOCAL MODULE SOURCE MIRROR ===\n"
+                    f"Customer source tree (READ-ONLY, NEVER MODIFY): {local_mirror_root_orig}\n"
+                    f"Mirror copy (writable, ALL patches go here): {local_mirror_root_dst}\n"
+                    "Rules:\n"
+                    f"- sys.path is already configured to load local modules from {local_mirror_root_dst}.\n"
+                    "- If you need to patch a local .py file (e.g. fix a syntax error, comment out\n"
+                    "  Databricks-only code), rewrite the path so it points at the MIRROR copy.\n"
+                    f"  Example: '{local_mirror_root_orig}/modules/utils/foo.py'\n"
+                    f"       →  '{local_mirror_root_dst}/modules/utils/foo.py'\n"
+                    f"- NEVER write to any path that starts with {local_mirror_root_orig}.\n"
+                )
             # TODO: table names are same on AIDP (just default. prefix for 3-part names), full catalog not needed
             # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
-            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}"
+            cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}{mirror_ctx}"
 
             # ── Check if this is a Slack/notification/external URL cell — preserve as Raw ──
             stripped_source = source.strip()
-            _slack_markers = ["slack", "webhook", "send_slack", "slack_alert",
-                              "hooks.slack.com", "navi-ppl.in", "ds-internal-gateway"]
+            _slack_markers = [
+                "slack", "webhook", "send_slack", "slack_alert",
+                "hooks.slack.com", "navi-ppl.in", "ds-internal-gateway",
+                # Slack SDK API method/import markers — catches `client.chat_postMessage(...)`,
+                # `WebClient(...)`, `from slack_sdk import ...`, etc.
+                "chat_postmessage", "slack_sdk", "webhookclient", "slackclient",
+            ]
             source_lower = stripped_source.lower()
-            if any(m in source_lower for m in _slack_markers):
+            _is_notification = any(m in source_lower for m in _slack_markers)
+            # Slack ID syntax heuristic: channel IDs (C[A-Z0-9]{8,} passed as
+            # channel=) or user mentions (@U[A-Z0-9]{8,}) are extremely
+            # Slack-specific. Catches cells that import Slack via aliased names
+            # we wouldn't otherwise match. Case-sensitive (Slack IDs are upper).
+            if not _is_notification and re.search(
+                    r"channel\s*=\s*['\"]C[A-Z0-9]{8,}|@U[A-Z0-9]{8,}",
+                    stripped_source):
+                _is_notification = True
+            if _is_notification:
                 raw_cell = copy.deepcopy(cell)
                 raw_cell["cell_type"] = "raw"
                 raw_cell["outputs"] = []
@@ -3374,7 +5554,16 @@ async def process_notebook(
                     # Child notebooks (e.g. 00_dream_utils) may overwrite dbutils with a
                     # different instance that has empty widgets. This restores parameters
                     # from the AIDP_PARAMS env var into whatever dbutils is currently active.
+                    # ALSO re-applies the oidlUtils.parameters.getParameter bridge in case a
+                    # child notebook reset/replaced the native module attribute.
                     if parameters and run_all:
+                        # Re-inject job parameters into dbutils after %run.
+                        # Child notebooks (e.g. 00_dream_utils) may overwrite dbutils with a
+                        # different instance that has empty widgets. The oidlUtils wrapper
+                        # is installed by the cluster-session bootstrap snippet and reads
+                        # from manifest_params.json on every call — it survives %run
+                        # without needing to be re-installed here. We only need to refresh
+                        # dbutils.widgets so any code that reads them sees the right values.
                         await session.execute("""
 import os, json
 _p = os.environ.get('AIDP_PARAMS')
@@ -3426,22 +5615,54 @@ if _p and 'dbutils' in dir():
                     # Skip AI migration — preserve cell as-is
                     migrated_code = source
                 else:
-                    # ── Migrate this cell with Opus (with tool use for path exploration) ──
-                    migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
-                        f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
-                        session=session, max_tokens=128000, log_fn=log.log)
-                    total_tokens += usage["input"] + usage["output"]
+                    # ── First-try optimization ───────────────────────────────
+                    # Apply only the deterministic mechanical transforms (S3→OCI,
+                    # %run path rewrite, idempotent prefix fix). If the resulting
+                    # candidate contains no Databricks-specific markers, skip the
+                    # upfront CELL_MIGRATE_PROMPT call entirely — the execute+
+                    # verify+fix loop downstream will execute it as-is and only
+                    # invoke FIX_PROMPT (call_fix) if it actually fails. This
+                    # eliminates over-migration on cells that work as-is.
+                    _candidate = _apply_s3_translations(source)
+                    _candidate = _rewrite_internal_paths(_candidate, MIGRATED_BASE, notebook_path, dep_path_map)
+                    _candidate = _fix_path_replace_idempotency(_candidate)
 
-                    # Clean response - extract code, strip explanation text
-                    migrated_code = _extract_code_from_response(migrate_resp)
+                    if not _has_databricks_markers(_candidate):
+                        # No Databricks markers — try as-is on the cluster.
+                        # call_fix in the execute+verify+fix loop is the safety
+                        # net if the cell still fails for a reason we missed.
+                        migrated_code = _add_missing_imports(_candidate)
+                        log.log(f"Cell {i}/{total_cells}: AS_IS_CANDIDATE — no DB markers, will try as-is")
+                        if migrated_code != source:
+                            migration_notes.append(f"Cell {i}: deterministic transforms only (no Opus)")
+                    else:
+                        # ── Migrate this cell with Opus (with tool use for path exploration) ──
+                        migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
+                            f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
+                            session=session, max_tokens=128000, log_fn=log.log)
+                        total_tokens += usage["input"] + usage["output"]
 
-                    # Deterministic post-Opus transforms (S3→OCI, path fix, missing imports)
-                    migrated_code = _apply_s3_translations(migrated_code)
-                    migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
-                    migrated_code = _add_missing_imports(migrated_code)
+                        # Clean response - extract code, strip explanation text
+                        migrated_code = _extract_code_from_response(migrate_resp)
 
-                    if migrated_code != source:
-                        migration_notes.append(f"Cell {i}: migrated by Opus")
+                        # Deterministic post-Opus transforms (S3→OCI, path fix, missing imports)
+                        migrated_code = _apply_s3_translations(migrated_code)
+                        migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
+                        migrated_code = _fix_path_replace_idempotency(migrated_code)
+                        migrated_code = _detect_table_to_path_regression(source, migrated_code)
+                        migrated_code = _detect_path_returning_to_identifier_regression(source, migrated_code)
+                        migrated_code = _add_missing_imports(migrated_code)
+
+                        # Sanity-check the migrated cell for known path-mangling patterns
+                        # (doubled MIGRATED_BASE, .ipynb<digit>.ipynb basename mangling,
+                        # doubled .ipynb suffix). Pure logging; does not block the cell.
+                        _path_issues = _validate_migrated_run_paths(migrated_code, MIGRATED_BASE)
+                        for _issue in _path_issues:
+                            log.log(f"Cell {i}: WARN path-validator: {_issue}")
+                            migration_notes.append(f"Cell {i}: path-validator: {_issue}")
+
+                        if migrated_code != source:
+                            migration_notes.append(f"Cell {i}: migrated by Opus")
 
             # ── Rewrite notebook.run() paths to migrated locations ──
             if is_nb_run_cell and dep_path_map:
@@ -3501,17 +5722,60 @@ if _p and 'dbutils' in dir():
                     break
                 continue
 
+            # ── Task validation stop: code-only continuation ───────────
+            # Set after a prior cell hit DATA_UNAVAILABLE_AT_MIGRATION. Subsequent
+            # cells get their code migrated but NOT executed — saved notebook is
+            # complete end-to-end; customer-runtime validates execution.
+            if task_validation_stop:
+                log.log(f"Cell {i}/{total_cells}: MIGRATED_NOT_VALIDATED — code-only (task validation halted earlier)")
+                cell_results.append({"cell": i, "status": "MIGRATED_NOT_VALIDATED",
+                                     "code": migrated_code[:1000]})
+                cells_not_validated += 1
+                _cell_history.append({
+                    "index":          len(_cell_history),
+                    "notebook_path":  notebook_path,
+                    "cell_idx":       i,
+                    "summary":        "MIGRATED_NOT_VALIDATED (data unavailable upstream)",
+                    "final_code":     migrated_code[:3000],
+                    "output_preview": "",
+                    "status":         "migrated_not_validated",
+                    "is_child":       False,
+                    "last_note":      "",
+                })
+                continue
+
             # ── Execute + Verify + Fix loop (up to 10 attempts) ──
             MAX_CELL_RETRIES = 5
             current_code = migrated_code
             cell_passed = False
             orig_output = original_outputs[i] if i < len(original_outputs) else None
             _current_cell_notes.clear()
+            # Per-cell data-recovery state. recovery_override is the EXEC-only
+            # override block (date-substitution); recovery_attempted is set
+            # the first time we try recovery, so we don't retry on every
+            # attempt. original_failure_was_empty_data is set if attempt 0's
+            # failure had an empty-data signature — used at max-retries to
+            # decide between DATA_UNAVAILABLE_AT_MIGRATION (skip-and-continue)
+            # vs FAILED (existing terminal-failure behavior).
+            recovery_override = ""
+            recovery_attempted = False
+            original_failure_was_empty_data = False
 
             for attempt in range(MAX_CELL_RETRIES):
+                # Compose the EXEC code: prepend the recovery override (if any)
+                # to the in-memory current_code. The override is NEVER saved
+                # to disk — only used for cluster execution.
+                exec_code = (recovery_override + current_code) if recovery_override else current_code
+                # ── Write-redirect (tool-only): never touch customer data ──
+                # Detect writes/DML/DDL targets; record them in the job-wide
+                # redirect map; substitute redirected destinations in EXEC
+                # code only (current_code stays clean for save-back). Then
+                # apply read-redirect for any target prior cells wrote to.
+                exec_code = _apply_write_redirects(exec_code, source_op_hint=f"cell-{i}")
+                exec_code = _apply_read_redirects(exec_code)
                 # ── Execute ──
                 try:
-                    result = await session.execute(current_code, timeout=14400)
+                    result = await session.execute(exec_code, timeout=14400)
                 except Exception as exec_err:
                     log.log(f"Cell {i}: session error: {str(exec_err)[:100]}")
                     if session_pool:
@@ -3526,7 +5790,7 @@ if _p and 'dbutils' in dir():
                                 try: await session.execute(prev_code, timeout=60)
                                 except: pass
                             log.log(f"Cell {i}: reconnected, retrying...")
-                            result = await session.execute(current_code, timeout=14400)
+                            result = await session.execute(exec_code, timeout=14400)
                         except:
                             result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(exec_err)[:200]}]}
                     else:
@@ -3560,7 +5824,7 @@ if _p and 'dbutils' in dir():
                     except Exception as replay_err:
                         log.log(f"Cell {i}/{total_cells}: bootstrap replay failed: {replay_err}")
                     log.log(f"Cell {i}/{total_cells}: retrying cell after reconnect...")
-                    result = await session.execute(current_code, timeout=14400)
+                    result = await session.execute(exec_code, timeout=14400)
                     raw_outputs = result.get("outputs", [])
                     output = format_outputs(raw_outputs)
                     status = result.get("status", "error")
@@ -3602,8 +5866,15 @@ if _p and 'dbutils' in dir():
                 if status != "ok":
                     verification_issues.append(f"Execution error: {output[:500]}")
                 else:
-                    # Check 1: Error patterns in stdout (exclude warnings)
-                    error_patterns = ["Traceback", "Exception:", "FileNotFoundError", "NameError", "TypeError", "ModuleNotFoundError", "ImportError", "AttributeError", "KeyError", "ValueError"]
+                    # Check 1: Error patterns in stdout (exclude warnings).
+                    # Each exception-name pattern requires a trailing ':' so it matches
+                    # Python's actual traceback format (`ValueError: foo`) but NOT bare
+                    # occurrences inside printed source code (e.g., a cell that prints
+                    # `inspect.getsource(createTable)` where createTable contains a
+                    # legitimate `raise ValueError(...)` line — this used to trip a
+                    # false-positive VERIFY FAIL that exhausted call_fix's 5 attempts
+                    # and failed otherwise-clean tasks).
+                    error_patterns = ["Traceback", "Exception:", "FileNotFoundError:", "NameError:", "TypeError:", "ModuleNotFoundError:", "ImportError:", "AttributeError:", "KeyError:", "ValueError:"]
                     # Lines that are warnings, not errors
                     warning_patterns = ["WARN", "WARNING", "should be int, but was", "deprecated", "FutureWarning", "UserWarning", "DeprecationWarning"]
                     for pat in error_patterns:
@@ -3741,7 +6012,21 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                             nb_outputs.append({"output_type": "error", "ename": ro.get("ename", ""), "evalue": ro.get("evalue", ""), "traceback": clean_tb})
                     migrated_cells[-1]["outputs"] = nb_outputs
 
-                    if attempt > 0:
+                    if recovery_override:
+                        # Cell passed with date-substitution override. Track
+                        # separately from cells_fixed — this isn't a code
+                        # fix, it's a test-only data substitution. The saved
+                        # source is current_code (override exists ONLY in
+                        # exec_code, never persisted). Defense-in-depth:
+                        # strip any stray override block before saving.
+                        cells_data_substituted += 1
+                        migrated_cells[-1]["source"] = [_strip_data_recovery_block(current_code)]
+                        migration_notes.append(
+                            f"Cell {i}: OK_DATA_SUBSTITUTED — code validated on cluster "
+                            f"using dates substituted from upstream table; "
+                            f"customer's original date filter saved unchanged"
+                        )
+                    elif attempt > 0:
                         cells_fixed += 1
                         migrated_cells[-1]["source"] = [current_code]
                         migration_notes.append(f"Cell {i}: auto-fixed (attempt {attempt})")
@@ -3754,15 +6039,19 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                             match_detail = "differs"
 
                     cell_results.append({
-                        "cell": i, "status": "ok",
-                        "attempts": attempt + 1, "fixed": attempt > 0,
+                        "cell": i, "status": ("OK_DATA_SUBSTITUTED" if recovery_override else "ok"),
+                        "attempts": attempt + 1, "fixed": (attempt > 0 and not recovery_override),
+                        "data_substituted": bool(recovery_override),
                         "code": current_code[:2000], "output": (output or "")[:3000],
                         "original_output": (orig_output[:1000] if orig_output else None),
                         "output_match": match_detail,
                     })
                     cells_ok += 1
-                    fix_note = f" (fixed attempt {attempt})" if attempt > 0 else ""
-                    log.log(f"Cell {i}/{total_cells}: OK{fix_note}")
+                    if recovery_override:
+                        log.log(f"Cell {i}/{total_cells}: OK_DATA_SUBSTITUTED (dates from upstream table; saved code unchanged)")
+                    else:
+                        fix_note = f" (fixed attempt {attempt})" if attempt > 0 else ""
+                        log.log(f"Cell {i}/{total_cells}: OK{fix_note}")
 
                     # Update accumulated cell context
                     output_preview = _unwrap_aidp_text(output[:200]) if output else ""
@@ -3845,7 +6134,8 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                             log.log(f"  [auto-install] Missing module '{_missing_mod}' — installing via cluster libraries API ({len(_auto_installed_modules)}/{_MAX_AUTO_INSTALLS})...")
                             _installed = await install_missing_package(
                                 session.cluster_id, session, _missing_mod,
-                                job_output_path, timeout=600)
+                                job_output_path, timeout=600,
+                                notebook_paths=[notebook_path])
                             if _installed:
                                 log.log(f"  [auto-install] {_missing_mod} installed — retrying cell")
                                 continue  # retry same attempt without incrementing
@@ -3857,6 +6147,13 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 
                 consecutive_failures += 1
                 issue_summary = "; ".join(verification_issues)
+                # Classify the FIRST failure (attempt 0) as empty-data or
+                # not. This tag drives the terminal-failure branch below —
+                # empty-data → DATA_UNAVAILABLE_AT_MIGRATION (continue with
+                # code-only), code error → FAILED (existing terminal-stop).
+                if attempt == 0 and not original_failure_was_empty_data:
+                    if _is_empty_data_failure(output or "", current_code):
+                        original_failure_was_empty_data = True
                 log.log(f"Cell {i}/{total_cells}: VERIFY FAIL (attempt {attempt+1}/{MAX_CELL_RETRIES}): {issue_summary[:300]}")
                 if output:
                     # Log full output for debugging
@@ -3930,6 +6227,42 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     _current_cell_notes.clear()
                     break
 
+                # ── Data-recovery attempt (ONE-SHOT, READ-ONLY cells only) ─
+                # If this is an empty-data failure and we haven't tried
+                # recovery yet, ask Opus to identify the date variable and
+                # the upstream table, query the table for actually available
+                # dates, and build an EXEC-only override block. The override
+                # is prepended to the cell on retry; the saved cell stays
+                # byte-identical to the customer's original.
+                # READ_ONLY restriction: WRITE cells (saveAsTable, .write.*,
+                # etc.) are NEVER given substituted dates — a write with
+                # wrong dates would corrupt destinations.
+                if (not recovery_attempted
+                        and _is_empty_data_failure(output or "", current_code)
+                        and not _is_write_cell(current_code)
+                        and not DIRECT_EXECUTE):
+                    recovery_attempted = True
+                    log.log(f"Cell {i}/{total_cells}: empty-data failure detected — attempting data recovery")
+                    try:
+                        _override = await attempt_data_recovery(
+                            current_code, output or "", session,
+                            notebook_path=notebook_path, log_fn=log.log,
+                        )
+                    except Exception as _rec_err:
+                        log.log(f"Cell {i}/{total_cells}: data recovery error: {str(_rec_err)[:200]}")
+                        _override = None
+                    if _override:
+                        recovery_override = _override
+                        log.log(f"Cell {i}/{total_cells}: recovery override built, retrying with substituted dates")
+                        # Re-enter the loop — exec_code will be recomputed
+                        # with the override prepended for execution. attempt
+                        # increments naturally (Python for-loop semantics).
+                        continue
+                    else:
+                        log.log(f"Cell {i}/{total_cells}: data recovery did not yield a viable override; falling through to call_fix")
+                        # Fall through to call_fix below in case the cell ALSO
+                        # has a code-side issue that Opus can fix.
+
                 if attempt < MAX_CELL_RETRIES - 1:
                     try:
                         spark_logs = fetch_recent_spark_errors(session.cluster_id, minutes_back=2)
@@ -3942,52 +6275,149 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         if spark_logs:
                             fix_context += f"\n\n{spark_logs}"
                         fix_context += f"\n\nVerification issues: {issue_summary}"
+                        # Local-module mirror — Opus must patch the MIRROR, not the customer source
+                        if local_mirror_root_dst:
+                            fix_context += (
+                                "\n\n=== LOCAL MODULE SOURCE MIRROR ===\n"
+                                f"Customer source tree (READ-ONLY, NEVER MODIFY): {local_mirror_root_orig}\n"
+                                f"Mirror copy (writable, ALL patches go here): {local_mirror_root_dst}\n"
+                                f"- sys.path already loads local modules from {local_mirror_root_dst}.\n"
+                                "- If you need to patch a local .py file (syntax fix, comment out Databricks-only code),\n"
+                                f"  rewrite the path to point at the mirror, replacing the '{local_mirror_root_orig}' prefix with '{local_mirror_root_dst}'.\n"
+                                f"- NEVER write to any path that starts with {local_mirror_root_orig}.\n"
+                            )
                         # Include evaluator's fix suggestion
                         eval_fix = locals().get('eval_fix_suggestion', '')
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
                         current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
+                        current_code = _fix_path_replace_idempotency(current_code)
+                        current_code = _detect_table_to_path_regression(source, current_code)
+                        current_code = _detect_path_returning_to_identifier_regression(source, current_code)
                         total_tokens += 500
                     except:
                         break
                 else:
-                    log.log(f"Cell {i}/{total_cells}: FAILED after {MAX_CELL_RETRIES} attempts - FAILING JOB")
-                    cell_results.append({"cell": i, "status": "error", "attempts": MAX_CELL_RETRIES, "code": current_code[:1000], "output": (output or "")[:2000]})
-                    cells_failed += 1
-                    job_should_stop = True  # fail the job after 10 retries on a single cell
-                    # Record failure in history
-                    cell_summary = (cell_plan.get("description", "") or
-                                    current_code.strip()[:100].replace("\n", " "))[:200]
-                    _cell_history.append({
-                        "index":          len(_cell_history),
-                        "notebook_path":  notebook_path,
-                        "cell_idx":       i,
-                        "summary":        cell_summary,
-                        "final_code":     current_code[:3000],
-                        "output_preview": (output or "")[:300],
-                        "status":         "error",
-                        "is_child":       False,
-                        "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
-                    })
-                    _current_cell_notes.clear()
+                    # MAX_CELL_RETRIES exhausted. Branch on whether the
+                    # original failure was a data issue vs a code error.
+                    if original_failure_was_empty_data:
+                        # Data-side failure (table/data unavailable for the
+                        # specified dates). Code is correctly migrated; we
+                        # just couldn't VALIDATE execution. Set
+                        # task_validation_stop so subsequent cells in this
+                        # task switch to code-only mode (saved notebook is
+                        # complete; execution isn't re-attempted).
+                        log.log(f"Cell {i}/{total_cells}: DATA_UNAVAILABLE_AT_MIGRATION after {MAX_CELL_RETRIES} attempts — switching task to code-only continuation for remaining cells")
+                        cell_results.append({
+                            "cell": i, "status": "DATA_UNAVAILABLE_AT_MIGRATION",
+                            "attempts": MAX_CELL_RETRIES,
+                            "code": current_code[:1000],
+                            "output": (output or "")[:2000],
+                            "recovery_attempted": recovery_attempted,
+                        })
+                        cells_data_unavailable += 1
+                        task_validation_stop = True
+                        migration_notes.append(
+                            f"Cell {i}: DATA_UNAVAILABLE_AT_MIGRATION — upstream data not available for "
+                            f"the cell's date filter; code is migrated but execution wasn't validated. "
+                            f"Subsequent cells in this task are migrated code-only."
+                        )
+                        cell_summary = (cell_plan.get("description", "") or
+                                        current_code.strip()[:100].replace("\n", " "))[:200]
+                        _cell_history.append({
+                            "index":          len(_cell_history),
+                            "notebook_path":  notebook_path,
+                            "cell_idx":       i,
+                            "summary":        f"DATA_UNAVAILABLE: {cell_summary}",
+                            "final_code":     current_code[:3000],
+                            "output_preview": (output or "")[:300],
+                            "status":         "data_unavailable",
+                            "is_child":       False,
+                            "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+                        })
+                        _current_cell_notes.clear()
+                    else:
+                        log.log(f"Cell {i}/{total_cells}: FAILED after {MAX_CELL_RETRIES} attempts - FAILING JOB")
+                        cell_results.append({"cell": i, "status": "error", "attempts": MAX_CELL_RETRIES, "code": current_code[:1000], "output": (output or "")[:2000]})
+                        cells_failed += 1
+                        job_should_stop = True  # fail the job after retries on a single cell
+                        # Record failure in history
+                        cell_summary = (cell_plan.get("description", "") or
+                                        current_code.strip()[:100].replace("\n", " "))[:200]
+                        _cell_history.append({
+                            "index":          len(_cell_history),
+                            "notebook_path":  notebook_path,
+                            "cell_idx":       i,
+                            "summary":        cell_summary,
+                            "final_code":     current_code[:3000],
+                            "output_preview": (output or "")[:300],
+                            "status":         "error",
+                            "is_child":       False,
+                            "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+                        })
+                        _current_cell_notes.clear()
 
             if job_should_stop:
+                # Real code error: stop executing further cells, but still apply
+                # deterministic code-only migration (S3→OCI paths, workspace path
+                # rewrites, missing imports, regression detectors) to the remaining
+                # cells so the saved artifact is fully translated rather than half
+                # Databricks / half AIDP. Opus is NOT called on these cells —
+                # verification is impossible after a hard failure, so we keep
+                # things cheap/fast and rely on deterministic transforms only.
+                # Customer can hand-polish anything tricky after data is restored.
                 remaining = total_cells - i - 1
-                log.log(f"JOB FAILED: stopping, {remaining} cells remaining (preserved as-is)")
+                log.log(f"JOB FAILED: stopping execution, code-only migrating {remaining} remaining cells (no Opus, no execution)")
                 for j in range(i + 1, total_cells):
-                    cell_results.append({"cell": j, "status": "blocked"})
-                    # Preserve blocked cells in migrated notebook (unmigrated)
-                    migrated_cells.append(cells[j])
+                    _orig_cell = cells[j]
+                    _new_cell = dict(_orig_cell)
+                    if _orig_cell.get("cell_type") == "code":
+                        _src = "".join(_orig_cell.get("source", []))
+                        if _src.strip():
+                            try:
+                                _migrated = _apply_s3_translations(_src)
+                                _migrated = _rewrite_internal_paths(_migrated, MIGRATED_BASE, notebook_path, dep_path_map)
+                                _migrated = _fix_path_replace_idempotency(_migrated)
+                                _migrated = _detect_table_to_path_regression(_src, _migrated)
+                                _migrated = _detect_path_returning_to_identifier_regression(_src, _migrated)
+                                _migrated = _add_missing_imports(_migrated)
+                                _new_cell["source"] = [_migrated]
+                            except Exception as _e:
+                                # On any transform error, keep the original cell as-is —
+                                # safer than emitting partially-mangled code.
+                                log.log(f"  [post-fail] Cell {j}: transform error: {str(_e)[:200]} — preserving as-is")
+                    cell_results.append({"cell": j, "status": "blocked_code_only"})
+                    migrated_cells.append(_new_cell)
                 break
 
         cells_skipped = skip_markdown + skip_raw + skip_empty
-        overall = "PASS" if cells_failed == 0 else "PARTIAL" if cells_ok > 0 else "FAIL"
+        # Task outcome — precedence: FAIL > PARTIAL > PARTIAL_DATA_UNAVAILABLE
+        # > PASS_DATA_SUBSTITUTED > PASS. The new data-flow outcomes are
+        # distinct from the existing PASS/PARTIAL/FAIL so downstream tooling
+        # can tell "code-validated end-to-end" from "validated with date
+        # substitution" from "validated up to a data-availability cliff."
+        if cells_ok == 0 and cells_data_substituted == 0:
+            overall = "FAIL"
+        elif cells_failed > 0:
+            overall = "PARTIAL"
+        elif cells_data_unavailable > 0 or cells_not_validated > 0:
+            overall = "PARTIAL_DATA_UNAVAILABLE"
+        elif cells_data_substituted > 0:
+            overall = "PASS_DATA_SUBSTITUTED"
+        else:
+            overall = "PASS"
 
         # Cell count validation: migrated notebook should have >= original cells
         if len(migrated_cells) < total_cells:
             log.log(f"WARNING: migrated notebook has {len(migrated_cells)} cells, original has {total_cells} — possible cell loss")
 
-        log.log(f"RESULT: {overall} | OK:{cells_ok} Fail:{cells_failed} Skip:{cells_skipped} (md:{skip_markdown} raw:{skip_raw} empty:{skip_empty}) Fix:{cells_fixed}")
+        log.log(
+            f"RESULT: {overall} | OK:{cells_ok} Fail:{cells_failed} "
+            f"Skip:{cells_skipped} (md:{skip_markdown} raw:{skip_raw} empty:{skip_empty}) "
+            f"Fix:{cells_fixed} "
+            f"DataSub:{cells_data_substituted} DataUnavail:{cells_data_unavailable} "
+            f"NotValidated:{cells_not_validated}"
+        )
 
         # ── Build reports ──
         test_report = f"""# Test Report: {notebook_path}
@@ -3999,6 +6429,9 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 | Total cells | {total_cells} |
 | Code cells executed | {cells_ok} OK, {cells_failed} failed |
 | Auto-fixed | {cells_fixed} |
+| Data-substituted (validated with dates from upstream table) | {cells_data_substituted} |
+| Data-unavailable at migration | {cells_data_unavailable} |
+| Migrated code-only (after data-unavailable) | {cells_not_validated} |
 | Skipped: markdown | {skip_markdown} |
 | Skipped: raw | {skip_raw} |
 | Skipped: empty | {skip_empty} |
@@ -4013,6 +6446,45 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             for md in monitor_decisions:
                 test_report += f"- Cell {md['cell']}: **{md['verdict']}** - {md['diagnosis']}\n"
             test_report += "\n"
+
+        # ── Write-redirect summary (tool-only writes that never touched production) ──
+        _wr = get_write_redirect_summary()
+        if _wr["tables"] or _wr["paths"]:
+            test_report += "## Write Redirects (Tool-Only)\n"
+            test_report += (
+                "Every write/INSERT/UPDATE/DELETE/MERGE/CREATE/DROP during tool execution was "
+                "redirected to a tool-owned destination so customer production data was never touched. "
+                "The saved notebook KEEPS the customer's original paths/tables — these redirects "
+                "applied to cluster execution only.\n\n"
+            )
+            if _wr["tables"]:
+                test_report += "**Tables redirected:**\n\n"
+                test_report += "| Original | Redirected | Source operation |\n"
+                test_report += "|---|---|---|\n"
+                # Use the audit log for source-op info; dedupe by redirected target
+                _seen = set()
+                for entry in _wr["log"]:
+                    if entry["kind"] != "table" or entry["redirected"] in _seen:
+                        continue
+                    _seen.add(entry["redirected"])
+                    test_report += f"| `{entry['original']}` | `{entry['redirected']}` | {entry['op']} |\n"
+                test_report += "\n"
+            if _wr["paths"]:
+                test_report += "**Paths redirected:**\n\n"
+                test_report += "| Original | Redirected | Source operation |\n"
+                test_report += "|---|---|---|\n"
+                _seen = set()
+                for entry in _wr["log"]:
+                    if entry["kind"] != "path" or entry["redirected"] in _seen:
+                        continue
+                    _seen.add(entry["redirected"])
+                    test_report += f"| `{entry['original']}` | `{entry['redirected']}` | {entry['op']} |\n"
+                test_report += "\n"
+            if _wr["collisions"]:
+                test_report += "**Redirect collisions — review:**\n\n"
+                for c in _wr["collisions"]:
+                    test_report += f"- {c['kind']}: `{c['redirected']}` ← {c['originals']}. {c['note']}\n"
+                test_report += "\n"
 
         test_report += "## Cell Results\n"
         for cr in cell_results:
@@ -4082,9 +6554,14 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                 cell["execution_count"] = None
                 # Strip internal fix-log comments — these are migration debug
                 # artifacts and should not appear in the delivered notebook.
+                # Also strip any AIDP_DATA_RECOVERY override block (defense-
+                # in-depth: it should never reach migrated_cells[]["source"]
+                # in the first place, but if a code path leaked it, drop it
+                # here so the customer never sees test-only substitutions).
                 if cell.get("cell_type") == "code":
                     src = "".join(cell.get("source", []))
                     src = src.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+                    src = _strip_data_recovery_block(src)
                     cell["source"] = [src]
                 stripped_cells.append(cell)
             # Ensure aidp_compat import is in first code cell if dbutils is used anywhere
@@ -4093,7 +6570,33 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             # migrated notebook is self-contained, no /Workspace/dbc dependency).
             stripped_cells = _ensure_invoke_job_helper(stripped_cells)
 
-            final_nb["cells"] = [config_cell] + stripped_cells
+            # Artifact-time sys.path cell — only added when local modules were
+            # detected. Hardcodes the absolute mirror paths so the cloned/
+            # deployed workflow can resolve `from modules.config import ...`
+            # without any external setup. Mirror lives under the migration
+            # output dir which the customer retains.
+            prepend_cells = [config_cell]
+            if local_module_src_roots:
+                syspath_src = (
+                    "# AIDP local-module sys.path — added automatically by migration tool.\n"
+                    "# Mirrors the customer's in-tree .py source so package-style imports\n"
+                    "# (e.g. `from modules.config import system_config`) resolve when this\n"
+                    "# notebook is cloned/executed.\n"
+                    "import sys as _sys\n"
+                    + "".join(
+                        f"if {root!r} not in _sys.path: _sys.path.insert(0, {root!r})\n"
+                        for root in local_module_src_roots
+                    )
+                )
+                local_syspath_cell = {
+                    "cell_type": "code",
+                    "source": [syspath_src],
+                    "outputs": [],
+                    "metadata": {},
+                    "execution_count": None,
+                }
+                prepend_cells.append(local_syspath_cell)
+            final_nb["cells"] = prepend_cells + stripped_cells
             with open(final_nb_path, 'w') as f:
                 json.dump(final_nb, f, indent=1)
 
@@ -4237,8 +6740,8 @@ with builtins.open('{remote_target}', 'ab') as f:
         # Update migration registry only if upload succeeded
         if upload_ok:
             try:
-                await registry_update(session, nb_norm, migrated_nb_path, job_name, overall)
-                log.log(f"  Registry updated: {nb_norm} -> {migrated_nb_path}")
+                await registry_update(session, notebook_path, migrated_nb_path, job_name, overall)
+                log.log(f"  Registry updated: {registry_key(notebook_path)} -> {migrated_nb_path}")
             except Exception as reg_err:
                 log.log(f"  Registry update failed (non-fatal): {str(reg_err)[:200]}")
 
@@ -4449,12 +6952,20 @@ with builtins.open('{rp}', 'ab') as f:
         tprint(f"  [registry] WARNING: failed to save registry: {e!r}")
 
 
-async def registry_update(session: "AIDPSession", normalized_path: str,
+async def registry_update(session: "AIDPSession", original_path: str,
                            migrated_path: str, job_name: str, status: str) -> None:
     """Add/update an entry in the current job's registry and persist it.
-    Always writes — progress is recorded regardless of --skip-migrated."""
+
+    `original_path` is the FULL original notebook path (e.g.
+    "/Workspace/Users/<email>/foo.ipynb"). It is canonicalized via
+    registry_key() before being stored so every entry has the same shape
+    regardless of which job migrated it. Callers may also pass legacy
+    JOB_ROOT-relative or normalize_nb_path-stripped forms; registry_key()
+    re-expands them. Always writes — progress is recorded regardless of
+    --skip-migrated."""
+    key = registry_key(original_path)
     registry = await load_registry(session, job_name)
-    registry[normalized_path] = {
+    registry[key] = {
         "migrated_path": migrated_path,
         "job_name": job_name,
         "status": status,
@@ -4462,17 +6973,30 @@ async def registry_update(session: "AIDPSession", normalized_path: str,
     }
     await save_registry(session, job_name, registry)
     # Also update the merged view so subsequent lookups in the same run see it
-    _all_registries_merged[normalized_path] = registry[normalized_path]
+    _all_registries_merged[key] = registry[key]
 
 
-async def registry_lookup(session: "AIDPSession", normalized_path: str) -> Optional[str]:
+async def registry_lookup(session: "AIDPSession", original_path: str) -> Optional[str]:
     """Check all job registries for a previously migrated notebook.
-    Returns the migrated_path if found and still VALID on cluster, else None.
-    Only active when --skip-migrated is set."""
+
+    `original_path` is canonicalized via registry_key() before lookup. To
+    remain backward-compatible with older registries that stored entries
+    under the legacy normalize_nb_path() form (JOB_ROOT-stripped, no
+    /Workspace/ prefix), we fall back to that form if the canonical
+    lookup misses.
+
+    Returns the migrated_path if found and still VALID on cluster, else
+    None. Only active when --skip-migrated is set."""
     if not SKIP_MIGRATED:
         return None
     merged = await _load_all_registries(session)
-    entry = merged.get(normalized_path)
+    # Try canonical full-path key first
+    canonical = registry_key(original_path)
+    entry = merged.get(canonical)
+    if not entry:
+        # Backward-compat: try the legacy JOB_ROOT-stripped form
+        legacy = normalize_nb_path(original_path)
+        entry = merged.get(legacy)
     if not entry:
         return None
     migrated_path = entry["migrated_path"]
@@ -4557,7 +7081,8 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
 
 def normalize_nb_path(path: str) -> str:
     """Normalize a notebook path to workspace-relative form.
-    Strips /Workspace/ prefix and the JOB_ROOT staging prefix if set.
+    Strips /Workspace/ prefix only — preserves the rest of the path as-is
+    (Users/..., Repos/..., Git/..., or whatever subtree the customer uses).
     Replaces spaces with underscores for the *normalized* (key) form;
     actual file lookups via download_notebook() try both space and underscore
     variants, so the source filename can have either."""
@@ -4565,14 +7090,47 @@ def normalize_nb_path(path: str) -> str:
         path = path[len("/Workspace/"):]
     if path.startswith("/"):
         path = path[1:]
-    # Strip the job's workspace root prefix (e.g. "testing/param/automation/.../migration_staging")
-    if JOB_ROOT:
-        root = JOB_ROOT.rstrip("/") + "/"
-        if path.startswith(root):
-            path = path[len(root):]
     # Normalized (canonical) form uses underscores. Lookups handle both.
     path = path.replace(" ", "_")
     return path
+
+
+def registry_key(path: str) -> str:
+    """Canonical registry-key form: FULL /Workspace/<full>/path.ipynb path.
+
+    Unlike normalize_nb_path() which strips JOB_ROOT (producing different
+    keys for the same notebook across jobs with different roots), this
+    function preserves the full workspace path so every registry entry
+    has one canonical, unambiguous key.
+
+    Handles inputs in various shapes:
+      - "/Workspace/Users/<email>/foo.ipynb"  → kept as-is
+      - "Users/<email>/foo.ipynb"             → "/Workspace/Users/<email>/foo.ipynb"
+      - "/Users/<email>/foo.ipynb"            → "/Workspace/Users/<email>/foo.ipynb"
+      - JOB_ROOT-relative (e.g. ".bundle/x.ipynb") → re-prepended with
+        "/Workspace/" + JOB_ROOT if JOB_ROOT is set; bare "/Workspace/x" otherwise.
+
+    Spaces are normalised to underscores (AIDP convention — paths on the
+    cluster use underscores even when the source filename has spaces).
+    """
+    if not path:
+        return path
+    p = path.strip().replace(" ", "_")
+    if p.startswith("/Workspace/"):
+        return p
+    # Strip leading slash so we can compose cleanly
+    p = p.lstrip("/")
+    # Workspace-relative path (e.g. "Users/alice@x.com/foo.ipynb") — just
+    # add the /Workspace/ prefix
+    if p.startswith("Users/"):
+        return "/Workspace/" + p
+    # Otherwise it might be JOB_ROOT-relative — re-attach JOB_ROOT if set
+    # and the path doesn't already include it
+    if JOB_ROOT:
+        root = JOB_ROOT.strip("/").replace(" ", "_")
+        if root and not p.startswith(root + "/") and p != root:
+            return "/Workspace/" + root + "/" + p
+    return "/Workspace/" + p
 
 
 async def ensure_migrated(
@@ -4615,7 +7173,7 @@ async def ensure_migrated(
         return _migration_cache[normalized]
 
     # Check migration registry (cross-job)
-    registry_hit = await registry_lookup(session, normalized)
+    registry_hit = await registry_lookup(session, notebook_path)
     if registry_hit:
         tprint(f"{indent}[dep] Found in migration registry: {normalized} -> {registry_hit}")
         _migration_cache[normalized] = registry_hit
@@ -4800,8 +7358,8 @@ else:
 
     if result.get("status") in ("PASS", "PARTIAL"):
         _migration_cache[normalized] = migrated_path
-        await registry_update(session, normalized, migrated_path, job_name, result["status"])
-        tprint(f"{indent}[dep] Registry updated: {normalized}")
+        await registry_update(session, notebook_path, migrated_path, job_name, result["status"])
+        tprint(f"{indent}[dep] Registry updated: {registry_key(notebook_path)}")
         tprint(f"{indent}[dep] Migrated OK (code-only): {normalized} -> {migrated_path}")
         return migrated_path
     else:
@@ -5066,6 +7624,13 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
     MIGRATED_BASE = f"{OUTPUT_BASE}/{job_name}/notebooks"
     JOB_ROOT = job.get("root", "")
 
+    # Reset the tool-only write-redirect map for this job. The map is
+    # shared across tasks within the job so cross-task reads of tool-
+    # written tables/paths resolve to the redirected target — but a NEW
+    # job starts with a clean slate (so two parallel migrations of
+    # different jobs in the same Python process can't collide).
+    clear_write_redirect_map()
+
     tprint(f"\n{'='*60}")
     tprint(f"JOB: {job_name} ({len(job['tasks'])} tasks, {len(layers)} layers)")
     tprint(f"Parameters: {json.dumps(parameters)}")
@@ -5150,8 +7715,12 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                 await ensure_aidp_compat_installed(task_cluster)
                 await session.connect(cluster_id=task_cluster,
                                       session_name=f"aidp_mig_{job_name}_{task_key}")
-                for _bs in ["from aidp_compat import dbutils, displayHTML, sql, translate_path",
-                            f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)"]:
+                _bootstrap_snippets = [
+                    "from aidp_compat import dbutils, displayHTML, sql, translate_path",
+                    f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)",
+                    build_oidlutils_bridge_snippet(OUTPUT_BASE, job_name),
+                ]
+                for _bs in _bootstrap_snippets:
                     await session.execute(_bs, timeout=30)
                     session.register_bootstrap(_bs)
                 tprint(f"  Cluster {task_cluster[:12]}... ready.")
@@ -5220,20 +7789,20 @@ else:
                                                   "status": "ALREADY_MIGRATED",
                                                   "migrated_path": target_path}
                         # Ensure skipped notebooks are recorded in registry
-                        await registry_update(session, nb_norm_check, target_path, job_name, "PASS")
+                        await registry_update(session, nb_path, target_path, job_name, "PASS")
                         continue
                 except Exception:
                     pass  # fall through to registry check
 
                 # Registry check: was it migrated by another job?
-                registry_hit = await registry_lookup(session, nb_norm_check)
+                registry_hit = await registry_lookup(session, nb_path)
                 if registry_hit:
                     tprint(f"  [{task_key}] SKIP: already migrated by another job (registry) -> {registry_hit}")
                     task_results[task_key] = {"path": nb_path, "task": task_key,
                                               "status": "ALREADY_MIGRATED",
                                               "migrated_path": registry_hit}
                     # Ensure cross-job hits are recorded in this job's registry too
-                    await registry_update(session, nb_norm_check, registry_hit, job_name, "PASS")
+                    await registry_update(session, nb_path, registry_hit, job_name, "PASS")
                     continue
 
             # Step 1: Scan and migrate deps (depth-first, serial)

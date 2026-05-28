@@ -649,8 +649,8 @@ async def explore_oci_path(session, path: str, max_depth: int = 2) -> str:
     """Explore an OCI path on the AIDP cluster - check existence, list contents,
     handle wildcards/globs. Returns a human-readable report.
 
-    This runs ON the cluster using Spark's Hadoop filesystem, which has
-    cross-tenancy access via resource principal.
+    This runs ON the cluster using Spark's Hadoop filesystem (BmcFilesystem is
+    configured at cluster level with API key auth, supporting cross-tenancy access).
     """
     from aidp_executor import format_outputs
 

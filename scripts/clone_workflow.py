@@ -25,6 +25,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -121,42 +122,81 @@ def load_registry(registry_path):
 
 
 def resolve_migrated_path(original_path, registry):
-    """Look up migrated path from registry, trying normalization variants."""
+    """Look up migrated path from registry, trying normalization variants.
+
+    Registry keys may carry the original path in several shapes:
+      - relative path without prefix (e.g. GIT/foo/bar.ipynb)
+      - with Users/ prefix (e.g. Users/alice@x.com/foo/bar.ipynb)
+      - with /Workspace/ prefix (e.g. /Workspace/Users/alice@x.com/foo/bar.ipynb)
+      - relative to a user's home, with the Users/<email>/ prefix stripped
+        (e.g. .bundle/Monitoring/dev/files/x.ipynb — common for Databricks
+        Asset Bundles where the registry key is the bundle-relative path).
+    Try each variant against the registry so any of these encodings match.
+    As a final fallback, try suffix-matching every registry key against the
+    workflow path — catches the long-tail of shapes we did not anticipate.
+    """
     key = _normalize_key(original_path)
 
-    # Try: exact key
-    entry = registry.get(key)
-    if entry and entry.get("migrated_path"):
-        return entry["migrated_path"]
+    # Build candidate keys from the original path, covering all common
+    # registry-key shapes. Order matters: prefer fuller matches first.
+    raw = original_path.replace(" ", "_")
+    stripped_ws = raw[len("/Workspace/"):] if raw.startswith("/Workspace/") else raw
+    stripped_ws = stripped_ws.lstrip("/")
+    # Also strip the Users/<email>/ prefix — some registry keys are stored
+    # relative to the user's home directory rather than the workspace root.
+    stripped_user = re.sub(r"^Users/[^/]+/", "", stripped_ws)
 
-    # Try: with .ipynb
-    if not key.endswith(".ipynb"):
-        entry = registry.get(key + ".ipynb")
+    candidates = []
+    for c in (raw, stripped_ws, stripped_user, key):
+        if c and c not in candidates:
+            candidates.append(c)
+
+    # Expand each candidate with/without .ipynb suffix variants
+    expanded = []
+    for c in candidates:
+        if c not in expanded:
+            expanded.append(c)
+        if c.endswith(".ipynb"):
+            stem = c[:-6]
+            if stem not in expanded:
+                expanded.append(stem)
+        else:
+            withext = c + ".ipynb"
+            if withext not in expanded:
+                expanded.append(withext)
+
+    for c in expanded:
+        entry = registry.get(c)
         if entry and entry.get("migrated_path"):
             return entry["migrated_path"]
 
-    # Try: without .ipynb
-    if key.endswith(".ipynb"):
-        entry = registry.get(key[:-6])
-        if entry and entry.get("migrated_path"):
-            return entry["migrated_path"]
-
-    # Try: basename only (registry may have filename keys, workflow has full paths)
+    # Fallback: basename only (registry may have filename keys)
     basename = os.path.basename(key)
-    entry = registry.get(basename)
-    if entry and entry.get("migrated_path"):
-        return entry["migrated_path"]
-    if not basename.endswith(".ipynb"):
-        entry = registry.get(basename + ".ipynb")
+    for c in (basename, basename + ".ipynb" if not basename.endswith(".ipynb") else basename):
+        entry = registry.get(c)
         if entry and entry.get("migrated_path"):
             return entry["migrated_path"]
 
-    # Try: relative path from last 2 segments (e.g. Early_Rewards/notebook.ipynb)
+    # Fallback: last 2 path segments (e.g. Early_Rewards/notebook.ipynb)
     parts = key.replace("\\", "/").split("/")
     if len(parts) >= 2:
         rel2 = "/".join(parts[-2:])
         entry = registry.get(rel2)
         if entry and entry.get("migrated_path"):
+            return entry["migrated_path"]
+
+    # Last resort: suffix-match every registry key against the workflow path.
+    # Catches keys whose shape we did not anticipate above. Match by full key
+    # equality at a path boundary so a key for "foo.ipynb" does not accidentally
+    # resolve a path like ".../barfoo.ipynb".
+    norm_path = ("/" + stripped_ws).replace("//", "/")
+    for reg_key, entry in registry.items():
+        if not entry or not entry.get("migrated_path"):
+            continue
+        if not reg_key:
+            continue
+        rk = reg_key.lstrip("/")
+        if norm_path.endswith("/" + rk) or norm_path == "/" + rk:
             return entry["migrated_path"]
 
     return None

@@ -382,13 +382,206 @@ _AIDP_PROVIDED = {
 }
 
 
+async def _discover_local_modules(session, notebook_paths: list, candidates: set,
+                                  max_ancestor_depth: int = 6) -> tuple:
+    """Walk parent directories of each notebook on the cluster looking for
+    .py files / package dirs whose name matches a candidate import.
+
+    Returns (matched_modules, src_roots, match_paths) where:
+      matched_modules — set of candidate names found as local files/dirs
+      src_roots       — set of directories to add to sys.path so the imports resolve
+      match_paths     — list of actual filesystem paths of each match (used to
+                        compute the mirror root)
+    """
+    if not notebook_paths or not candidates:
+        return set(), set(), []
+
+    # Normalize workspace-relative paths to absolute. The job orchestrator
+    # passes paths like "Users/foo/bar.ipynb" but the cluster filesystem
+    # mounts them at "/Workspace/Users/foo/bar.ipynb".
+    abs_notebook_paths = []
+    for nb in notebook_paths:
+        if not nb:
+            continue
+        if not nb.startswith("/"):
+            nb = f"/Workspace/{nb.lstrip('/')}"
+        abs_notebook_paths.append(nb)
+
+    # Build the set of ancestor dirs to scan (up to max_ancestor_depth per notebook)
+    roots_to_scan = set()
+    for nb in abs_notebook_paths:
+        p = os.path.dirname(nb)
+        for _ in range(max_ancestor_depth):
+            if not p or p == "/" or p.count("/") <= 2:
+                break
+            roots_to_scan.add(p)
+            p = os.path.dirname(p)
+    if not roots_to_scan:
+        return set(), set(), []
+
+    import json as _json
+    code = (
+        "import os, json\n"
+        f"candidates = {_json.dumps(sorted(candidates))}\n"
+        f"roots = {_json.dumps(sorted(roots_to_scan))}\n"
+        "hits = {}  # name -> list of matched paths\n"
+        "cand_set = set(candidates)\n"
+        "_seen_dirs = set()\n"
+        "for root in roots:\n"
+        "    if not os.path.isdir(root):\n"
+        "        continue\n"
+        "    for dirpath, dirnames, filenames in os.walk(root):\n"
+        "        if dirpath in _seen_dirs:\n"
+        "            dirnames[:] = []\n"
+        "            continue\n"
+        "        _seen_dirs.add(dirpath)\n"
+        "        dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in ('__pycache__', 'node_modules', '.venv', 'site-packages')]\n"
+        "        for fn in filenames:\n"
+        "            if fn.endswith('.py'):\n"
+        "                stem = fn[:-3]\n"
+        "                if stem in cand_set:\n"
+        "                    hits.setdefault(stem, []).append(os.path.join(dirpath, fn))\n"
+        "        for d in dirnames:\n"
+        "            if d in cand_set:\n"
+        "                hits.setdefault(d, []).append(os.path.join(dirpath, d) + '/')\n"
+        "print(json.dumps(hits))\n"
+    )
+    from aidp_executor import format_outputs
+    try:
+        result = await session.execute(code, timeout=180)
+    except Exception as e:
+        print(f"[cluster-lifecycle] local-module scan failed: {e}", flush=True)
+        return set(), set(), []
+
+    raw = format_outputs(result.get("outputs", []))
+    try:
+        parsed = _json.loads(raw)
+        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
+            raw = parsed[0]["value"]
+    except Exception:
+        pass
+    # AIDP can duplicate stdout lines — take the first JSON object
+    first_line = raw.strip().splitlines()[0] if raw.strip() else "{}"
+    try:
+        hits = _json.loads(first_line)
+    except Exception as e:
+        print(f"[cluster-lifecycle] local-module scan parse failed: {e}", flush=True)
+        return set(), set(), []
+
+    matched = set(hits.keys())
+    match_paths = []
+    # Build sys.path entries: for each match, add the immediate parent dir
+    # AND walk up adding ancestors so `from a.b.c import X` works too.
+    src_roots = set()
+    for name, paths in hits.items():
+        for p in paths:
+            match_paths.append(p)
+            parent = os.path.dirname(p.rstrip("/"))
+            cur = parent
+            for _ in range(5):  # add up to 5 ancestor levels
+                if not cur or cur == "/" or cur.count("/") <= 3:
+                    break
+                src_roots.add(cur)
+                cur = os.path.dirname(cur)
+    return matched, src_roots, match_paths
+
+
+def _pick_mirror_root(match_paths: list) -> str:
+    """Choose the source-tree root to mirror.
+
+    Strategy: take the deepest common directory ancestor of all matched
+    files, then walk up looking for a 'src' directory (a strong project-root
+    convention). If 'src' is found, return it. Otherwise return the deepest
+    common ancestor.
+    """
+    if not match_paths:
+        return ""
+    parents = [os.path.dirname(p.rstrip("/")) for p in match_paths]
+    common = os.path.commonpath(parents) if len(parents) > 1 else parents[0]
+    # Walk up from `common` looking for a 'src' ancestor (without exiting the user dir)
+    cur = common
+    for _ in range(6):
+        if not cur or cur == "/" or cur.count("/") <= 3:
+            break
+        if os.path.basename(cur) == "src":
+            return cur
+        cur = os.path.dirname(cur)
+    return common
+
+
+async def _mirror_source_tree(session, mirror_src: str, mirror_dst: str,
+                              timeout: int = 600) -> bool:
+    """Copy ONLY `.py` files from `mirror_src` → `mirror_dst`, preserving
+    directory structure. Returns True on success.
+
+    Why only .py and not the whole tree: when mirror_dst lives inside the
+    migrated-notebooks tree (so the customer sees one coherent project
+    layout), the destination may already contain migrated `.ipynb` files
+    saved by Pass-1 dep migration. A full copytree (or rmtree-then-copytree)
+    would clobber those. By copying only `.py` files, we never touch
+    notebook artifacts. Hidden / cache dirs are skipped on the source side.
+    """
+    import json as _json
+    code = (
+        "import os, shutil, json\n"
+        f"src = {_json.dumps(mirror_src)}\n"
+        f"dst = {_json.dumps(mirror_dst)}\n"
+        "result = {'src': src, 'dst': dst, 'ok': False, 'files_copied': 0}\n"
+        "try:\n"
+        "    if not os.path.isdir(src):\n"
+        "        result['error'] = f'source dir does not exist: {src}'\n"
+        "    else:\n"
+        "        _SKIP_DIRS = {'__pycache__', 'node_modules', '.venv', 'site-packages'}\n"
+        "        cnt = 0\n"
+        "        for _dp, _dns, _fns in os.walk(src):\n"
+        "            _dns[:] = [d for d in _dns if not d.startswith('.') and d not in _SKIP_DIRS]\n"
+        "            _rel = os.path.relpath(_dp, src)\n"
+        "            _tgt = dst if _rel == '.' else os.path.join(dst, _rel)\n"
+        "            os.makedirs(_tgt, exist_ok=True)\n"
+        "            for _fn in _fns:\n"
+        "                if _fn.endswith('.py'):\n"
+        "                    shutil.copy2(os.path.join(_dp, _fn), os.path.join(_tgt, _fn))\n"
+        "                    cnt += 1\n"
+        "        result['files_copied'] = cnt\n"
+        "        result['ok'] = True\n"
+        "except Exception as _e:\n"
+        "    result['error'] = str(_e)[:300]\n"
+        "print(json.dumps(result))\n"
+    )
+    from aidp_executor import format_outputs
+    try:
+        res = await session.execute(code, timeout=timeout)
+    except Exception as e:
+        print(f"[cluster-lifecycle] mirror copy failed: {e}", flush=True)
+        return False
+    raw = format_outputs(res.get("outputs", []))
+    try:
+        parsed = _json.loads(raw)
+        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
+            raw = parsed[0]["value"]
+    except Exception:
+        pass
+    first_line = raw.strip().splitlines()[0] if raw.strip() else "{}"
+    try:
+        info = _json.loads(first_line)
+    except Exception:
+        return False
+    if info.get("ok"):
+        print(f"[cluster-lifecycle] Mirrored {mirror_src} → {mirror_dst} ({info.get('files_copied', 0)} .py files)", flush=True)
+        return True
+    print(f"[cluster-lifecycle] Mirror failed: {info.get('error', 'unknown')}", flush=True)
+    return False
+
+
 async def ensure_requirements_installed(
     cluster_id: str,
     session,
     import_names: list,
     job_output_path: str,
     timeout: int = 600,
-) -> list:
+    notebook_paths: list = None,
+    migrated_base: str = "",
+) -> dict:
     """Check which imports are missing on the cluster and install via requirements.txt.
 
     Args:
@@ -397,9 +590,13 @@ async def ensure_requirements_installed(
         import_names: list of top-level import names from notebook analysis
         job_output_path: workspace path for this job (e.g. {OUTPUT_BASE}/{job_name})
         timeout: max seconds to wait for library install
+        notebook_paths: notebook paths whose source trees should be scanned for
+            local modules (so we don't try to pip-install in-repo .py files).
 
     Returns:
-        list of pip packages that were installed
+        dict with keys 'installed' (pip packages installed), 'local_modules'
+        (candidates resolved as in-tree .py files), and 'src_roots' (dirs to
+        prepend to sys.path so local imports resolve).
     """
     # Filter to third-party packages only
     candidates = set()
@@ -413,14 +610,29 @@ async def ensure_requirements_installed(
         candidates.add(stripped)  # preserve original case for importlib
 
     if not candidates:
-        return []
+        return {"installed": [], "local_modules": [], "src_roots": [], "mirror_root_orig": "", "mirror_root_dst": ""}
 
-    # Check which are actually missing on the cluster
-    check_code = "import importlib\n"
-    check_code += "missing = []\n"
+    # Check which are actually missing on the cluster. Redirect stdout/stderr
+    # during the importlib calls so candidate modules with top-level print()
+    # statements don't pollute our output stream (and don't broaden except —
+    # if a candidate raises something other than ImportError, we still treat
+    # it as missing/broken and surface it).
+    check_code = (
+        "import importlib, io, sys, contextlib\n"
+        "missing = []\n"
+        "_sink = io.StringIO()\n"
+        "with contextlib.redirect_stdout(_sink), contextlib.redirect_stderr(_sink):\n"
+    )
     for mod in sorted(candidates):
-        check_code += f"try:\n    importlib.import_module('{mod}')\nexcept ImportError:\n    missing.append('{mod}')\n"
-    check_code += "print(','.join(missing) if missing else 'NONE')\n"
+        check_code += (
+            f"    try:\n        importlib.import_module('{mod}')\n"
+            f"    except ImportError:\n        missing.append('{mod}')\n"
+            f"    except Exception:\n        missing.append('{mod}')\n"
+        )
+    # Sentinel-wrap the result so any leftover stdout (e.g. early prints
+    # before the redirect, or duplicated AIDP lines) can't be mistaken for
+    # the missing-list payload.
+    check_code += "print('__AIDP_MIG_MISSING_BEGIN__' + ','.join(missing) + '__AIDP_MIG_MISSING_END__')\n"
 
     from aidp_executor import format_outputs
     result = await session.execute(check_code, timeout=60)
@@ -435,18 +647,81 @@ async def ensure_requirements_installed(
         pass
     output = output.strip()
 
-    # Split on both commas and newlines — AIDP output can duplicate lines
-    _parts = [p.strip() for p in output.replace('\n', ',').split(',') if p.strip()]
-    # Filter out "NONE" sentinel
-    _parts = [p for p in _parts if p != "NONE"]
+    # Extract just the sentinel-wrapped payload
+    import re as _re
+    _m = _re.search(r'__AIDP_MIG_MISSING_BEGIN__(.*?)__AIDP_MIG_MISSING_END__', output, _re.DOTALL)
+    if _m:
+        payload = _m.group(1)
+    else:
+        # Fallback to old behavior if sentinels missing (compatibility)
+        payload = output
+
+    # Identifier filter — only accept valid Python identifiers as module names
+    _IDENT_RE = _re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+    _parts = [p.strip() for p in payload.replace('\n', ',').split(',') if p.strip()]
+    _parts = [p for p in _parts if _IDENT_RE.match(p)]
 
     if not _parts:
         print(f"[cluster-lifecycle] All {len(candidates)} packages available on cluster.", flush=True)
-        return []
+        return {"installed": [], "local_modules": [], "src_roots": [], "mirror_root_orig": "", "mirror_root_dst": ""}
 
     missing_imports = _parts
     if not missing_imports:
-        return []
+        return {"installed": [], "local_modules": [], "src_roots": [], "mirror_root_orig": "", "mirror_root_dst": ""}
+
+    # ── Local-module scan + isolation ────────────────────────────────
+    # Many "missing" modules are actually .py files / package dirs in the
+    # notebook's own source tree (e.g. system_config, base_policy_info_config).
+    # We do NOT pip-install these. Critically, we ALSO copy the source tree
+    # to a migration-scoped mirror under {job_output_path}/local_modules/...
+    # so that any patches Opus generates during the fix loop land in the
+    # mirror, not in the customer's original source files.
+    local_modules, src_roots = set(), set()
+    mirror_root_orig = ""  # original source root that was mirrored
+    mirror_root_dst = ""   # mirror destination under job_output_path
+    if notebook_paths:
+        local_modules, orig_src_roots, match_paths = await _discover_local_modules(
+            session, notebook_paths, set(missing_imports)
+        )
+        if local_modules:
+            print(f"[cluster-lifecycle] Local modules (NOT pip-installable): {', '.join(sorted(local_modules))}", flush=True)
+            missing_imports = [m for m in missing_imports if m not in local_modules]
+
+            mirror_root_orig = _pick_mirror_root(match_paths)
+            if mirror_root_orig:
+                # Place mirror under MIGRATED_BASE preserving the workspace-
+                # relative path so the customer sees one coherent project
+                # tree (migrated .ipynb + mirrored .py side by side). Fall
+                # back to the old isolated location only if migrated_base
+                # wasn't provided (caller compat).
+                if migrated_base:
+                    _rel = mirror_root_orig
+                    if _rel.startswith("/Workspace/"):
+                        _rel = _rel[len("/Workspace/"):]
+                    else:
+                        _rel = _rel.lstrip("/")
+                    mirror_root_dst = f"{migrated_base}/{_rel}"
+                else:
+                    mirror_root_dst = f"{job_output_path}/local_modules/{os.path.basename(mirror_root_orig)}"
+                ok = await _mirror_source_tree(session, mirror_root_orig, mirror_root_dst)
+                if ok:
+                    # Translate each discovered sys.path entry to its mirror equivalent
+                    for orig in orig_src_roots:
+                        if orig == mirror_root_orig:
+                            src_roots.add(mirror_root_dst)
+                        elif orig.startswith(mirror_root_orig + "/"):
+                            rel = orig[len(mirror_root_orig) + 1:]
+                            src_roots.add(f"{mirror_root_dst}/{rel}")
+                        # Ancestors above mirror_root_orig are deliberately dropped —
+                        # they'd point back at the customer source tree, defeating
+                        # the isolation. Imports must resolve from within the mirror.
+                    print(f"[cluster-lifecycle] sys.path mirror entries: {', '.join(sorted(src_roots))}", flush=True)
+                else:
+                    # Mirror failed — fall back to original src_roots (lossy but
+                    # the cell still has a chance). Mutation risk is accepted only
+                    # in this fallback path.
+                    src_roots = orig_src_roots
+                    print(f"[cluster-lifecycle] WARNING: mirror failed, falling back to original src tree (mutations will hit customer source)", flush=True)
 
     # Resolve import names to validated PyPI package names
     pip_packages = []
@@ -458,7 +733,9 @@ async def ensure_requirements_installed(
             pip_packages.append(pip_name)
 
     if not pip_packages:
-        return []
+        return {"installed": [], "local_modules": sorted(local_modules),
+                "src_roots": sorted(src_roots),
+                "mirror_root_orig": mirror_root_orig, "mirror_root_dst": mirror_root_dst}
 
     print(f"[cluster-lifecycle] Missing packages: {', '.join(pip_packages)}", flush=True)
 
@@ -494,7 +771,9 @@ async def ensure_requirements_installed(
     new_packages = [p for p in pip_packages if p not in existing_packages]
     if not new_packages:
         print(f"[cluster-lifecycle] All missing packages already in requirements.txt — skipping install", flush=True)
-        return []
+        return {"installed": [], "local_modules": sorted(local_modules),
+                "src_roots": sorted(src_roots),
+                "mirror_root_orig": mirror_root_orig, "mirror_root_dst": mirror_root_dst}
 
     # Merge: existing + new (cumulative)
     all_packages = sorted(existing_packages | set(pip_packages))
@@ -518,7 +797,9 @@ async def ensure_requirements_installed(
     # Poll until installed
     await _poll_library_install(cluster_id, req_workspace_path, timeout)
 
-    return pip_packages
+    return {"installed": pip_packages, "local_modules": sorted(local_modules),
+            "src_roots": sorted(src_roots),
+            "mirror_root_orig": mirror_root_orig, "mirror_root_dst": mirror_root_dst}
 
 
 async def install_missing_package(
@@ -527,14 +808,29 @@ async def install_missing_package(
     module_name: str,
     job_output_path: str,
     timeout: int = 600,
+    notebook_paths: list = None,
 ) -> bool:
     """Install a single missing package discovered at runtime.
 
     Reads existing requirements.txt, appends the new package, re-uploads,
     and re-installs via the cluster libraries API.
 
-    Returns True if install succeeded.
+    Returns True if install succeeded. Returns False (without trying pip) if
+    the module is detected as a local .py file in the notebook's source tree.
     """
+    # Local-module guard: if the "missing" module is actually an in-tree
+    # .py file or package dir, refuse to pip-install it (PyPI may have an
+    # unrelated package with the same name, which would silently install
+    # wrong code). The caller's fix loop should add the src root to sys.path
+    # instead.
+    if notebook_paths:
+        local_modules, _, _ = await _discover_local_modules(
+            session, notebook_paths, {module_name}
+        )
+        if module_name in local_modules:
+            print(f"[cluster-lifecycle] {module_name} is a local module in the notebook tree — skipping pip install", flush=True)
+            return False
+
     pip_name = _resolve_pip_name(module_name)
     req_workspace_path = f"{job_output_path}/requirements.txt"
 

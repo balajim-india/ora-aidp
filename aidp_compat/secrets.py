@@ -65,21 +65,32 @@ class AIDPSecretsUtils:
 
     def _get_from_oci_vault(self, scope: str, key: str) -> str:
         """Retrieve secret from OCI Vault service.
-        Uses resource principal auth (confirmed available on AIDP).
+
+        Uses OCI API key auth via the CLI config file at
+        /Workspace/sachin-connection-keys/Config (DEFAULT profile). Override
+        via OCI_CONFIG_FILE / OCI_CONFIG_PROFILE env vars.
+
+        NEVER uses oci.auth.signers.get_resource_principals_signer() — resource
+        principal has known failure modes on AIDP and is forbidden by project
+        policy.
         """
         try:
             import oci
 
-            # Use resource principal (AIDP's auth method)
-            try:
-                signer = oci.auth.signers.get_resource_principals_signer()
-                vault_client = oci.vault.VaultsClient(config={}, signer=signer)
-                secrets_client = oci.secrets.SecretsClient(config={}, signer=signer)
-            except Exception:
-                # Fallback to config file if resource principal unavailable
-                config = oci.config.from_file()
-                vault_client = oci.vault.VaultsClient(config)
-                secrets_client = oci.secrets.SecretsClient(config)
+            config_file = os.environ.get(
+                "OCI_CONFIG_FILE", "/Workspace/sachin-connection-keys/Config"
+            )
+            config_profile = os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT")
+            config = oci.config.from_file(config_file, config_profile)
+            signer = oci.signer.Signer(
+                tenancy=config["tenancy"],
+                user=config["user"],
+                fingerprint=config["fingerprint"],
+                private_key_file_location=config["key_file"],
+                pass_phrase=oci.config.get_config_value_or_default(config, "pass_phrase"),
+            )
+            vault_client = oci.vault.VaultsClient(config=config, signer=signer)
+            secrets_client = oci.secrets.SecretsClient(config=config, signer=signer)
 
             vault_id = os.environ.get("AIDP_VAULT_OCID")
             if not vault_id:
