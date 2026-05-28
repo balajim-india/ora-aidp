@@ -824,7 +824,7 @@ async def install_missing_package(
     # wrong code). The caller's fix loop should add the src root to sys.path
     # instead.
     if notebook_paths:
-        local_modules, _ = await _discover_local_modules(
+        local_modules, _, _ = await _discover_local_modules(
             session, notebook_paths, {module_name}
         )
         if module_name in local_modules:

@@ -133,7 +133,7 @@ class _AIDPParams:
             except Exception:
                 return {{}}
         return {{}}
-    def getParameter(self, name, default=""):
+    def getParameter(self, name, default=None):
         tv = self._read(_TV_FILE)
         if name in tv:
             return tv[name]
