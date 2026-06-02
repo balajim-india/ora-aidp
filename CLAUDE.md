@@ -1,7 +1,7 @@
 # CLAUDE.md - Project Instructions
 
 ## Project
-AIDP Databricks Migration Toolkit — automated migration of Databricks notebooks to OCI AIDP (Spark 3.5.0) using Claude Opus 4.6 with tool use. Migrates Navi's ~50,000 notebooks from AWS Databricks to Oracle AIDP by executing and fixing them cell-by-cell on a live AIDP cluster.
+AIDP Databricks Migration Toolkit — automated migration of Databricks notebooks to OCI AIDP (Spark 3.5.0) using Claude Opus 4.8 with tool use. Migrates Navi's ~50,000 notebooks from AWS Databricks to Oracle AIDP by executing and fixing them cell-by-cell on a live AIDP cluster.
 
 ---
 

@@ -82,7 +82,7 @@ OCI_PROFILE = "NAVI"
 
 def load_catalog_snapshot() -> str:
     """Load catalog snapshot as a compact string for Opus context.
-    With Opus 4.6 1M context, we can include the full catalog."""
+    With Opus 4.8 1M context, we can include the full catalog."""
     cache = os.path.join(PROJECT_DIR, "reports", "catalog_snapshot.json")
     if os.path.exists(cache):
         with open(cache) as f:
@@ -492,7 +492,7 @@ def get_bucket_mapping_context() -> str:
     parts = ["## S3-to-OCI Bucket Mapping (from mapping CSV)"]
     parts.append("Use these to translate S3/Databricks paths to correct OCI paths.\n")
 
-    # Show all namespaces — Opus 4.6 has 1M context, no need to truncate.
+    # Show all namespaces — Opus 4.8 has 1M context, no need to truncate.
     # Priority namespaces first, then the rest.
     priority_ns = ["bm5q8tugc2bl", "bmowxc3o7dxz", "bm3ajfgrgk6k", "bmhoofc0wv5e"]
     shown = set()

@@ -6,11 +6,11 @@ Single-workflow, no-local-storage notebook migration.
 
 For each notebook:
   1. DOWNLOAD from AIDP workspace (temporary)
-  2. ANALYZE with Claude Opus 4.6 - deep compatibility analysis
-  3. MIGRATE with Claude Opus 4.6 - produce migrated notebook + cell classifications
+  2. ANALYZE with Claude Opus 4.8 - deep compatibility analysis
+  3. MIGRATE with Claude Opus 4.8 - produce migrated notebook + cell classifications
   4. TEST on AIDP cluster - execute READ_ONLY cells, test API connectivity,
      verify dependencies, compare outputs against originals
-  5. FIX with Claude Opus 4.6 - fix any failures found in testing
+  5. FIX with Claude Opus 4.8 - fix any failures found in testing
   6. UPLOAD all artifacts to agent-migrated/ folder on AIDP workspace
   7. DELETE all local temporary files
 
@@ -265,7 +265,7 @@ async def _summarize_cell_code(code: str) -> str:
     loop = asyncio.get_event_loop()
     try:
         resp = await loop.run_in_executor(None, lambda: claude().messages.create(
-            model="claude-opus-4-7",
+            model="claude-opus-4-8",
             max_tokens=80,
             timeout=30,
             messages=[{"role": "user", "content":
@@ -551,27 +551,29 @@ Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
 SCYLLADB → AIDP METASTORE (applies when the failing cell uses Cassandra/Scylla patterns):
 The migration policy is a TEMPORARY mapping — every ScyllaDB keyspace is mirrored to the
-AIDP metastore as a schema with the same name; every Scylla table is registered as a Spark
-table with the same name. Keyspace = schema; table name preserved; reference shape
-spark.sql("…  $keyspace.$table  …").
+AIDP metastore as a schema named `scylla_<keyspace>` (original keyspace prefixed with
+`scylla_` for identification); every Scylla table is registered as a Spark table with the
+SAME table name. Schema = `scylla_<keyspace>`; table name preserved; reference shape
+spark.sql("…  scylla_$keyspace.$table  …").
+Example: Scylla `ds_app_clickstream_data.foo` → AIDP metastore `scylla_ds_app_clickstream_data.foo`.
 
 If the failure traces back to a Cassandra pattern that wasn't fully migrated, apply the
 substitutions below (preserve %scala magic if present — do NOT port to Python):
   - REMOVE: CassandraConnector(...).withSessionDo { session => BODY } → inline BODY at top level
   - REMOVE: any com.datastax.spark.connector.* imports; remove Cluster/Session construction
-  - session.execute("DROP TABLE $ks.$t")          → spark.sql(s"DROP TABLE IF EXISTS $ks.$t")
-  - session.execute("TRUNCATE $ks.$t")            → spark.sql(s"TRUNCATE TABLE $ks.$t")
-  - session.execute("DELETE FROM $ks.$t WHERE …") → spark.sql(s"DELETE FROM $ks.$t WHERE …")  // Delta only
-  - session.execute("UPDATE $ks.$t SET … WHERE …")→ spark.sql(s"UPDATE $ks.$t SET … WHERE …") // Delta only
-  - session.execute("INSERT INTO $ks.$t (…) VALUES (…)") → spark.sql(s"INSERT OVERWRITE $ks.$t VALUES (…)")
-  - session.execute("SELECT … FROM $ks.$t …")     → spark.sql(s"SELECT … FROM $ks.$t …").collect()
+  - session.execute("DROP TABLE $ks.$t")          → spark.sql(s"DROP TABLE IF EXISTS scylla_$ks.$t")
+  - session.execute("TRUNCATE $ks.$t")            → spark.sql(s"TRUNCATE TABLE scylla_$ks.$t")
+  - session.execute("DELETE FROM $ks.$t WHERE …") → spark.sql(s"DELETE FROM scylla_$ks.$t WHERE …")  // Delta only
+  - session.execute("UPDATE $ks.$t SET … WHERE …")→ spark.sql(s"UPDATE scylla_$ks.$t SET … WHERE …") // Delta only
+  - session.execute("INSERT INTO $ks.$t (…) VALUES (…)") → spark.sql(s"INSERT OVERWRITE scylla_$ks.$t VALUES (…)")
+  - session.execute("SELECT … FROM $ks.$t …")     → spark.sql(s"SELECT … FROM scylla_$ks.$t …").collect()
   - SELECT … FROM system_schema.tables WHERE keyspace_name='$ks'
-                                                  → spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1))
+                                                  → spark.sql(s"SHOW TABLES IN scylla_$ks").collect().map(_.getString(1))
   - spark.read.format("org.apache.spark.sql.cassandra").options(Map("keyspace"->ks,"table"->t)).load()
-                                                  → spark.read.table(s"$ks.$t")
+                                                  → spark.read.table(s"scylla_$ks.$t")
   - df.write.format("org.apache.spark.sql.cassandra").options(...).save()
-                                                  → df.write.mode("overwrite").saveAsTable(s"$ks.$t")
-  - PreparedStatement / BoundStatement → strip wrapper, build SQL string for spark.sql or use DataFrame write
+                                                  → df.write.mode("overwrite").saveAsTable(s"scylla_$ks.$t")
+  - PreparedStatement / BoundStatement → strip wrapper, build SQL string for spark.sql (prefix schema with scylla_) or use DataFrame write
   - BEGIN BATCH … APPLY BATCH → unroll to sequential spark.sql(…) calls
   - ALLOW FILTERING → drop the clause
   - USING TTL / USING TIMESTAMP / lightweight txn IF EXISTS on UPDATE/INSERT → call make_note (no equivalent)
@@ -582,11 +584,12 @@ INSERT OVERWRITE (SQL). This is temporary — comment every write with:
   // Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.
 
 EXISTENCE GUARDS: if the failure is "Schema not found" or "Table not found" on a Scylla-
-mirrored keyspace/table, wrap the offending op with the guard:
+mirrored keyspace/table, wrap the offending op with the guard. The schema name is the
+keyspace prefixed with `scylla_`:
   val _schemas = spark.sql("SHOW SCHEMAS").collect().map(_.getString(0)).toSet
-  if (!_schemas.contains(keyspace)) { println(s"AIDP: schema '$keyspace' not in metastore — skipping"); }
+  if (!_schemas.contains(s"scylla_$keyspace")) { println(s"AIDP: schema 'scylla_$keyspace' not in metastore — skipping"); }
   else { /* original body */ }
-For per-table failures, additionally check SHOW TABLES IN $ks before the per-table op.
+For per-table failures, additionally check SHOW TABLES IN scylla_$ks before the per-table op.
 
 After applying, the cell must have ZERO references to: cassandra, Cluster, Session,
 SimpleStatement, withSessionDo, system_schema, com.datastax. If a Scylla-related failure
@@ -1007,11 +1010,11 @@ NEVER run recursive filesystem scans on the cluster:
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
-    """Call Claude Opus 4.6 with streaming. Returns (response_text, usage)."""
+    """Call Claude Opus 4.8 with streaming. Returns (response_text, usage)."""
     text_parts = []
 
     with claude().messages.stream(
-        model="claude-opus-4-7",
+        model="claude-opus-4-8",
         max_tokens=max_tokens,
         timeout=600,  # 10 min timeout for the API call itself
         system=system,
@@ -1758,7 +1761,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
             # Call Sonnet for summary
             summary_resp = claude().messages.create(
-                model="claude-opus-4-7",
+                model="claude-opus-4-8",
                 max_tokens=1000,
                 timeout=60,
                 messages=[{"role": "user", "content": f"Summarize this notebook in 3-5 bullet points. What does it do? What functions/variables does it define? What does it import?\n\n{full_src[:5000]}"}]
@@ -2034,7 +2037,7 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
 async def call_opus_with_tools(system: str, user_content: str, session=None,
                                 max_tokens: int = 128000, max_tool_rounds: int = 20,
                                 log_fn=None) -> Tuple[str, dict]:
-    """Call Claude Opus 4.6 with tool use for path exploration.
+    """Call Claude Opus 4.8 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
     Returns (final_text, usage_totals).
 
@@ -2078,7 +2081,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # Run the sync API call in a thread to not block the event loop
         try:
             response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
-                model="claude-opus-4-7",
+                model="claude-opus-4-8",
                 max_tokens=max_tokens,
                 timeout=600,
                 system=system,
@@ -2094,7 +2097,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                     messages = messages[:1] + messages[-2:]
                     try:
                         response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
-                            model="claude-opus-4-7",
+                            model="claude-opus-4-8",
                             max_tokens=max_tokens,
                             timeout=600,
                             system=system,
@@ -2228,17 +2231,17 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     if tool_results:
         messages.append({"role": "user", "content": tool_results})
 
-    # claude-opus-4-7 requires thinking.type=adaptive (effort controls budget).
+    # claude-opus-4-8 requires thinking.type=adaptive (effort controls budget).
     # The legacy {"type":"enabled","budget_tokens":N} format returns 400 for this model.
+    # Sampling params (temperature/top_p/top_k) are not supported on 4.7+ — omit them.
     _final_max = max(max_tokens, 16000)
     final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
-        model="claude-opus-4-7",
+        model="claude-opus-4-8",
         max_tokens=_final_max,
         timeout=600,
         system=system,
         messages=messages,
         thinking={"type": "adaptive"},
-        temperature=1,
         # No tools - forces text response
     ), log_fn=_log)
     total_usage["input"] += final_response.usage.input_tokens
@@ -2250,7 +2253,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
 async def call_fix(code: str, error: str, context: List[str], attempt: int,
                    extra_context: str = "", session=None, log_fn=None,
                    notebook_path: str = "") -> str:
-    """Call Claude Opus 4.6 to fix a cell. Uses full 1M context window.
+    """Call Claude Opus 4.8 to fix a cell. Uses full 1M context window.
     If session is provided, enables tool use for path exploration on cluster."""
     import asyncio
     # Send ALL previously executed code - we have 1M tokens
@@ -2310,7 +2313,7 @@ The code field must contain ONLY valid executable Python."""
         def _call_streaming():
             text_parts = []
             with claude().messages.stream(
-                model="claude-opus-4-7",
+                model="claude-opus-4-8",
                 max_tokens=128000,
                 system=FIX_PROMPT,
                 messages=[{"role": "user", "content": fix_input}]

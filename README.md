@@ -1,6 +1,6 @@
 # AIDP Notebook Migration Toolkit
 
-Automated migration tool for notebooks on OCI AIDP (Spark 3.5.0). Notebooks originally written for Databricks are already present on the AIDP workspace — this tool reads them from AIDP, rewrites Databricks-specific APIs to AIDP equivalents, executes each cell on a live AIDP cluster, and auto-fixes failures using Claude Opus 4.6 with tool use.
+Automated migration tool for notebooks on OCI AIDP (Spark 3.5.0). Notebooks originally written for Databricks are already present on the AIDP workspace — this tool reads them from AIDP, rewrites Databricks-specific APIs to AIDP equivalents, executes each cell on a live AIDP cluster, and auto-fixes failures using Claude Opus 4.8 with tool use.
 
 ---
 
