@@ -14,7 +14,7 @@ class NotebookResult:
     dbx_path: str
     aidp_path: str
     role: str               # "task" | "run_dep"
-    status: str             # "VALIDATED" | "PLACEHOLDER" | "SKIPPED_EXISTS"
+    status: str             # "VALIDATED" | "PLACEHOLDER" | "SKIPPED_EXISTS" | "FAILED"
     placeholder_reason: Optional[str] = None
     placeholder_detail: Optional[str] = None
     dbx_fingerprint: Optional[str] = None
@@ -86,6 +86,7 @@ class Report:
             "notebooks_total": len(self.notebooks),
             "notebooks_validated": nb_status.get("VALIDATED", 0),
             "notebooks_placeholder": nb_status.get("PLACEHOLDER", 0),
+            "notebooks_failed": nb_status.get("FAILED", 0),
             "notebooks_skipped_exists": nb_status.get("SKIPPED_EXISTS", 0),
             "task_notebooks_placeholder": sum(
                 1 for n in self.notebooks if n.status == "PLACEHOLDER" and n.role == "task"

@@ -219,9 +219,12 @@ def phase2_upload_notebooks(
                 tprint(f"  [SKIP] notebook export failed and --no-placeholder: {dbx_path}")
                 if node.role == "task":
                     failed_task.append(dbx_path)
+                # Nothing was uploaded (no_placeholder), so this is a hard
+                # failure — record it as FAILED, not PLACEHOLDER, otherwise the
+                # report's placeholder counts are inflated and failures hidden.
                 report.notebooks.append(NotebookResult(
                     dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
-                    status="PLACEHOLDER", placeholder_reason=node.export_error,
+                    status="FAILED", placeholder_reason=node.export_error,
                     placeholder_detail=node.error_detail,
                 ))
                 continue
