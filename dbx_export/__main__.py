@@ -51,6 +51,7 @@ from .sanitizer import (
     KIND_JAR,
     KIND_WHL,
     KIND_REQUIREMENTS,
+    KIND_CONFIG,
     dbx_to_aidp_path,
     sanitize_cluster_name,
     sanitize_workflow_name,
@@ -157,13 +158,16 @@ def _path_for_notebook(
 
 
 def _path_for_file(uri: str, kind: str, target_base: str) -> str:
+    # Any kind not explicitly bucketed (e.g. .sh / .zip / .tar.gz / .so files
+    # referenced by init scripts) falls back to KIND_CONFIG → configs/ bucket.
     kind_to_sanitizer = {
         "jar": KIND_JAR,
         "whl": KIND_WHL,
         "init_script": KIND_INIT_SCRIPT,
         "requirements": KIND_REQUIREMENTS,
+        "config": KIND_CONFIG,
     }
-    return dbx_to_aidp_path(uri, target_base, kind_to_sanitizer[kind])
+    return dbx_to_aidp_path(uri, target_base, kind_to_sanitizer.get(kind, KIND_CONFIG))
 
 
 def phase2_upload_notebooks(
