@@ -246,7 +246,7 @@ python3 scripts/test_jar_functionality.py \
 |--------|-------|
 | Total notebooks on AIDP | 1,862 |
 | Downloaded | 1,696 |
-| Deep analyzed (Claude Opus 4.6) | 1,190 |
+| Deep analyzed (Claude Opus 4.8) | 1,190 |
 | Migrated (with MIGRATION.md) | 712+ (in progress) |
 | Validated on cluster | 10 (45 cells OK, 0 failures) |
 | Estimated migration effort | 12,475 hours (~6.2 person-years) |
@@ -261,7 +261,7 @@ python3 scripts/test_jar_functionality.py \
 | Script | Purpose |
 |--------|---------|
 | `scripts/enumerate_and_download.py` | Download all notebooks from AIDP workspace |
-| `scripts/deep_analyze_notebook.py` | Claude Opus 4.6 per-notebook deep analysis |
+| `scripts/deep_analyze_notebook.py` | Claude Opus 4.8 per-notebook deep analysis |
 | `scripts/migrate_all.py` | Claude-powered migration with MIGRATION.md per notebook |
 | `scripts/validate_and_fix.py` | Execute on cluster, auto-fix failures (Sonnet 1-2, Opus 3-5) |
 | `scripts/aidp_executor.py` | Execute code/notebooks on AIDP cluster via WebSocket |

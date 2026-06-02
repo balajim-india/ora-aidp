@@ -1,0 +1,506 @@
+"""BFS over notebook and job dependency graph.
+
+Starting from a single DBX job_id, walks:
+  - tasks[].notebook_task.notebook_path        → enqueue notebook
+  - tasks[].libraries[]                        → enqueue library files
+  - tasks[].new_cluster.init_scripts[]         → enqueue init scripts
+  - job_clusters[].new_cluster.init_scripts[]  → same
+  - tasks[].existing_cluster_id                → enqueue cluster fetch
+  - inside each notebook source:
+      %run <path>                              → enqueue notebook
+      dbutils.notebook.run("path", ...)        → enqueue notebook
+      oidlUtils.notebook.run("path", ...)      → enqueue notebook
+      dbutils.jobs.runNow(job_id=N)            → enqueue child job (recurse)
+
+All discovery results are recorded in a `Graph` dataclass. Actual downloads
+happen later — this module only enumerates and reads notebook source bytes
+(once each, cached).
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import posixpath
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set
+
+from .dbx_client import DbxClient, DbxExportError
+
+MAX_DEPTH_DEFAULT = 10
+
+
+@dataclass
+class NotebookNode:
+    dbx_path: str
+    role: str  # "task" | "run_dep" — task is referenced by tasks[].notebook_task
+    referenced_by: List[str] = field(default_factory=list)
+    content: Optional[bytes] = None        # populated on first export
+    export_error: Optional[str] = None     # if export failed
+    error_detail: Optional[str] = None
+    nb_dict: Optional[Dict[str, Any]] = None  # parsed (for fingerprint)
+    # Git context — populated when this notebook is git-backed
+    # (notebook_task.source == "GIT" in the DBX job spec, or inherited from
+    # the parent notebook when discovered via %run). When set, fetch goes via
+    # the GitHub proxy instead of workspace/export.
+    git_owner: Optional[str] = None
+    git_repo: Optional[str] = None
+    git_branch: Optional[str] = None
+    # After export: True if it's a real Databricks notebook (.ipynb on AIDP),
+    # False if it's a plain Python/Scala utility module (preserve extension).
+    is_notebook: bool = True
+    final_extension: str = ".ipynb"
+
+
+@dataclass
+class FileNode:
+    dbx_source: str            # e.g. "dbfs:/FileStore/jars/foo.jar"
+    kind: str                  # "jar" | "whl" | "init_script" | "requirements"
+    referenced_by: List[str] = field(default_factory=list)
+    content: Optional[bytes] = None
+    fetch_error: Optional[str] = None
+    error_detail: Optional[str] = None
+    # Set True for init scripts whose only purpose was copying JARs to
+    # /databricks/jars/. The JARs are installed via the AIDP libraries
+    # API instead, and the script becomes a no-op — neither uploaded
+    # nor attached to the cluster.
+    skip_attach: bool = False
+
+
+@dataclass
+class JobNode:
+    dbx_job_id: str
+    depth: int                 # 0 for root job
+    job_def: Optional[Dict[str, Any]] = None
+    fetch_error: Optional[str] = None
+    referenced_by: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Graph:
+    jobs: Dict[str, JobNode] = field(default_factory=dict)
+    notebooks: Dict[str, NotebookNode] = field(default_factory=dict)
+    files: Dict[str, FileNode] = field(default_factory=dict)
+    external_refs: List[str] = field(default_factory=list)  # s3:// / http urls we don't fetch
+
+
+# ─── Source-level extraction ────────────────────────────────────────
+
+
+_RUN_RE = re.compile(r'(?m)^[ \t]*%run[ \t]+([^\n#]+)')
+
+
+def _strip_quotes(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] in ('"', "'") and s[-1] == s[0]:
+        return s[1:-1]
+    return s
+
+
+def _resolve_run_target(raw: str, parent_dir: str) -> str:
+    """Normalize a %run target to the canonical DBX REST path.
+
+    Canonical form matches what DBX returns in task.notebook_task.notebook_path:
+      /Users/foo@bar/notebook
+      /Optimiser_Utils/Randomizer trigger
+      /Repos/foo@bar/my_repo/notebook
+    Strips any /Workspace/ prefix (DBX UI/FUSE convention) and any .ipynb
+    extension. Resolves relative paths against parent_dir.
+
+    parent_dir is the canonical DBX-form directory of the notebook being scanned.
+    """
+    target = raw.strip()
+    target = _strip_quotes(target)
+    # Strip $vars (e.g. "$path/foo")
+    target = re.sub(r"\$\w+", "", target).strip()
+    if not target:
+        return ""
+    # Strip /Workspace/ prefix if the caller wrote it.
+    if target.startswith("/Workspace/"):
+        target = target[len("/Workspace"):]   # keep leading '/'
+    elif target.startswith("Workspace/"):
+        target = "/" + target[len("Workspace/"):]
+    # Resolve relative paths against parent.
+    if target.startswith("./"):
+        target = posixpath.join(parent_dir, target[2:])
+    elif not target.startswith("/"):
+        target = posixpath.join(parent_dir, target)
+    # Strip .ipynb extension if present — DBX REST canonical paths have none.
+    if target.endswith(".ipynb"):
+        target = target[: -len(".ipynb")]
+    return posixpath.normpath(target)
+
+
+def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str) -> List[str]:
+    """Find %run, dbutils.notebook.run, oidlUtils.notebook.run targets."""
+    parent_dir = posixpath.dirname(notebook_dbx_path)
+    out: List[str] = []
+    for cell in nb_dict.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
+        if not src.strip():
+            continue
+        active = "\n".join(line for line in src.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+        for m in _RUN_RE.finditer(active):
+            t = _resolve_run_target(m.group(1), parent_dir)
+            if t:
+                out.append(t)
+
+        # dbutils.notebook.run + oidlUtils.notebook.run — AST for hard-coded
+        # string-literal first args.
+        try:
+            tree = ast.parse(active)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            if not (isinstance(f, ast.Attribute) and f.attr == "run"):
+                continue
+            v = f.value
+            if not (isinstance(v, ast.Attribute) and v.attr == "notebook"):
+                continue
+            base = v.value
+            if not (isinstance(base, ast.Name) and base.id in ("dbutils", "oidlUtils")):
+                continue
+            if not node.args:
+                continue
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                out.append(_resolve_run_target(arg0.value, parent_dir))
+
+    # Dedup, preserve order.
+    seen = set()
+    uniq = []
+    for t in out:
+        if t and t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return uniq
+
+
+_JOB_ID_KW_RE = re.compile(r"\bjob_id\s*=\s*(['\"]?)(\d+)\1")
+
+
+def extract_child_jobs(nb_dict: Dict[str, Any]) -> List[str]:
+    """Find dbutils.jobs.runNow(job_id=...) and similar referenced job IDs.
+
+    AST first for `dbutils.jobs.runNow(job_id=N)`. Regex fallback over `job_id=`
+    patterns and run-now URLs catches less-structured cases.
+    """
+    out: List[str] = []
+    for cell in nb_dict.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
+        if not src.strip():
+            continue
+        active = "\n".join(line for line in src.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+        # AST: dbutils.jobs.runNow(job_id=N) or runNow(N)
+        try:
+            tree = ast.parse(active)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                f = node.func
+                if not (isinstance(f, ast.Attribute) and f.attr in ("runNow", "run_now")):
+                    continue
+                # Look for job_id kwarg or first positional int
+                for kw in node.keywords:
+                    if kw.arg in ("job_id", "jobId") and isinstance(kw.value, ast.Constant):
+                        out.append(str(kw.value.value))
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    v = node.args[0].value
+                    if isinstance(v, (int, str)) and str(v).isdigit():
+                        out.append(str(v))
+
+        # Regex: bare job_id=NNNN anywhere in code
+        for m in _JOB_ID_KW_RE.finditer(active):
+            out.append(m.group(2))
+
+    seen = set()
+    uniq = []
+    for j in out:
+        if j not in seen:
+            seen.add(j)
+            uniq.append(j)
+    return uniq
+
+
+def extract_job_task_refs(job_def: Dict[str, Any]) -> List[str]:
+    """Find child job_ids referenced as JOB_TASK in the workflow itself."""
+    settings = job_def.get("settings") or job_def
+    out = []
+    for t in settings.get("tasks", []):
+        rj = t.get("run_job_task") or t.get("runJobTask")
+        if rj and rj.get("job_id"):
+            out.append(str(rj["job_id"]))
+    seen = set()
+    return [x for x in out if not (x in seen or seen.add(x))]
+
+
+# ─── Library/init-script extraction ──────────────────────────────────
+
+
+def _classify_library_entry(lib: Dict[str, Any]):
+    """Return (kind, source_uri) or (None, None) for ignored entry (pypi/maven).
+
+    kind ∈ {"jar","whl","egg","requirements","cran"}.
+    """
+    if "jar" in lib:
+        return "jar", lib["jar"]
+    if "whl" in lib:
+        return "whl", lib["whl"]
+    if "egg" in lib:
+        return "whl", lib["egg"]  # treat egg like whl bucket
+    if "requirements" in lib:
+        return "requirements", lib["requirements"]
+    if "pypi" in lib or "maven" in lib or "cran" in lib:
+        return None, None  # remote — record only, no download
+    return None, None
+
+
+def extract_cluster_artifacts(cluster_spec: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Pull init-script URIs out of a new_cluster spec."""
+    out = []
+    for item in cluster_spec.get("init_scripts", []) or []:
+        for k in ("workspace", "dbfs", "s3", "abfss", "gcs", "file"):
+            ref = item.get(k)
+            if ref and isinstance(ref, dict) and ref.get("destination"):
+                out.append({"kind": "init_script", "uri": ref["destination"]})
+    return out
+
+
+# ─── BFS driver ──────────────────────────────────────────────────────
+
+
+class DependencyResolver:
+    def __init__(self, dbx: DbxClient, max_depth: int = MAX_DEPTH_DEFAULT, log=print):
+        self.dbx = dbx
+        self.max_depth = max_depth
+        self.log = log
+
+    def resolve(self, root_job_id: str) -> Graph:
+        g = Graph()
+        # Job BFS
+        queue: List[tuple] = [(root_job_id, 0, "<root>")]
+        while queue:
+            job_id, depth, ref = queue.pop(0)
+            if job_id in g.jobs:
+                g.jobs[job_id].referenced_by.append(ref)
+                continue
+            if depth > self.max_depth:
+                self.log(f"  [max-depth] skipping job {job_id} (depth {depth})")
+                continue
+            node = JobNode(dbx_job_id=job_id, depth=depth, referenced_by=[ref])
+            g.jobs[job_id] = node
+            try:
+                node.job_def = self.dbx.get_job(job_id)
+            except DbxExportError as e:
+                node.fetch_error = f"{e.reason}: {e.detail}"
+                self.log(f"  [job-fetch-fail] {job_id}: {node.fetch_error}")
+                continue
+
+            # Enqueue notebook tasks + JOB_TASK refs + libraries + init scripts
+            settings = node.job_def.get("settings") or node.job_def
+            # Job-level git_source — applies to every task whose source == "GIT"
+            git_source = settings.get("git_source") or {}
+            git_owner, git_repo = self.dbx.parse_github_owner_repo(git_source.get("git_url", ""))
+            git_branch = (git_source.get("git_branch") or "main").strip()
+            for t in settings.get("tasks", []):
+                task_key = t.get("task_key", "<?>")
+                ref_tag = f"job:{job_id}/task:{task_key}"
+                nb_task = t.get("notebook_task")
+                if nb_task and nb_task.get("notebook_path"):
+                    p = nb_task["notebook_path"].strip()
+                    # If the task declares source=GIT and the job has a valid
+                    # github git_source, fetch this notebook via the GitHub
+                    # proxy. Otherwise it's a workspace export (the default).
+                    is_git = nb_task.get("source") == "GIT" and git_owner and git_repo
+                    self._enqueue_notebook(
+                        g, p, role="task", ref=ref_tag,
+                        git_owner=git_owner if is_git else None,
+                        git_repo=git_repo if is_git else None,
+                        git_branch=git_branch if is_git else None,
+                    )
+
+                # Libraries
+                for lib in t.get("libraries", []) or []:
+                    kind, uri = _classify_library_entry(lib)
+                    if kind and uri:
+                        self._enqueue_file(g, uri, kind, ref_tag)
+
+                # task-level new_cluster
+                nc = t.get("new_cluster")
+                if nc:
+                    for item in extract_cluster_artifacts(nc):
+                        self._enqueue_file(g, item["uri"], item["kind"], ref_tag)
+
+            # job_clusters[].new_cluster
+            for jc in settings.get("job_clusters", []) or []:
+                nc = jc.get("new_cluster")
+                if nc:
+                    ref_tag = f"job:{job_id}/job_cluster:{jc.get('job_cluster_key','?')}"
+                    for item in extract_cluster_artifacts(nc):
+                        self._enqueue_file(g, item["uri"], item["kind"], ref_tag)
+
+            # Child jobs via JOB_TASK
+            for child_id in extract_job_task_refs(node.job_def):
+                queue.append((child_id, depth + 1, f"job:{job_id}"))
+
+        # Notebook BFS — process queued notebooks, scanning each for sub-refs
+        nb_queue = list(g.notebooks.keys())
+        while nb_queue:
+            p = nb_queue.pop(0)
+            node = g.notebooks[p]
+            if node.export_error is not None or node.nb_dict is not None:
+                continue  # already processed (or already failed)
+            try:
+                if node.git_owner and node.git_repo:
+                    repo_path = p.lstrip("/")
+                    exp = self.dbx.export_notebook_from_git(
+                        repo_path, node.git_owner, node.git_repo, node.git_branch,
+                    )
+                else:
+                    exp = self.dbx.export_notebook(p)
+                node.content = exp.content
+                node.is_notebook = exp.is_notebook
+                node.final_extension = exp.extension
+                # Parse only if it's actually a notebook — utility files
+                # (plain .py / .scala) aren't JSON and don't have cells.
+                if exp.is_notebook:
+                    from .validator import parse_notebook_bytes
+                    node.nb_dict = parse_notebook_bytes(exp.content)
+                else:
+                    self.log(f"  [utility] {p}: plain {exp.extension} module — will export as-is")
+            except DbxExportError as e:
+                node.export_error = e.reason
+                node.error_detail = e.detail
+                self.log(f"  [nb-export-fail] {p}: {e.reason}")
+                continue
+            except ValueError as e:
+                node.export_error = "malformed_notebook"
+                node.error_detail = str(e)
+                self.log(f"  [nb-malformed] {p}: {e}")
+                continue
+
+            # Plain utility — skip %run / child-job extraction (Python imports
+            # don't carry those, and parsing a non-ipynb as JSON would fail).
+            if not node.is_notebook:
+                continue
+
+            for target in extract_run_targets(node.nb_dict, p):
+                # %run children of a git-backed notebook are typically also
+                # in the same repo — inherit the parent's git context. If a
+                # child resolves to /Workspace/... it'll get cleaned up by
+                # extract_run_targets and end up as a workspace export here.
+                child_git_owner = node.git_owner
+                child_git_repo = node.git_repo
+                child_git_branch = node.git_branch
+                if target not in g.notebooks:
+                    self._enqueue_notebook(
+                        g, target, role="run_dep", ref=p,
+                        git_owner=child_git_owner,
+                        git_repo=child_git_repo,
+                        git_branch=child_git_branch,
+                    )
+                    nb_queue.append(target)
+                else:
+                    g.notebooks[target].referenced_by.append(p)
+
+            for child_job in extract_child_jobs(node.nb_dict):
+                if child_job not in g.jobs:
+                    # Found from notebook source — depth based on the nearest job-ancestor.
+                    self.log(f"  [discover] notebook {p} references job_id={child_job}")
+                    before = set(g.notebooks.keys())
+                    self._enqueue_child_job(g, child_job, ref_notebook=p)
+                    # Make sure any newly-discovered notebooks get exported by
+                    # the BFS — _enqueue_child_job adds them to g.notebooks
+                    # but doesn't touch this loop's nb_queue.
+                    for new_path in g.notebooks.keys() - before:
+                        nb_queue.append(new_path)
+
+        return g
+
+    # ─── Enqueue helpers ─────────────────────────────────────────────
+
+    def _enqueue_notebook(
+        self,
+        g: Graph,
+        dbx_path: str,
+        role: str,
+        ref: str,
+        git_owner: Optional[str] = None,
+        git_repo: Optional[str] = None,
+        git_branch: Optional[str] = None,
+    ):
+        if dbx_path in g.notebooks:
+            existing = g.notebooks[dbx_path]
+            existing.referenced_by.append(ref)
+            if role == "task" and existing.role != "task":
+                existing.role = "task"
+            # Inherit git info if we now have it and didn't before.
+            if git_owner and not existing.git_owner:
+                existing.git_owner = git_owner
+                existing.git_repo = git_repo
+                existing.git_branch = git_branch
+            return
+        g.notebooks[dbx_path] = NotebookNode(
+            dbx_path=dbx_path, role=role, referenced_by=[ref],
+            git_owner=git_owner, git_repo=git_repo, git_branch=git_branch,
+        )
+
+    def _enqueue_file(self, g: Graph, uri: str, kind: str, ref: str):
+        if uri.startswith(("s3://", "http://", "https://")):
+            g.external_refs.append(f"{kind}:{uri} (ref {ref})")
+            return
+        if uri in g.files:
+            g.files[uri].referenced_by.append(ref)
+            return
+        g.files[uri] = FileNode(dbx_source=uri, kind=kind, referenced_by=[ref])
+
+    def _enqueue_child_job(self, g: Graph, child_id: str, ref_notebook: str):
+        if child_id in g.jobs:
+            g.jobs[child_id].referenced_by.append(ref_notebook)
+            return
+        # Recurse into child by adding to outer queue would be nicer, but resolve()
+        # already finished its job BFS. Fetch + analyze inline.
+        depth = 1
+        node = JobNode(dbx_job_id=child_id, depth=depth, referenced_by=[ref_notebook])
+        g.jobs[child_id] = node
+        try:
+            node.job_def = self.dbx.get_job(child_id)
+        except DbxExportError as e:
+            node.fetch_error = f"{e.reason}: {e.detail}"
+            return
+        # Walk this job's notebooks/libs/init too — but DO NOT recurse further into
+        # jobs-from-notebook for this child (would invert BFS into DFS).
+        settings = node.job_def.get("settings") or node.job_def
+        git_source = settings.get("git_source") or {}
+        git_owner, git_repo = self.dbx.parse_github_owner_repo(git_source.get("git_url", ""))
+        git_branch = (git_source.get("git_branch") or "main").strip()
+        for t in settings.get("tasks", []):
+            task_key = t.get("task_key", "<?>")
+            ref_tag = f"job:{child_id}/task:{task_key}"
+            nb_task = t.get("notebook_task")
+            if nb_task and nb_task.get("notebook_path"):
+                p = nb_task["notebook_path"].strip()
+                is_git = nb_task.get("source") == "GIT" and git_owner and git_repo
+                self._enqueue_notebook(
+                    g, p, role="task", ref=ref_tag,
+                    git_owner=git_owner if is_git else None,
+                    git_repo=git_repo if is_git else None,
+                    git_branch=git_branch if is_git else None,
+                )
+            for lib in t.get("libraries", []) or []:
+                kind, uri = _classify_library_entry(lib)
+                if kind and uri:
+                    self._enqueue_file(g, uri, kind, ref_tag)

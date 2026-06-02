@@ -158,7 +158,7 @@ def migrate_with_claude(nb: dict, notebook_path: str) -> Tuple[List[dict], List[
 
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     message = client.messages.create(
-        model="claude-opus-4-7",
+        model="claude-opus-4-8",
         max_tokens=16000,
         system=MIGRATE_AND_CLASSIFY_PROMPT,
         messages=[{"role": "user", "content": f"Migrate and classify: {notebook_path}\n\n```\n{readable}\n```"}]
@@ -198,7 +198,7 @@ def migrate_with_claude(nb: dict, notebook_path: str) -> Tuple[List[dict], List[
 def ask_claude_fix(code: str, error: str, context: List[str], attempt: int) -> str:
     """Ask Claude to fix a failing cell."""
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-    model = "claude-opus-4-7" if attempt <= 2 else "claude-opus-4-7"
+    model = "claude-opus-4-8" if attempt <= 2 else "claude-opus-4-8"
 
     ctx = ""
     if context:

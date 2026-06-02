@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deep Notebook Analyzer - Uses Claude Opus 4.6 (1M context) via the Anthropic API
+Deep Notebook Analyzer - Uses Claude Opus 4.8 (1M context) via the Anthropic API
 to do a thorough, line-by-line analysis of each notebook for AIDP migration.
 
 This is NOT a regex scan. Each notebook gets a full Claude analysis that:
@@ -122,7 +122,7 @@ Be exhaustive. Do not miss anything. Every single line matters."""
 
 
 def analyze_single_notebook(notebook_path: str, relative_path: str, report_dir: str) -> dict:
-    """Analyze a single notebook using Claude Opus 4.6."""
+    """Analyze a single notebook using Claude Opus 4.8."""
 
     # Read the notebook
     try:
@@ -162,7 +162,7 @@ def analyze_single_notebook(notebook_path: str, relative_path: str, report_dir: 
 
     try:
         message = client.messages.create(
-            model="claude-opus-4-7",
+            model="claude-opus-4-8",
             max_tokens=16000,
             system=SYSTEM_PROMPT,
             messages=[
@@ -212,7 +212,7 @@ def analyze_single_notebook(notebook_path: str, relative_path: str, report_dir: 
         analysis["api_usage"] = {
             "input_tokens": message.usage.input_tokens,
             "output_tokens": message.usage.output_tokens,
-            "model": "claude-opus-4-7"
+            "model": "claude-opus-4-8"
         }
 
         return analysis
@@ -250,7 +250,7 @@ def analyze_batch(notebook_list_path: str, concurrency: int = 3, start_index: in
     print(f"=" * 60)
     print(f"Notebooks to analyze: {len(notebooks)}")
     print(f"Concurrency: {concurrency}")
-    print(f"Model: Claude Opus 4.6 (1M context)")
+    print(f"Model: Claude Opus 4.8 (1M context)")
     print(f"Started: {datetime.now().isoformat()}")
     print(f"=" * 60)
 
@@ -356,7 +356,7 @@ def analyze_batch(notebook_list_path: str, concurrency: int = 3, start_index: in
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Deep notebook analysis with Claude Opus 4.6")
+    parser = argparse.ArgumentParser(description="Deep notebook analysis with Claude Opus 4.8")
     parser.add_argument("notebook", nargs="?", help="Single notebook path to analyze")
     parser.add_argument("--batch", help="Path to notebook_list.json for batch analysis")
     parser.add_argument("--concurrency", type=int, default=3, help="Number of concurrent analyses")

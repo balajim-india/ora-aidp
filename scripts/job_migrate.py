@@ -4,7 +4,7 @@ Job Migration Orchestrator
 ============================
 Migrates 23 Databricks jobs to AIDP with:
 - DAG-ordered execution within each job
-- Claude Opus 4.6 for analysis, migration, and fixing
+- Claude Opus 4.8 for analysis, migration, and fixing
 - Real execution on AIDP cluster (ALL cells including writes)
 - Circuit breaker monitoring to stop on cascading failures
 - Parallel processing across jobs (20 concurrent notebooks)
@@ -1154,18 +1154,21 @@ below for exact substitutions.
 
 === SCYLLADB → AIDP METASTORE MIGRATION (Cassandra-bearing %scala cells only) ===
 
-Assumption: every ScyllaDB keyspace is mirrored to the AIDP metastore as a schema with
-the same name; every Scylla table is registered as a Spark table with the same name.
-Reference shape:  spark.sql("…  $keyspace.$table  …") — keyspace becomes schema.
+Assumption: every ScyllaDB keyspace is mirrored to the AIDP metastore as a schema named
+`scylla_<keyspace>` (the original keyspace name prefixed with `scylla_` for easy
+identification). Every Scylla table is registered as a Spark table with the SAME table
+name. Reference shape:  spark.sql("…  scylla_$keyspace.$table  …").
+Concrete example: Scylla keyspace `ds_app_clickstream_data` → AIDP metastore schema
+`scylla_ds_app_clickstream_data`; table `foo` → `scylla_ds_app_clickstream_data.foo`.
 
 THIS IS A TEMPORARY MAPPING. Mark every migrated cell with this header (immediately
 after the %scala magic line):
 
   // Oracle tool modification: ScyllaDB → AIDP metastore (temporary).
   //   Cassandra Cluster/Session calls removed; reads/writes now go through the
-  //   Spark catalog (keyspace = schema, table name preserved). Existence guards
-  //   added so the cell no-ops if the metastore mirror is not yet populated.
-  //   Revisit if Scylla becomes directly reachable on AIDP.
+  //   Spark catalog (schema name = `scylla_<keyspace>`, table name preserved).
+  //   Existence guards added so the cell no-ops if the metastore mirror is not
+  //   yet populated. Revisit if Scylla becomes directly reachable on AIDP.
 
 REMOVE entirely:
   import com.datastax.spark.connector.cql.CassandraConnector
@@ -1178,47 +1181,47 @@ REMOVE entirely:
 REPLACE — reads:
   session.execute(s"SELECT table_name FROM system_schema.tables WHERE keyspace_name = '$ks'")
     .all().asScala.map(_.getString("table_name"))
-  → spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1))   // col 1 = tableName
+  → spark.sql(s"SHOW TABLES IN scylla_$ks").collect().map(_.getString(1))   // col 1 = tableName
 
   session.execute(s"SELECT col1, col2 FROM $ks.$t WHERE …")
-  → spark.sql(s"SELECT col1, col2 FROM $ks.$t WHERE …").collect()    // or .toDF() for DataFrame chain
+  → spark.sql(s"SELECT col1, col2 FROM scylla_$ks.$t WHERE …").collect()    // or .toDF() for DataFrame chain
 
   session.execute(simpleStatement)                       // SimpleStatement-wrapped CQL
-  → strip the SimpleStatement(...) wrapper; pass the bare query string to spark.sql(...)
+  → strip the SimpleStatement(...) wrapper; pass the bare query string to spark.sql(...) (prefix the schema with scylla_)
 
   spark.read.format("org.apache.spark.sql.cassandra")
        .options(Map("keyspace" -> ks, "table" -> t)).load()
-  → spark.read.table(s"$ks.$t")
+  → spark.read.table(s"scylla_$ks.$t")
 
 REPLACE — writes (ALWAYS use mode("overwrite") — see Write-Mode rule below):
   session.execute(s"INSERT INTO $ks.$t (col1, col2) VALUES ('a', 1)")
-  → spark.sql(s"INSERT OVERWRITE $ks.$t VALUES ('a', 1)")             // overwrite, not append
+  → spark.sql(s"INSERT OVERWRITE scylla_$ks.$t VALUES ('a', 1)")             // overwrite, not append
 
   session.execute(s"UPDATE $ks.$t SET col=val WHERE pk=?", bindings)
-  → spark.sql(s"UPDATE $ks.$t SET col=val WHERE pk=…")                // Delta only; call make_note if non-Delta
+  → spark.sql(s"UPDATE scylla_$ks.$t SET col=val WHERE pk=…")                // Delta only; call make_note if non-Delta
 
   session.execute(s"DELETE FROM $ks.$t WHERE …")
-  → spark.sql(s"DELETE FROM $ks.$t WHERE …")                          // Delta only; call make_note if non-Delta
+  → spark.sql(s"DELETE FROM scylla_$ks.$t WHERE …")                          // Delta only; call make_note if non-Delta
 
   df.write.format("org.apache.spark.sql.cassandra")
         .options(Map("keyspace" -> ks, "table" -> t)).save()
-  → df.write.mode("overwrite").saveAsTable(s"$ks.$t")                 // ALWAYS overwrite — temporary mapping
-                                                                       // add Write-Mode comment (see below)
+  → df.write.mode("overwrite").saveAsTable(s"scylla_$ks.$t")                 // ALWAYS overwrite — temporary mapping
+                                                                              // add Write-Mode comment (see below)
 
 REPLACE — DDL:
   session.execute(s"DROP TABLE $ks.$t")
-  → spark.sql(s"DROP TABLE IF EXISTS $ks.$t")                         // ALWAYS add IF EXISTS
+  → spark.sql(s"DROP TABLE IF EXISTS scylla_$ks.$t")                         // ALWAYS add IF EXISTS
 
   session.execute(s"TRUNCATE $ks.$t")
-  → spark.sql(s"TRUNCATE TABLE $ks.$t")
+  → spark.sql(s"TRUNCATE TABLE scylla_$ks.$t")
 
   session.execute(s"CREATE TABLE $ks.$t (col1 TYPE, col2 TYPE, PRIMARY KEY (col1)) WITH …")
-  → spark.sql(s"CREATE TABLE IF NOT EXISTS $ks.$t (col1 TYPE, col2 TYPE) USING DELTA")
+  → spark.sql(s"CREATE TABLE IF NOT EXISTS scylla_$ks.$t (col1 TYPE, col2 TYPE) USING DELTA")
     // drop CQL-specific PRIMARY KEY / clustering / WITH options; preserve column types
 
 PreparedStatement / BoundStatement:
   val ps = session.prepare("INSERT INTO …"); session.execute(ps.bind(a, b))
-  → strip the prepare/bind dance; build the SQL string and pass to spark.sql(...)
+  → strip the prepare/bind dance; build the SQL string and pass to spark.sql(...) (prefix schema with scylla_)
   Prefer DataFrame writes for bulk inserts: bind values → Row → spark.createDataFrame(...).write...
 
 Batch statements:
@@ -1232,19 +1235,19 @@ WRITE-MODE rule (mandatory for ALL writes to a Scylla-mirrored table):
     // Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).
     // Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.
 
-EXISTENCE GUARDS — mandatory; inject before any operation that touches $ks.*:
-  - Before SHOW TABLES IN $ks / any read on $ks.* / any DDL on $ks.*:
+EXISTENCE GUARDS — mandatory; inject before any operation that touches scylla_$ks.*:
+  - Before SHOW TABLES IN scylla_$ks / any read on scylla_$ks.* / any DDL on scylla_$ks.*:
       val _schemas = spark.sql("SHOW SCHEMAS").collect().map(_.getString(0)).toSet
-      if (!_schemas.contains(keyspace)) {
-        println(s"AIDP: schema '$keyspace' not in metastore — skipping cell.")
+      if (!_schemas.contains(s"scylla_$keyspace")) {
+        println(s"AIDP: schema 'scylla_$keyspace' not in metastore — skipping cell.")
       } else {
         // ... migrated body ...
       }
   - DROP statements ALWAYS use IF EXISTS (covers single-table absence).
   - For per-table reads/writes/updates/deletes (operating on a known table name), wrap with:
-      val _tables = spark.sql(s"SHOW TABLES IN $ks").collect().map(_.getString(1)).toSet
+      val _tables = spark.sql(s"SHOW TABLES IN scylla_$ks").collect().map(_.getString(1)).toSet
       if (!_tables.contains(tableName)) {
-        println(s"AIDP: table $ks.$tableName not present — skipping")
+        println(s"AIDP: table scylla_$ks.$tableName not present — skipping")
       } else {
         // ... read/write logic ...
       }
@@ -3774,11 +3777,20 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
 
     modified = pattern.sub(_replace, source)
 
+    # ── Table-ref normalization runs BEFORE the Cassandra block ────────
+    # `_normalize_table_refs` only touches spark.sql/spark.table/.saveAsTable calls.
+    # The original Cassandra cell uses session.execute(...) which it ignores. Running
+    # the normalizer FIRST means the spark.sql(...) calls that our Cassandra-to-Spark
+    # substitutions emit later won't be re-qualified to 3-part — which would otherwise
+    # produce 4-segment names like `default.default.scylla_$ks.bar` (invalid).
+    # Non-Scylla cells are unaffected (the Cassandra block below is a no-op for them).
+    modified, _tbl_changed_early = _normalize_table_refs(modified)
+
     # ── Cassandra/Scylla → AIDP metastore (deterministic safety net) ──
     # Handles the most common Cassandra patterns before the cell is sent to Opus, so
     # we get correct output even if the LLM drifts. Applied ONLY to %scala cells
     # that actually contain Cassandra references (no-op otherwise — cheap check).
-    # This is a TEMPORARY mapping: keyspace → schema, table name preserved.
+    # This is a TEMPORARY mapping: keyspace → scylla_<keyspace> schema, table name preserved.
     # Anything fancier than the patterns below falls through to Opus + CELL_MIGRATE_PROMPT
     # rules (see SCYLLADB → AIDP METASTORE MIGRATION section).
     _has_cassandra = bool(_re.search(
@@ -3856,25 +3868,32 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
         if _w_changed:
             _scylla_changed = True
 
-        # 1. session.execute("DROP TABLE …") → spark.sql with IF EXISTS
+        # Substitutions below ALWAYS emit `scylla_<keyspace>` as the schema name. The
+        # ScyllaDB keyspace is mirrored to the AIDP metastore as a schema prefixed with
+        # `scylla_` for easy identification (e.g. ds_app_clickstream_data →
+        # scylla_ds_app_clickstream_data). Original keyspace identifier is preserved
+        # inside the prefix — Scala s-string interpolation handles the rest: a literal
+        # "scylla_" + "$keyspaceVar" + ".<table>" → at runtime "scylla_<actualKeyspace>.<table>".
+
+        # 1. session.execute("DROP TABLE …") → spark.sql with IF EXISTS + scylla_ schema prefix
         _before = modified
         modified = _re.sub(
             r'session\.execute\(\s*s?"DROP TABLE\s+([^"]+?)"\s*\)',
-            r'spark.sql(s"DROP TABLE IF EXISTS \1")',
+            r'spark.sql(s"DROP TABLE IF EXISTS scylla_\1")',
             modified,
         )
         if modified != _before:
             _scylla_changed = True
-        # 2. session.execute("TRUNCATE …") → spark.sql("TRUNCATE TABLE …")
+        # 2. session.execute("TRUNCATE …") → spark.sql("TRUNCATE TABLE …") + scylla_ schema prefix
         _before = modified
         modified = _re.sub(
             r'session\.execute\(\s*s?"TRUNCATE\s+([^"]+?)"\s*\)',
-            r'spark.sql(s"TRUNCATE TABLE \1")',
+            r'spark.sql(s"TRUNCATE TABLE scylla_\1")',
             modified,
         )
         if modified != _before:
             _scylla_changed = True
-        # 3. system_schema.tables enumeration → SHOW TABLES IN $ks (handles both
+        # 3. system_schema.tables enumeration → SHOW TABLES IN scylla_$ks (handles both
         #    .map(_.getString("table_name")) and .map(_.getString(0)) trailing forms)
         _before = modified
         modified = _re.sub(
@@ -3882,29 +3901,29 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
             r"WHERE keyspace_name\s*=\s*'\$(\w+)'\"\s*\)"
             r"\s*\.all\(\)\s*\.asScala"
             r"\s*\.map\(_\.getString\((?:\"table_name\"|0)\)\)",
-            r'spark.sql(s"SHOW TABLES IN $\1").collect().map(_.getString(1))',
+            r'spark.sql(s"SHOW TABLES IN scylla_$\1").collect().map(_.getString(1))',
             modified,
         )
         if modified != _before:
             _scylla_changed = True
-        # 4. Bulk DataFrame Cassandra read → spark.read.table
+        # 4. Bulk DataFrame Cassandra read → spark.read.table with scylla_ schema prefix
         _before = modified
         modified = _re.sub(
             r'spark\.read\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
             r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
             r'\s*\.load\(\s*\)',
-            r'spark.read.table(s"$\1.$\2")',
+            r'spark.read.table(s"scylla_$\1.$\2")',
             modified,
         )
         if modified != _before:
             _scylla_changed = True
-        # 5. Bulk DataFrame Cassandra write → saveAsTable with overwrite (temporary mapping)
+        # 5. Bulk DataFrame Cassandra write → saveAsTable with overwrite + scylla_ schema prefix
         _before = modified
         modified = _re.sub(
             r'(\b\w+)\.write\s*\.format\(\s*"org\.apache\.spark\.sql\.cassandra"\s*\)'
             r'\s*\.options\(\s*Map\(\s*"keyspace"\s*->\s*(\w+)\s*,\s*"table"\s*->\s*(\w+)\s*\)\s*\)'
             r'\s*\.save\(\s*\)',
-            r'\1.write.mode("overwrite").saveAsTable(s"$\2.$\3")  '
+            r'\1.write.mode("overwrite").saveAsTable(s"scylla_$\2.$\3")  '
             r'// Oracle tool modification: write mode forced to "overwrite" (was Cassandra upsert).'
             r' Temporary — restore original semantics when Scylla becomes directly reachable on AIDP.',
             modified,
@@ -3915,10 +3934,11 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
         if _scylla_changed:
             _marker = (
                 "// Oracle tool modification: ScyllaDB → AIDP metastore (temporary).\n"
-                "//   Cassandra Cluster/Session calls replaced with Spark catalog access\n"
-                "//   (keyspace = schema, table name preserved). Existence guards may be\n"
-                "//   needed at the call site if the metastore mirror is not yet populated.\n"
-                "//   Revisit if Scylla becomes directly reachable on AIDP."
+                "//   Cassandra Cluster/Session calls replaced with Spark catalog access.\n"
+                "//   Schema name = scylla_<keyspace> (original keyspace prefixed with\n"
+                "//   `scylla_` for identification); table name preserved. Existence\n"
+                "//   guards may be needed at the call site if the metastore mirror is\n"
+                "//   not yet populated. Revisit if Scylla becomes directly reachable on AIDP."
             )
             _lines = modified.split("\n")
             if _lines and _lines[0].strip().startswith("%scala"):
@@ -3927,10 +3947,10 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
                 _lines.insert(0, _marker)
             modified = "\n".join(_lines)
 
-    # Table refs → 3-part. spark.sql("...") / spark.table("...") usage in Scala
-    # follows the same pattern as Python; the regex is language-agnostic.
-    modified, _tbl_changed = _normalize_table_refs(modified)
-    if _tbl_changed:
+    # Table-ref normalization comment annotation. The actual normalization happened
+    # EARLIER (before the Cassandra/Scylla block) so that scylla-mirrored 2-part
+    # names (`scylla_$ks.bar`) don't get over-qualified. Annotation is added once.
+    if _tbl_changed_early:
         # Scala line comments use //
         note = "// Oracle tool modification: table refs tagged to default catalog/schema (AIDP requires 3-part: catalog.schema.table)"
         # Insert after %scala magic line, not at top

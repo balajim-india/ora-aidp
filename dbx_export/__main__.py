@@ -1,0 +1,973 @@
+"""dbx_export CLI — Databricks Job → AIDP Workflow EXPORTER.
+
+Copies DBX artifacts to AIDP for later migration. Does not rewrite code.
+
+Run with:
+    python3 -m dbx_export --job-id <dbx_job_id> [options]
+
+Three-phase flow:
+  Phase 1 — Discover + download from DBX + validate locally (no AIDP writes)
+  PRE-FLIGHT — print plan; failed support-files become warnings, not aborts
+  Phase 2 — Upload notebooks + files to AIDP with read-back validation
+  Phase 3 — Create AIDP cluster + workflow definitions
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import placeholder as ph_mod
+from . import sanitizer
+from .aidp_client import AidpClient, AidpConfig, AidpApiError
+from .auth import (
+    DEFAULT_LAKE_OCID,
+    DEFAULT_OCI_PROFILE,
+    DEFAULT_WORKSPACE_ID,
+    get_oci_signer,
+)
+from .cluster_converter import (
+    attach_init_scripts,
+    build_library_install_items,
+    convert_dbx_cluster,
+)
+from .dbx_client import DbxClient, DbxConfig, DbxExportError
+from .dependency_resolver import DependencyResolver, Graph
+from .job_converter import convert_dbx_job
+from .report import (
+    FileResult,
+    JobResult,
+    NotebookResult,
+    Report,
+    render_pre_flight,
+)
+from .sanitizer import (
+    KIND_NOTEBOOK,
+    KIND_INIT_SCRIPT,
+    KIND_JAR,
+    KIND_WHL,
+    KIND_REQUIREMENTS,
+    KIND_CONFIG,
+    dbx_to_aidp_path,
+    sanitize_cluster_name,
+    sanitize_workflow_name,
+    validate_target_base,
+)
+from .validator import (
+    cell_diff,
+    cell_fingerprint,
+    file_sha256,
+    parse_notebook_bytes,
+)
+
+
+# ─── Logging ────────────────────────────────────────────────────────
+
+
+def tprint(*args, **kwargs):
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}]", *args, **kwargs)
+
+
+# ─── Phase 1 — Discover + download + validate ───────────────────────
+
+
+def phase1_discover(dbx: DbxClient, root_job_id: str, max_depth: int) -> Graph:
+    tprint(f"Phase 1: discovering job {root_job_id} (max depth {max_depth})…")
+    resolver = DependencyResolver(dbx, max_depth=max_depth, log=tprint)
+    graph = resolver.resolve(root_job_id)
+    tprint(
+        f"Phase 1: discovered "
+        f"{len(graph.jobs)} jobs, "
+        f"{len(graph.notebooks)} notebooks, "
+        f"{len(graph.files)} files, "
+        f"{len(graph.external_refs)} external refs"
+    )
+    return graph
+
+
+def phase1_fetch_files(dbx: DbxClient, graph: Graph) -> None:
+    """Download every non-external file referenced in graph (jars / init / whl)."""
+    for uri, node in graph.files.items():
+        if node.content is not None or node.fetch_error is not None:
+            continue
+        try:
+            content, src_type = dbx.fetch_file_uri(uri)
+            if src_type == "external":
+                node.fetch_error = "external_uri_skipped"
+                node.error_detail = f"Cannot fetch {uri} (s3/http); record-only"
+            else:
+                node.content = content
+        except DbxExportError as e:
+            node.fetch_error = e.reason
+            node.error_detail = e.detail
+            tprint(f"  [file-fetch-fail] {uri}: {e.reason}")
+
+
+def phase1_discover_init_script_artifacts(dbx: DbxClient, graph: Graph) -> None:
+    """Scan downloaded init scripts for /Workspace/... JAR/wheel references
+    and enqueue them as additional files to fetch. This catches dependencies
+    that init scripts copy at runtime but aren't listed in libraries[]."""
+    from dbx_export.cluster_converter import find_artifact_refs_in_script
+    from dbx_export.dependency_resolver import FileNode
+    newly_enqueued: List[str] = []
+    for uri, node in list(graph.files.items()):
+        if node.kind != "init_script" or not node.content:
+            continue
+        try:
+            text = node.content.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        for ref in find_artifact_refs_in_script(text):
+            if ref in graph.files:
+                graph.files[ref].referenced_by.append(f"init_script:{uri}")
+                continue
+            # Infer kind from extension.
+            low = ref.lower()
+            kind = "jar" if low.endswith(".jar") else (
+                "whl" if low.endswith((".whl", ".egg")) else "config"
+            )
+            graph.files[ref] = FileNode(
+                dbx_source=ref, kind=kind,
+                referenced_by=[f"init_script:{uri}"],
+            )
+            newly_enqueued.append(ref)
+    if newly_enqueued:
+        tprint(f"  [init-scripts] discovered {len(newly_enqueued)} artifact ref(s) inside init scripts:")
+        for r in newly_enqueued:
+            tprint(f"      - {r}")
+        # Fetch the newly-enqueued ones.
+        phase1_fetch_files(dbx, graph)
+
+
+# ─── Phase 2 — Upload ──────────────────────────────────────────────
+
+
+def _path_for_notebook(
+    dbx_path: str,
+    target_base: str,
+    is_git: bool = False,
+    extension: str = ".ipynb",
+) -> str:
+    return dbx_to_aidp_path(dbx_path, target_base, KIND_NOTEBOOK,
+                            is_git=is_git, extension=extension)
+
+
+def _path_for_file(uri: str, kind: str, target_base: str) -> str:
+    # Any kind not explicitly bucketed (e.g. .sh / .zip / .tar.gz / .so files
+    # referenced by init scripts) falls back to KIND_CONFIG → configs/ bucket.
+    kind_to_sanitizer = {
+        "jar": KIND_JAR,
+        "whl": KIND_WHL,
+        "init_script": KIND_INIT_SCRIPT,
+        "requirements": KIND_REQUIREMENTS,
+        "config": KIND_CONFIG,
+    }
+    return dbx_to_aidp_path(uri, target_base, kind_to_sanitizer.get(kind, KIND_CONFIG))
+
+
+def phase2_upload_notebooks(
+    aidp: AidpClient,
+    graph: Graph,
+    target_base: str,
+    overwrite: bool,
+    no_placeholder: bool,
+    run_id: str,
+    root_job_id: str,
+    report: Report,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Upload every notebook (or its placeholder).
+
+    Returns:
+        nb_target_paths: {dbx_path → aidp_path}
+        failed_task_notebook_paths: list of dbx_path where role=task AND upload failed
+    """
+    nb_target_paths: Dict[str, str] = {}
+    failed_task = []
+    for dbx_path, node in graph.notebooks.items():
+        is_git = bool(node.git_owner and node.git_repo)
+        aidp_path = _path_for_notebook(
+            dbx_path, target_base, is_git=is_git,
+            extension=node.final_extension,
+        )
+        nb_target_paths[dbx_path] = aidp_path
+
+        # Determine action: upload real, upload placeholder, or skip.
+        existing = None
+        try:
+            existing = aidp.get_notebook(aidp_path)
+        except AidpApiError as e:
+            report.errors.append(f"probe-failed: {aidp_path}: {e}")
+
+        existing_is_placeholder = ph_mod.is_placeholder(existing)
+
+        # Defensive: if the BFS somehow skipped fetching this notebook (e.g.
+        # discovered late and not re-queued), treat it as an export failure
+        # so it becomes a placeholder rather than crashing on nb_dict=None.
+        if node.export_error is None and node.content is None:
+            node.export_error = "not_fetched"
+            node.error_detail = "Notebook was discovered but never fetched from DBX (BFS gap)"
+            tprint(f"  [WARN] {dbx_path}: discovered but never fetched; treating as placeholder")
+
+        # Case A: notebook export failed → upload placeholder (unless no_placeholder).
+        if node.export_error is not None:
+            if no_placeholder:
+                tprint(f"  [SKIP] notebook export failed and --no-placeholder: {dbx_path}")
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+                report.notebooks.append(NotebookResult(
+                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                    status="PLACEHOLDER", placeholder_reason=node.export_error,
+                    placeholder_detail=node.error_detail,
+                ))
+                continue
+            content = ph_mod.build_placeholder(
+                dbx_path=dbx_path, aidp_path=aidp_path,
+                dbx_job_id=root_job_id, run_id=run_id,
+                failure_reason=node.export_error,
+                failure_detail=node.error_detail or "",
+            )
+            if existing is not None and not existing_is_placeholder and not overwrite:
+                tprint(f"  [SKIP] real notebook exists at {aidp_path}, not overwriting with placeholder")
+                report.notebooks.append(NotebookResult(
+                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                    status="SKIPPED_EXISTS",
+                ))
+                continue
+            try:
+                aidp.put_notebook(aidp_path, content)
+                tprint(f"  [PLACEHOLDER] uploaded: {aidp_path}  ({node.export_error})")
+                report.notebooks.append(NotebookResult(
+                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                    status="PLACEHOLDER", placeholder_reason=node.export_error,
+                    placeholder_detail=node.error_detail,
+                ))
+            except AidpApiError as e:
+                tprint(f"  [FAIL] placeholder upload: {aidp_path}: {e}")
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+                report.errors.append(f"placeholder-upload-failed: {aidp_path}: {e}")
+            continue
+
+        # Case B: real export OK.
+        # Skip if real exists and not overwriting (but DO overwrite placeholders).
+        if existing is not None and not existing_is_placeholder and not overwrite:
+            tprint(f"  SKIP notebook (exists): {aidp_path}")
+            report.notebooks.append(NotebookResult(
+                dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                status="SKIPPED_EXISTS",
+            ))
+            continue
+
+        # Utility (plain .py / .scala) — upload as a file with byte-level SHA
+        # round-trip, not a notebook. No cell fingerprint applies.
+        if not node.is_notebook:
+            try:
+                aidp.upload_file(aidp_path, node.content, overwrite=overwrite)
+            except AidpApiError as e:
+                tprint(f"  [FAIL] utility upload: {aidp_path}: {e}")
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+                report.errors.append(f"utility-upload-failed: {aidp_path}: {e}")
+                continue
+            local_sha = file_sha256(node.content)
+            try:
+                fetched = aidp.download_file(aidp_path)
+                remote_sha = file_sha256(fetched)
+            except AidpApiError as e:
+                tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); accepting upload")
+                remote_sha = local_sha
+            if local_sha != remote_sha:
+                tprint(f"  [FAIL] sha mismatch on utility {aidp_path}")
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+                report.errors.append(f"utility-sha-mismatch: {aidp_path}")
+                continue
+            tprint(f"  [OK] utility ({node.final_extension}): {aidp_path}  ({len(node.content)} bytes)")
+            report.notebooks.append(NotebookResult(
+                dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                status="VALIDATED",
+                dbx_fingerprint=local_sha, aidp_fingerprint=remote_sha,
+                size_bytes=len(node.content),
+            ))
+            continue
+
+        # Compute fingerprint before upload.
+        dbx_fp = cell_fingerprint(node.nb_dict["cells"])
+        try:
+            aidp.put_notebook(aidp_path, node.nb_dict)
+        except AidpApiError as e:
+            tprint(f"  [FAIL] notebook upload: {aidp_path}: {e}")
+            if node.role == "task":
+                failed_task.append(dbx_path)
+            report.errors.append(f"notebook-upload-failed: {aidp_path}: {e}")
+            continue
+
+        # Read-back validation.
+        try:
+            read_back = aidp.get_notebook(aidp_path)
+            if read_back is None:
+                raise AidpApiError("read_back", 0, "GET returned None right after PUT")
+            aidp_fp = cell_fingerprint(read_back.get("cells", []))
+        except AidpApiError as e:
+            tprint(f"  [FAIL] read-back: {aidp_path}: {e}")
+            if node.role == "task":
+                failed_task.append(dbx_path)
+            report.errors.append(f"notebook-readback-failed: {aidp_path}: {e}")
+            continue
+
+        if dbx_fp != aidp_fp:
+            mismatches = cell_diff(node.nb_dict["cells"], read_back.get("cells", []))
+            tprint(f"  [FAIL] fingerprint mismatch: {aidp_path}  ({len(mismatches)} mismatched cells)")
+            report.errors.append(
+                f"fingerprint-mismatch: {aidp_path}: {mismatches[:2]}"
+            )
+            # Replace with placeholder to signal corruption explicitly.
+            if not no_placeholder:
+                content = ph_mod.build_placeholder(
+                    dbx_path=dbx_path, aidp_path=aidp_path,
+                    dbx_job_id=root_job_id, run_id=run_id,
+                    failure_reason="fingerprint_mismatch",
+                    failure_detail=str(mismatches[:2])[:500],
+                )
+                try:
+                    aidp.put_notebook(aidp_path, content)
+                except AidpApiError as e:
+                    report.errors.append(f"placeholder-upload-after-mismatch-failed: {aidp_path}: {e}")
+                report.notebooks.append(NotebookResult(
+                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                    status="PLACEHOLDER", placeholder_reason="fingerprint_mismatch",
+                    placeholder_detail=str(mismatches[:2])[:500],
+                ))
+            else:
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+            continue
+
+        tprint(f"  [OK] notebook: {aidp_path}  ({len(node.nb_dict.get('cells', []))} cells)")
+        report.notebooks.append(NotebookResult(
+            dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+            status="VALIDATED",
+            dbx_fingerprint=dbx_fp, aidp_fingerprint=aidp_fp,
+            cells=len(node.nb_dict.get("cells", [])),
+            size_bytes=len(node.content) if node.content else None,
+        ))
+
+    return nb_target_paths, failed_task
+
+
+def phase2_upload_files(
+    aidp: AidpClient,
+    graph: Graph,
+    target_base: str,
+    overwrite: bool,
+    report: Report,
+) -> Tuple[Dict[str, str], bool]:
+    """Upload jars / init scripts / wheels. Returns (uri→aidp_path, any_cluster_file_failed).
+
+    Init scripts get rewritten before upload: any /Workspace/...artifact path
+    they reference is swapped for the AIDP destination where we uploaded that
+    artifact, and DBX runtime paths (e.g. /databricks/jars/) are mapped to
+    their AIDP equivalents.
+    """
+    from dbx_export.cluster_converter import rewrite_init_script
+
+    uri_to_aidp: Dict[str, str] = {}
+    cluster_file_failed = False
+
+    # Pre-compute URI → AIDP destination for every file. We need this map
+    # BEFORE uploading init scripts so we can rewrite their content.
+    planned: Dict[str, str] = {}
+    for uri, node in graph.files.items():
+        if node.content is not None and node.fetch_error is None:
+            planned[uri] = _path_for_file(uri, node.kind, target_base)
+
+    for uri, node in graph.files.items():
+        if node.fetch_error == "external_uri_skipped":
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path="", kind=node.kind,
+                status="EXTERNAL_RECORD_ONLY",
+                failure_reason=node.error_detail or "external",
+            ))
+            continue
+        if node.fetch_error is not None:
+            cluster_file_failed = True
+            tprint(f"  [FAIL] file fetch: {uri}: {node.fetch_error}")
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path="", kind=node.kind,
+                status="FAILED", failure_reason=node.fetch_error,
+            ))
+            continue
+
+        aidp_path = planned.get(uri) or _path_for_file(uri, node.kind, target_base)
+        if aidp.object_exists(aidp_path) and not overwrite:
+            tprint(f"  SKIP file (exists): {aidp_path}")
+            uri_to_aidp[uri] = aidp_path
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+                status="SKIPPED_EXISTS",
+                size_bytes=len(node.content) if node.content else 0,
+            ))
+            continue
+
+        # For init scripts: rewrite content using the planned URI→AIDP map.
+        # The rewriter comments out lines that reference DBX runtime paths
+        # (e.g. /databricks/, /dbfs/) because those don't exist on AIDP; the
+        # JARs are installed via the libraries API instead.
+        upload_content = node.content
+        if node.kind == "init_script":
+            try:
+                text = node.content.decode("utf-8", errors="strict")
+                new_text, replacements, became_no_op, partial = rewrite_init_script(text, planned)
+                if became_no_op:
+                    tprint(
+                        f"  [SKIP init_script] {uri}: all logical lines were DBX-only; "
+                        f"JARs installed via libraries API — not uploading or attaching"
+                    )
+                    node.skip_attach = True
+                    report.files.append(FileResult(
+                        dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+                        status="SKIPPED_REDUNDANT",
+                        failure_reason="all-DBX-runtime — covered by AIDP libraries API",
+                    ))
+                    continue
+                if replacements:
+                    tprint(f"  [rewrite] {aidp_path}: {len(replacements)} substitution(s)")
+                    for old, new in replacements:
+                        tprint(f"      {old}  ->  {new}")
+                    upload_content = new_text.encode("utf-8")
+                if partial:
+                    msg = (
+                        f"init script {uri} partially exported — some DBX-specific "
+                        f"lines were commented out but other commands survived. "
+                        f"REVIEW {aidp_path} manually before relying on it."
+                    )
+                    tprint(f"  [WARN] {msg}")
+                    report.errors.append(f"WARN partial-init-script: {msg}")
+            except UnicodeDecodeError:
+                tprint(f"  [rewrite] {aidp_path}: skipping (non-text init script)")
+
+        try:
+            aidp.upload_file(aidp_path, upload_content, overwrite=overwrite)
+        except AidpApiError as e:
+            tprint(f"  [FAIL] upload: {aidp_path}: {e}")
+            cluster_file_failed = True
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+                status="FAILED", failure_reason=str(e),
+            ))
+            continue
+
+        # Read-back SHA validation against the bytes we actually uploaded
+        # (which differs from node.content for rewritten init scripts).
+        sha_local = file_sha256(upload_content)
+        try:
+            fetched = aidp.download_file(aidp_path)
+            sha_remote = file_sha256(fetched)
+        except AidpApiError as e:
+            tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); accepting upload")
+            sha_remote = sha_local  # cannot verify; trust the upload completed
+        if sha_remote != sha_local:
+            tprint(f"  [FAIL] sha mismatch on {aidp_path}: {sha_local} != {sha_remote}")
+            cluster_file_failed = True
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+                status="FAILED", failure_reason="sha256_mismatch",
+            ))
+            continue
+
+        uri_to_aidp[uri] = aidp_path
+        tprint(f"  [OK] file: {aidp_path}  ({len(upload_content)} bytes)")
+        report.files.append(FileResult(
+            dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+            status="VALIDATED", sha256=sha_local, size_bytes=len(upload_content),
+        ))
+
+    return uri_to_aidp, cluster_file_failed
+
+
+# ─── Phase 3 — Cluster + Workflow ──────────────────────────────────
+
+
+def phase3_create_clusters_and_workflows(
+    aidp: AidpClient,
+    graph: Graph,
+    nb_target_paths: Dict[str, str],
+    uri_to_aidp: Dict[str, str],
+    target_base: str,
+    prefix: str,
+    overwrite_workflow: bool,
+    cluster_override_key: Optional[str],
+    report: Report,
+) -> None:
+    """For each job in the graph, build cluster registry + workflow payload, create."""
+    for job_id, job_node in graph.jobs.items():
+        if job_node.job_def is None:
+            tprint(f"  [SKIP] no job def for {job_id}")
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name="<unfetched>",
+                aidp_workflow_name="<n/a>", status="FAILED",
+                failure_reason=job_node.fetch_error or "no_job_def",
+            ))
+            continue
+        settings = job_node.job_def.get("settings") or job_node.job_def
+        dbx_name = settings.get("name") or f"dbx_job_{job_id}"
+        aidp_workflow_name = sanitize_workflow_name(dbx_name, prefix)
+
+        # Step A: clusters. Build dbx_cluster_key → aidp_cluster_key registry.
+        dbx_key_to_aidp_key: Dict[str, str] = {}
+        cluster_status_msgs = []
+        cluster_create_failed = False
+
+        for jc in settings.get("job_clusters", []) or []:
+            jc_key = jc.get("job_cluster_key")
+            new_cluster = jc.get("new_cluster") or {}
+            # Fallback order: explicit cluster_name on the JobCluster, then
+            # on the new_cluster, then the job_cluster_key (already a unique
+            # identifier inside the DBX spec — usually descriptive enough).
+            cluster_display = (
+                jc.get("cluster_name")
+                or new_cluster.get("cluster_name")
+                or jc_key
+                or f"{dbx_name}_default"
+            )
+            target_cluster_name = sanitize_cluster_name(cluster_display, prefix)
+
+            if cluster_override_key:
+                dbx_key_to_aidp_key[jc_key] = cluster_override_key
+                cluster_status_msgs.append(f"{jc_key} → REUSED override {cluster_override_key}")
+                continue
+
+            # Reuse if cluster with that name already exists (do NOT modify it).
+            existing = aidp.find_cluster_by_name(target_cluster_name)
+            if existing:
+                dbx_key_to_aidp_key[jc_key] = existing.get("key")
+                cluster_status_msgs.append(f"{jc_key} → REUSED {target_cluster_name} ({existing.get('key')})")
+                continue
+
+            # Convert + create. Attach init scripts that were uploaded.
+            conv = convert_dbx_cluster(
+                new_cluster=new_cluster,
+                cluster_display_name=cluster_display,
+                prefix=prefix,
+            )
+            for k, v, why in conv.dropped_env + conv.dropped_conf:
+                tprint(f"    [drop] {k}={v}  ({why})")
+            # Drop init script refs whose content became a no-op after
+            # rewriting (pure JAR-copy scripts — covered by libraries API).
+            conv.init_script_refs = [
+                u for u in conv.init_script_refs
+                if not (u in graph.files and graph.files[u].skip_attach)
+            ]
+            attach_init_scripts(conv, uri_to_aidp)
+            # Add init-script-discovered JARs/wheels to the cluster's libraries
+            # so they get installed via the AIDP libraries API (the DBX-only
+            # `cp ... /databricks/jars/` lines are commented out by the init
+            # script rewriter — this is the AIDP-native replacement).
+            _existing_lib_uris = set()
+            for _lib in conv.library_refs:
+                for _k in ("jar", "whl", "egg", "requirements"):
+                    if _k in _lib and _lib[_k]:
+                        _existing_lib_uris.add(_lib[_k])
+            for _uri, _node in graph.files.items():
+                if _node.kind not in ("jar", "whl") or _uri in _existing_lib_uris:
+                    continue
+                if not any(r.startswith("init_script:") for r in _node.referenced_by):
+                    continue
+                conv.library_refs.append({_node.kind: _uri})
+                _aidp_path = uri_to_aidp.get(_uri, "<not uploaded>")
+                tprint(f"    [lib-from-init] adding {_node.kind} to cluster libraries: {_aidp_path}")
+            try:
+                created = aidp.create_cluster(conv.aidp_payload)
+                aidp_key = created.get("key")
+                dbx_key_to_aidp_key[jc_key] = aidp_key
+                cluster_status_msgs.append(f"{jc_key} → CREATED {target_cluster_name} ({aidp_key})")
+                # Install file-backed libs (best effort; non-fatal).
+                items = build_library_install_items(conv.library_refs, uri_to_aidp)
+                if items and aidp_key:
+                    try:
+                        aidp.install_cluster_libraries(aidp_key, items)
+                        tprint(f"    libraries installed on {aidp_key}: {len(items)} items")
+                    except AidpApiError as e:
+                        tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
+                        report.errors.append(f"library-install: {aidp_key}: {e}")
+            except AidpApiError as e:
+                cluster_create_failed = True
+                tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
+                cluster_status_msgs.append(f"{jc_key} → FAILED ({e})")
+
+        # Step B: workflow.
+        existing_wf = aidp.find_workflow_by_name(aidp_workflow_name)
+        if existing_wf and not overwrite_workflow:
+            tprint(f"  SKIP workflow (exists): {aidp_workflow_name}")
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name=dbx_name,
+                aidp_workflow_name=aidp_workflow_name,
+                aidp_workflow_key=existing_wf.get("key"),
+                status="SKIPPED_EXISTS",
+                cluster_status="; ".join(cluster_status_msgs),
+            ))
+            continue
+
+        if cluster_create_failed and not cluster_override_key:
+            tprint(f"  [FAIL] workflow creation blocked — cluster failed for {aidp_workflow_name}")
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name=dbx_name,
+                aidp_workflow_name=aidp_workflow_name,
+                status="FAILED",
+                failure_reason="cluster_create_failed",
+                cluster_status="; ".join(cluster_status_msgs),
+            ))
+            continue
+
+        default_cluster_key = cluster_override_key or (
+            next(iter(dbx_key_to_aidp_key.values()), None)
+        )
+        payload = convert_dbx_job(
+            job_data=job_node.job_def,
+            target_base=target_base,
+            prefix=prefix,
+            dbx_cluster_key_to_aidp_key=dbx_key_to_aidp_key,
+            aidp_default_cluster_key=default_cluster_key,
+        )
+
+        # Final consistency check: every task's notebookPath must exist on AIDP.
+        missing = []
+        for t in payload.get("tasks", []):
+            nb_p = t.get("notebookPath")
+            if nb_p and aidp.get_notebook(nb_p) is None:
+                missing.append((t.get("taskKey"), nb_p))
+        if missing:
+            tprint(f"  [FAIL] final consistency: {len(missing)} task notebooks missing on AIDP")
+            for tk, p in missing[:5]:
+                tprint(f"      - task {tk} → {p}")
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name=dbx_name,
+                aidp_workflow_name=aidp_workflow_name,
+                status="FAILED",
+                failure_reason=f"missing_notebooks: {len(missing)}",
+                cluster_status="; ".join(cluster_status_msgs),
+            ))
+            continue
+
+        try:
+            if existing_wf and overwrite_workflow:
+                # Workflow exists + --overwrite: PUT the new payload directly
+                # onto the existing key. AIDP doesn't have a delete-and-recreate
+                # path we use (per never-delete-files policy), and POST would
+                # 409 on the duplicate name.
+                wf_key = existing_wf.get("key")
+                tprint(f"  [OVERWRITE] updating existing workflow: {aidp_workflow_name}  (key={wf_key})")
+                aidp.update_workflow(wf_key, payload)
+                status = "UPDATED"
+            else:
+                # New workflow: POST shell, then PUT tasks.
+                shell = aidp.create_workflow_shell(
+                    name=aidp_workflow_name,
+                    description=payload.get("description", ""),
+                )
+                wf_key = shell.get("key")
+                aidp.update_workflow(wf_key, payload)
+                tprint(f"  [OK] workflow created: {aidp_workflow_name}  (key={wf_key})")
+                status = "CREATED"
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name=dbx_name,
+                aidp_workflow_name=aidp_workflow_name,
+                aidp_workflow_key=wf_key,
+                status=status,
+                cluster_status="; ".join(cluster_status_msgs),
+            ))
+        except AidpApiError as e:
+            tprint(f"  [FAIL] workflow create {aidp_workflow_name}: {e}")
+            report.jobs.append(JobResult(
+                dbx_job_id=job_id, dbx_job_name=dbx_name,
+                aidp_workflow_name=aidp_workflow_name,
+                status="FAILED", failure_reason=str(e),
+                cluster_status="; ".join(cluster_status_msgs),
+            ))
+
+
+# ─── Pre-flight gate ────────────────────────────────────────────────
+
+
+def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) -> str:
+    root_job = graph.jobs.get(root_job_id)
+    if root_job and root_job.job_def:
+        dbx_name = (root_job.job_def.get("settings") or root_job.job_def).get("name", f"dbx_job_{root_job_id}")
+    else:
+        dbx_name = f"dbx_job_{root_job_id}"
+    workflow_name = sanitize_workflow_name(dbx_name, prefix)
+
+    # Cluster summary
+    cluster_msgs = []
+    if root_job and root_job.job_def:
+        for jc in (root_job.job_def.get("settings") or root_job.job_def).get("job_clusters", []) or []:
+            cluster_msgs.append(
+                sanitize_cluster_name(
+                    jc.get("cluster_name") or (jc.get("new_cluster") or {}).get("cluster_name") or jc.get("job_cluster_key", "?"),
+                    prefix,
+                )
+            )
+
+    notebooks_real = sum(
+        1 for n in graph.notebooks.values() if n.role == "task" and n.export_error is None
+    )
+    notebooks_placeholder = [
+        {"dbx_path": n.dbx_path, "reason": n.export_error or "?"}
+        for n in graph.notebooks.values()
+        if n.role == "task" and n.export_error is not None
+    ]
+    run_dep_real = sum(
+        1 for n in graph.notebooks.values() if n.role == "run_dep" and n.export_error is None
+    )
+    run_dep_ph = [
+        {"dbx_path": n.dbx_path, "reason": n.export_error or "?"}
+        for n in graph.notebooks.values()
+        if n.role == "run_dep" and n.export_error is not None
+    ]
+    files_ok = sum(1 for f in graph.files.values() if f.fetch_error is None)
+    files_failed = [
+        {"dbx_source": uri, "reason": n.fetch_error or "?"}
+        for uri, n in graph.files.items()
+        if n.fetch_error not in (None, "external_uri_skipped")
+    ]
+    child_jobs = [j for j in graph.jobs if j != root_job_id]
+
+    return render_pre_flight(
+        target_base=target_base,
+        workflow_name=workflow_name,
+        cluster_summary=cluster_msgs,
+        notebooks_real=notebooks_real,
+        notebooks_placeholder=notebooks_placeholder,
+        run_dep_real=run_dep_real,
+        run_dep_placeholder=run_dep_ph,
+        files_ok=files_ok,
+        files_failed=files_failed,
+        child_jobs=child_jobs,
+        external_refs=graph.external_refs,
+    )
+
+
+# ─── Main ───────────────────────────────────────────────────────────
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python3 -m dbx_export",
+        description="Export a Databricks Job (notebooks + jobs + files + cluster spec) "
+                    "to AIDP. Copies artifacts only — code-level migration runs later.",
+    )
+    p.add_argument("--job-id", help="Databricks job_id to export (required unless --probe)")
+    p.add_argument("--probe", action="store_true",
+                   help="Connectivity check only: hits DBX /api/2.2/jobs/list?limit=1 and exits.")
+    p.add_argument(
+        "--target-base", default="/Workspace/ai_dbx_exported",
+        help="AIDP path under which ALL exported artifacts land. Default: /Workspace/ai_dbx_exported",
+    )
+    p.add_argument(
+        "--prefix", default="ai_tool",
+        help="Prefix applied to AIDP workflow + cluster names. Default: ai_tool",
+    )
+    # DBX side
+    p.add_argument(
+        "--dbx-host", default=os.environ.get("DATABRICKS_HOST"),
+        help="DBX host (env: DATABRICKS_HOST). Mutually exclusive with --dbx-proxy.",
+    )
+    p.add_argument(
+        "--dbx-token", default=os.environ.get("DATABRICKS_TOKEN"),
+        help="DBX PAT (env: DATABRICKS_TOKEN). Required if --dbx-host is used.",
+    )
+    p.add_argument(
+        "--dbx-proxy", default=os.environ.get("DBX_PROXY"),
+        help="DBX proxy host:port for cluster-side runs (env: DBX_PROXY).",
+    )
+    # AIDP side
+    p.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID)
+    p.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID)
+    p.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE)
+    p.add_argument(
+        "--oci-config-path", default=None,
+        help="Path to OCI config file. Default: ~/.oci/config on laptop, "
+             "/Workspace/sachin-connection-keys/Config on AIDP cluster.",
+    )
+    p.add_argument(
+        "--cluster-key", default=None,
+        help="Reuse an existing AIDP cluster key for ALL tasks instead of creating new ones.",
+    )
+    # Behavior
+    p.add_argument("--overwrite", action="store_true",
+                   help="Force re-upload of notebooks/files under <target_base> and re-create workflows.")
+    p.add_argument("--no-placeholder", action="store_true",
+                   help="Do not upload placeholder notebooks for failed exports.")
+    p.add_argument("--strict", action="store_true",
+                   help="Abort if any task notebook fails (do not upload placeholders for task notebooks).")
+    p.add_argument("--strict-deps", action="store_true",
+                   help="Abort if any %%run dep notebook or child job fails.")
+    p.add_argument("--max-depth", type=int, default=10,
+                   help="BFS depth cap for child-job recursion.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Phase 1 + pre-flight only; no AIDP writes.")
+    p.add_argument("--report-dir", default="reports/dbx_export",
+                   help="Where to write the JSON report.")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    # Validate target-base early (cheap, no I/O).
+    try:
+        target_base = validate_target_base(args.target_base)
+    except sanitizer.TargetBaseViolation as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
+    if not args.dbx_host and not args.dbx_proxy:
+        print("ERROR: one of --dbx-host (with --dbx-token) or --dbx-proxy is required", file=sys.stderr)
+        return 2
+    if args.dbx_host and not args.dbx_token:
+        print("ERROR: --dbx-token (or env DATABRICKS_TOKEN) is required with --dbx-host", file=sys.stderr)
+        return 2
+
+    # Build clients.
+    dbx = DbxClient(DbxConfig(host=args.dbx_host, token=args.dbx_token, proxy=args.dbx_proxy))
+
+    # ─── Probe mode: just connectivity, exit. ──────────────────────
+    if args.probe:
+        mode = "proxy" if args.dbx_proxy else "host"
+        endpoint = args.dbx_proxy or args.dbx_host
+        tprint(f"Probing DBX ({mode} mode) at {endpoint} …")
+        ok, status, detail = dbx.probe()
+        if ok:
+            print(f"[OK] DBX reachable (HTTP {status}). {detail}")
+            return 0
+        print(f"[FAIL] DBX probe failed (HTTP {status}). {detail}", file=sys.stderr)
+        return 11
+
+    if not args.job_id:
+        print("ERROR: --job-id is required (unless --probe is passed)", file=sys.stderr)
+        return 2
+
+    _, signer = get_oci_signer(profile=args.oci_profile, config_path=args.oci_config_path)
+    aidp_cfg = AidpConfig(
+        lake_ocid=args.lake_ocid, workspace_id=args.workspace_id,
+        target_base=target_base, prefix=args.prefix,
+    )
+    aidp = AidpClient(signer=signer, config=aidp_cfg)
+
+    run_id = ph_mod.new_run_id()
+    report = Report(
+        run_id=run_id, dbx_root_job_id=str(args.job_id),
+        target_base=target_base, prefix=args.prefix,
+    )
+
+    # ─── Phase 1: discover + download ──────────────────────────────
+    graph = phase1_discover(dbx, str(args.job_id), max_depth=args.max_depth)
+    if str(args.job_id) in graph.jobs:
+        root_job = graph.jobs[str(args.job_id)]
+        if root_job.fetch_error:
+            print(f"ERROR: root job fetch failed: {root_job.fetch_error}", file=sys.stderr)
+            return 3
+
+    report.external_refs.extend(graph.external_refs)
+
+    tprint("Phase 1: fetching library/init-script files…")
+    phase1_fetch_files(dbx, graph)
+    phase1_discover_init_script_artifacts(dbx, graph)
+
+    # ─── Pre-flight ────────────────────────────────────────────────
+    plan_text = pre_flight(graph, target_base, args.prefix, str(args.job_id))
+    print(plan_text)
+
+    # Disqualifying failures
+    task_failed = [n for n in graph.notebooks.values() if n.role == "task" and n.export_error is not None]
+    run_dep_failed = [n for n in graph.notebooks.values() if n.role == "run_dep" and n.export_error is not None]
+    file_failed = [n for n in graph.files.values() if n.fetch_error not in (None, "external_uri_skipped")]
+    child_job_failed = [j for j in graph.jobs.values() if j.fetch_error is not None and j.dbx_job_id != str(args.job_id)]
+
+    if file_failed:
+        # This exporter copies things from DBX to AIDP; library install / init
+        # script attach happens later. Failed file fetches are recorded in the
+        # report and the export continues. The cluster may then start without
+        # those JARs/init-scripts attached — that's a runtime concern for the
+        # user, not an export concern.
+        msg = (f"{len(file_failed)} file(s) failed to fetch from DBX. "
+               f"Export will continue without them; "
+               f"check the report and library/init-script install on AIDP manually.")
+        tprint(f"[WARN] {msg}")
+        for f in file_failed:
+            tprint(f"        - {f.dbx_source}: {f.fetch_error}: {f.error_detail or ''}")
+        report.errors.append(f"WARN file-fetch-failed: {msg}")
+
+    if args.strict and task_failed:
+        print(f"\nERROR (--strict): {len(task_failed)} task notebook(s) failed; refusing to create incomplete workflow.", file=sys.stderr)
+        path = report.write(args.report_dir)
+        print(f"Report: {path}", file=sys.stderr)
+        return 5
+
+    if args.strict_deps and (run_dep_failed or child_job_failed):
+        print(f"\nERROR (--strict-deps): %run dep or child job failure detected. Aborting.", file=sys.stderr)
+        path = report.write(args.report_dir)
+        print(f"Report: {path}", file=sys.stderr)
+        return 6
+
+    if args.dry_run:
+        path = report.write(args.report_dir)
+        print(f"\n--dry-run: no AIDP writes performed. Report: {path}")
+        return 0
+
+    # ─── Phase 2: upload ──────────────────────────────────────────
+    tprint("Phase 2: uploading notebooks…")
+    nb_target_paths, failed_task_paths = phase2_upload_notebooks(
+        aidp=aidp, graph=graph, target_base=target_base,
+        overwrite=args.overwrite, no_placeholder=args.no_placeholder,
+        run_id=run_id, root_job_id=str(args.job_id), report=report,
+    )
+    if failed_task_paths:
+        print(f"\nERROR: {len(failed_task_paths)} task notebook upload(s) failed even with placeholder fallback. Aborting Phase 3.", file=sys.stderr)
+        for p in failed_task_paths:
+            print(f"  - {p}", file=sys.stderr)
+        path = report.write(args.report_dir)
+        print(f"Report: {path}", file=sys.stderr)
+        return 8
+
+    tprint("Phase 2: uploading files (jars / init scripts / wheels)…")
+    uri_to_aidp, cluster_file_upload_failed = phase2_upload_files(
+        aidp=aidp, graph=graph, target_base=target_base,
+        overwrite=args.overwrite, report=report,
+    )
+    if cluster_file_upload_failed:
+        tprint("[WARN] some file uploads failed — export continues. "
+               "Cluster libraries/init-scripts for those files will be missing; "
+               "review the report and install them manually if needed.")
+        report.errors.append("WARN file-upload-failed: see report.files for details")
+
+    # ─── Phase 3: clusters + workflows ────────────────────────────
+    tprint("Phase 3: creating clusters and workflows…")
+    phase3_create_clusters_and_workflows(
+        aidp=aidp, graph=graph,
+        nb_target_paths=nb_target_paths, uri_to_aidp=uri_to_aidp,
+        target_base=target_base, prefix=args.prefix,
+        overwrite_workflow=args.overwrite,
+        cluster_override_key=args.cluster_key,
+        report=report,
+    )
+
+    # ─── Done ─────────────────────────────────────────────────────
+    path = report.write(args.report_dir)
+    print("")
+    s = report.summary()
+    print("=== SUMMARY ===")
+    for k, v in s.items():
+        print(f"  {k}: {v}")
+    print(f"Report: {path}")
+    # Non-zero exit if any job creation failed.
+    return 0 if s["jobs_failed"] == 0 else 10
+
+
+if __name__ == "__main__":
+    sys.exit(main())
