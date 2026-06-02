@@ -1,0 +1,197 @@
+"""DBX job → AIDP workflow payload.
+
+Slim port of convert_to_dbcJob + convert_dbcjob_to_aidpjob from the reference
+notebook (cells 90, 92). Rewrites:
+  - workflow name → <prefix>_<sanitized DBX name>
+  - task notebookPath → <target_base>/notebooks/<DBX-relative path>
+  - cluster_key → AIDP cluster key (via registry built earlier)
+  - task_key → sanitized (translate "-() " to "____")
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from . import sanitizer
+from .sanitizer import dbx_to_aidp_path, sanitize_task_key, sanitize_workflow_name
+
+
+def _convert_parameters(items) -> List[Dict[str, str]]:
+    if not items:
+        return []
+    out = []
+    for it in items:
+        if isinstance(it, dict):
+            name = it.get("name")
+            value = it.get("default", it.get("value"))
+            if name is not None:
+                out.append({"name": str(name), "value": str(value) if value is not None else ""})
+    return out
+
+
+def _convert_schedule(sched: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not sched:
+        return None
+    return {
+        "timezoneId": sched.get("timezone_id"),
+        "quartzCronExpression": sched.get("quartz_cron_expression"),
+        "pauseStatus": sched.get("pause_status", "PAUSED"),
+    }
+
+
+def _convert_depends_on(deps) -> List[Dict[str, Any]]:
+    out = []
+    for d in deps or []:
+        out.append({
+            "taskKey": sanitize_task_key(d.get("task_key", "")),
+            "outcome": d.get("outcome"),
+        })
+    return out
+
+
+def convert_dbx_task(
+    dbx_task: Dict[str, Any],
+    target_base: str,
+    dbx_cluster_key_to_aidp_key: Dict[str, str],
+) -> Optional[Dict[str, Any]]:
+    """Convert a single DBX task. Returns None if unsupported task type."""
+    task_key = sanitize_task_key(dbx_task.get("task_key", ""))
+    depends = _convert_depends_on(dbx_task.get("depends_on", []))
+
+    # Map cluster.
+    job_cluster_key = dbx_task.get("job_cluster_key")
+    cluster = None
+    if job_cluster_key and job_cluster_key in dbx_cluster_key_to_aidp_key:
+        cluster = {"clusterKey": dbx_cluster_key_to_aidp_key[job_cluster_key]}
+
+    run_if = dbx_task.get("run_if") or "ALL_SUCCESS"
+    # Reference cell 88: ALL_DONE with no deps → ALL_SUCCESS
+    if run_if == "ALL_DONE" and not depends:
+        run_if = "ALL_SUCCESS"
+
+    # Respect DBX's task-level timing/retry settings. Default to 10 hours
+    # when DBX has no timeout (workflows commonly omit it). AIDP rejects 0
+    # here, so any falsy value becomes the default.
+    timeout = dbx_task.get("timeout_seconds") or 36000
+    max_retries = dbx_task.get("max_retries") or 0
+    min_retry_interval_ms = dbx_task.get("min_retry_interval_millis") or 20
+    retry_on_timeout = bool(dbx_task.get("retry_on_timeout") or False)
+
+    nb = dbx_task.get("notebook_task")
+    if nb:
+        # DBX notebook_path is canonical REST form (/Users/foo@bar/notebook).
+        # Use it as-is; dbx_to_aidp_path adds the .ipynb suffix and target
+        # prefix (plus a GIT/ segment for git-source tasks, matching the
+        # destination path the orchestrator used when uploading the notebook).
+        nb_path = nb.get("notebook_path", "").strip()
+        is_git = nb.get("source") == "GIT"
+        aidp_nb_path = dbx_to_aidp_path(
+            nb_path, target_base, sanitizer.KIND_NOTEBOOK, is_git=is_git,
+        )
+        return {
+            "type": "NOTEBOOK_TASK",
+            "taskKey": task_key,
+            "notebookPath": aidp_nb_path,
+            "dependsOn": depends,
+            "runIf": run_if,
+            "maxRetries": max_retries,
+            "minRetryIntervalMillis": min_retry_interval_ms,
+            "isRetryOnTimeout": retry_on_timeout,
+            "cluster": cluster,
+            "parameters": _convert_parameters(
+                [{"name": k, "value": v} for k, v in (nb.get("base_parameters") or {}).items()]
+            ),
+            "timeoutSeconds": timeout,
+        }
+
+    py = dbx_task.get("spark_python_task")
+    if py:
+        # DBX python_file is canonical REST form too. Pass through unchanged.
+        py_path = py.get("python_file", "").strip()
+        aidp_py_path = dbx_to_aidp_path(py_path, target_base, sanitizer.KIND_CONFIG) if py_path else ""
+        return {
+            "type": "PYTHON_TASK",
+            "taskKey": task_key,
+            "dependsOn": depends,
+            "runIf": run_if,
+            "maxRetries": max_retries,
+            "minRetryIntervalMillis": min_retry_interval_ms,
+            "isRetryOnTimeout": retry_on_timeout,
+            "filePath": aidp_py_path,
+            "commandLineArguments": "",
+            "cluster": cluster,
+            "parameters": [],
+            "timeoutSeconds": timeout,
+        }
+
+    cond = dbx_task.get("condition_task")
+    if cond:
+        return {
+            "type": "IF_ELSE_TASK",
+            "taskKey": task_key,
+            "dependsOn": depends,
+            "runIf": run_if,
+            "expressions": [{"key": "A", "value": f"{cond.get('left')} {cond.get('op')} {cond.get('right')}"}],
+            "condition": "A",
+            "timeoutSeconds": timeout,
+            "cluster": cluster,
+        }
+
+    rj = dbx_task.get("run_job_task")
+    if rj:
+        # AIDP doesn't have a perfect equivalent for sub-job invocation in the
+        # supported task types; we drop these tasks and leave a note. The child
+        # job itself is still exported as its own AIDP workflow.
+        return None
+
+    return None
+
+
+def convert_dbx_job(
+    job_data: Dict[str, Any],
+    target_base: str,
+    prefix: str,
+    dbx_cluster_key_to_aidp_key: Dict[str, str],
+    aidp_default_cluster_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the AIDP job payload (without the shell — caller POSTs shell first).
+
+    Returns a dict ready for PUT /jobs/{key} with name, tasks, jobClusters, etc.
+    """
+    settings = job_data.get("settings") or job_data
+    dbx_name = settings.get("name") or f"dbx_job_{job_data.get('job_id','unknown')}"
+    aidp_name = sanitize_workflow_name(dbx_name, prefix)
+
+    # Build jobClusters[] from the AIDP cluster registry (one entry per
+    # distinct AIDP cluster used by any task).
+    aidp_cluster_keys = sorted({k for k in dbx_cluster_key_to_aidp_key.values() if k})
+    if aidp_default_cluster_key and aidp_default_cluster_key not in aidp_cluster_keys:
+        aidp_cluster_keys.append(aidp_default_cluster_key)
+    job_clusters = [{"clusterKey": k} for k in aidp_cluster_keys]
+
+    tasks = []
+    for t in settings.get("tasks", []):
+        converted = convert_dbx_task(t, target_base, dbx_cluster_key_to_aidp_key)
+        if converted:
+            # Default cluster fallback if task had no job_cluster_key.
+            if not converted.get("cluster") and aidp_default_cluster_key:
+                converted["cluster"] = {"clusterKey": aidp_default_cluster_key}
+            tasks.append(converted)
+
+    job_params = _convert_parameters(settings.get("parameters", []))
+
+    payload = {
+        "name": aidp_name,
+        "path": "jobs",
+        "description": f"JobID:{job_data.get('job_id','?')} {dbx_name}",
+        "maxConcurrentRuns": settings.get("max_concurrent_runs", 1),
+        "jobClusters": job_clusters,
+        "tasks": tasks,
+        "parameters": job_params,
+        # Respect DBX job-level timeout. Default to 10 hours when missing.
+        "timeoutSeconds": settings.get("timeout_seconds") or 36000,
+    }
+    sched = _convert_schedule(settings.get("schedule"))
+    if sched:
+        payload["schedule"] = sched
+    return payload
