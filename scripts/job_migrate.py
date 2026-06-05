@@ -29,7 +29,7 @@ import tempfile
 import shutil
 import argparse
 from datetime import datetime, date
-from typing import List, Dict, Optional, Tuple, Set
+from typing import List, Dict, Optional, Tuple, Set, Any
 from collections import defaultdict
 
 # Timestamped print for all migration output
@@ -5060,8 +5060,14 @@ async def process_notebook(
     run_all: bool = True,
     session_pool=None,  # for reconnect on systemic errors
     dep_path_map: Dict[str, str] = None,  # original_path -> migrated_path for %run deps
+    acceptance_contract_dict: Optional[Dict[str, Any]] = None,  # optional contract from manifest
 ) -> dict:
-    """Cell-by-cell: download -> analyze whole notebook -> migrate each cell -> execute -> fix."""
+    """Cell-by-cell: download -> analyze whole notebook -> migrate each cell -> execute -> fix.
+
+    If `acceptance_contract_dict` is provided AND all cells passed (overall == PASS),
+    runs the contract's pending_count_sql with consecutive-zero-window logic before
+    finalizing the PASS verdict. See scripts/acceptance_contract.py.
+    """
 
     # Task output goes in tasks/ subdirectory (dep outputs go in notebooks/)
     if task_key.startswith("dep_"):
@@ -6431,12 +6437,62 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
         if len(migrated_cells) < total_cells:
             log.log(f"WARNING: migrated notebook has {len(migrated_cells)} cells, original has {total_cells} — possible cell loss")
 
+        # ── Optional acceptance contract (post-cell-pass drain check) ──
+        # Pattern adapted from codex-plugin-oci-aidp-migration-workbench
+        # aidp-batch-stream-acceptance skill. Runs only when (a) caller passed
+        # a contract dict, (b) all cells passed, and (c) execution is live
+        # (run_all=True). Maintains back-compat: absent contract = no-op.
+        contract_result = None
+        if acceptance_contract_dict and run_all and overall == "PASS":
+            try:
+                from acceptance_contract import (
+                    AcceptanceContract, run_contract, ContractParseError,
+                )
+                contract = AcceptanceContract.from_dict(acceptance_contract_dict)
+            except ContractParseError as _pe:
+                log.log(f"[acceptance] contract parse error: {_pe} — skipping (treating as PASS)")
+                contract = None
+            except ImportError as _ie:
+                log.log(f"[acceptance] module not available ({_ie}) — skipping")
+                contract = None
+
+            if contract is not None:
+                # Adapter: run pending_count_sql via the same AIDPSession the
+                # notebook used. Returns first column of first row as int.
+                async def _probe_sql(sql: str) -> int:
+                    _wrapper = (
+                        "import json as _ac_json\n"
+                        f"_ac_rows = spark.sql({sql!r}).collect()\n"
+                        "if not _ac_rows: print(_ac_json.dumps({'count': 0}))\n"
+                        "else: print(_ac_json.dumps({'count': int(list(_ac_rows[0].asDict().values())[0])}))\n"
+                    )
+                    _ac_res = await session.execute(_wrapper, timeout=120)
+                    for _o in _ac_res.get("outputs", []):
+                        if isinstance(_o, dict) and _o.get("text"):
+                            for _line in _o["text"].splitlines():
+                                _line = _line.strip()
+                                if _line.startswith("{") and "count" in _line:
+                                    import json as _jj
+                                    return int(_jj.loads(_line)["count"])
+                    raise RuntimeError("acceptance probe SQL returned no parseable output")
+
+                log.log(f"[acceptance] contract starting for {task_key}")
+                contract_result = await run_contract(contract, _probe_sql, log_fn=lambda m: log.log(f"[acceptance] {m}"))
+                if not contract_result.passed:
+                    # Demote PASS -> ACCEPTANCE_CONTRACT_VIOLATED
+                    overall = "ACCEPTANCE_CONTRACT_VIOLATED"
+                    log.log(f"[acceptance] {contract_result.reason}")
+                    log.log(f"[acceptance] diagnostic: {contract_result.diagnostic}")
+                else:
+                    log.log(f"[acceptance] {contract_result.reason}")
+
         log.log(
             f"RESULT: {overall} | OK:{cells_ok} Fail:{cells_failed} "
             f"Skip:{cells_skipped} (md:{skip_markdown} raw:{skip_raw} empty:{skip_empty}) "
             f"Fix:{cells_fixed} "
             f"DataSub:{cells_data_substituted} DataUnavail:{cells_data_unavailable} "
             f"NotValidated:{cells_not_validated}"
+            + (f" | acceptance: {contract_result.status} ({contract_result.attempts} attempts)" if contract_result else "")
         )
 
         # ── Build reports ──
@@ -7927,10 +7983,14 @@ else:
 
             # Step 2: Migrate this notebook with dep paths mapped
             numbered_key = f"{task_counter:02d}_{task_key}"
+            # Optional acceptance contract: pulled from per-task manifest entry first,
+            # falling back to job-level. Absent = no-op (back-compat).
+            _ac_dict = task.get("acceptance_contract") or job.get("acceptance_contract")
             try:
                 result = await process_notebook(
                     nb_path, session, job_name, numbered_key, merged_params,
-                    run_all=True, session_pool=None, dep_path_map=dep_path_map
+                    run_all=True, session_pool=None, dep_path_map=dep_path_map,
+                    acceptance_contract_dict=_ac_dict,
                 )
             except Exception as e:
                 tprint(f"  [{task_key}] ERROR: {e}")
