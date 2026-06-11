@@ -90,6 +90,38 @@ class Graph:
 
 _RUN_RE = re.compile(r'(?m)^[ \t]*%run[ \t]+([^\n#]+)')
 
+# Language-agnostic match for dbutils/oidlUtils.notebook.run("path", ...).
+# Works on Scala/R/SQL notebooks where ast.parse would raise SyntaxError and
+# skip the cell entirely. \s* spans newlines so multi-line calls are caught.
+_NOTEBOOK_RUN_RE = re.compile(
+    r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*(["\'])(.*?)\1'
+)
+# Detects a notebook.run( call to inspect its first argument — used to warn
+# when the path is a runtime variable rather than a string literal.
+_NOTEBOOK_RUN_CALL_RE = re.compile(
+    r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*(.)'
+)
+
+# Line-comment prefixes across the notebook languages we export:
+# Python/R use '#', Scala/Java use '//', SQL uses '--'.
+_COMMENT_PREFIXES = ("#", "//", "--")
+
+
+def _active_source(src: str) -> str:
+    """Drop blank lines and whole-line comments (Python/R '#', Scala '//',
+    SQL '--') so commented-out %run / notebook.run calls aren't treated as
+    real dependencies. Only strips lines that START with a comment marker —
+    inline markers (e.g. 's3://...') are left untouched."""
+    out = []
+    for line in src.splitlines():
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        if stripped.startswith(_COMMENT_PREFIXES):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
 
 def _strip_quotes(s: str) -> str:
     s = s.strip()
@@ -132,8 +164,15 @@ def _resolve_run_target(raw: str, parent_dir: str) -> str:
     return posixpath.normpath(target)
 
 
-def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str) -> List[str]:
-    """Find %run, dbutils.notebook.run, oidlUtils.notebook.run targets."""
+def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=None) -> List[str]:
+    """Find %run, dbutils.notebook.run, oidlUtils.notebook.run targets.
+
+    Works across notebook languages: %run and notebook.run literals are pulled
+    with regexes (language-agnostic), and an extra AST pass adds precision for
+    Python cells. When `log` is provided, a notebook.run() whose path argument
+    is a runtime variable (not a string literal) is warned about — such refs
+    cannot be resolved statically and would otherwise be silently dropped.
+    """
     parent_dir = posixpath.dirname(notebook_dbx_path)
     out: List[str] = []
     for cell in nb_dict.get("cells", []):
@@ -142,15 +181,32 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str) -> List
         src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
         if not src.strip():
             continue
-        active = "\n".join(line for line in src.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+        active = _active_source(src)
 
         for m in _RUN_RE.finditer(active):
             t = _resolve_run_target(m.group(1), parent_dir)
             if t:
                 out.append(t)
 
+        # dbutils/oidlUtils.notebook.run("literal", ...) — language-agnostic
+        # regex. Catches Scala/R/SQL cells where the AST pass below bails.
+        for m in _NOTEBOOK_RUN_RE.finditer(active):
+            t = _resolve_run_target(m.group(2), parent_dir)
+            if t:
+                out.append(t)
+
+        # Warn on a non-literal first arg (e.g. notebook.run(path_var, ...)) —
+        # static analysis can't resolve it, so the dep may be missed.
+        if log is not None:
+            for m in _NOTEBOOK_RUN_CALL_RE.finditer(active):
+                if m.group(1) not in ('"', "'"):
+                    log(f"  [warn] {notebook_dbx_path}: notebook.run() with a "
+                        f"non-literal path argument — cannot resolve statically; "
+                        f"this dependency may be missed.")
+
         # dbutils.notebook.run + oidlUtils.notebook.run — AST for hard-coded
-        # string-literal first args.
+        # string-literal first args (Python precision; the regex above already
+        # covers the common case and every non-Python language).
         try:
             tree = ast.parse(active)
         except SyntaxError:
@@ -199,7 +255,7 @@ def extract_child_jobs(nb_dict: Dict[str, Any]) -> List[str]:
         src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
         if not src.strip():
             continue
-        active = "\n".join(line for line in src.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+        active = _active_source(src)
 
         # AST: dbutils.jobs.runNow(job_id=N) or runNow(N)
         try:
@@ -397,14 +453,25 @@ class DependencyResolver:
             if not node.is_notebook:
                 continue
 
-            for target in extract_run_targets(node.nb_dict, p):
+            for target in extract_run_targets(node.nb_dict, p, log=self.log):
                 # %run children of a git-backed notebook are typically also
-                # in the same repo — inherit the parent's git context. If a
-                # child resolves to /Workspace/... it'll get cleaned up by
-                # extract_run_targets and end up as a workspace export here.
-                child_git_owner = node.git_owner
-                child_git_repo = node.git_repo
-                child_git_branch = node.git_branch
+                # in the same repo — inherit the parent's git context. BUT
+                # if the target is an absolute Databricks workspace path
+                # (/Users/, /Repos/, /Shared/, /dbfs/, /mnt/), it's a
+                # workspace reference — fetch it via workspace/export, NOT
+                # via the GitHub proxy. Otherwise it'd be looked up in the
+                # repo and 404, then surface as `git_path_unresolved`.
+                is_workspace_ref = target.startswith(
+                    ("/Users/", "/Repos/", "/Shared/", "/dbfs/", "/mnt/")
+                )
+                if is_workspace_ref:
+                    child_git_owner = None
+                    child_git_repo = None
+                    child_git_branch = None
+                else:
+                    child_git_owner = node.git_owner
+                    child_git_repo = node.git_repo
+                    child_git_branch = node.git_branch
                 if target not in g.notebooks:
                     self._enqueue_notebook(
                         g, target, role="run_dep", ref=p,

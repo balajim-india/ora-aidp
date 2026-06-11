@@ -750,15 +750,12 @@ async def ensure_requirements_installed(
         f"    print('EMPTY')\n"
     )
     from aidp_executor import format_outputs
+    from context_tools import _unwrap_aidp_text
     read_result = await session.execute(read_code, timeout=30)
-    existing_content = format_outputs(read_result.get("outputs", []))
-    try:
-        import json as _json
-        parsed = _json.loads(existing_content)
-        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
-            existing_content = parsed[0]["value"]
-    except Exception:
-        pass
+    # _unwrap_aidp_text handles the AIDP output wrapper AND a leading empty "[]"
+    # (e.g. "[]EMPTY"), which a manual [{"value":...}] unwrap misses — otherwise
+    # "[]EMPTY" gets written back as a bogus requirement and pip install fails.
+    existing_content = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
     existing_packages = set()
     if existing_content.strip() and existing_content.strip() != "EMPTY":
         for line in existing_content.strip().splitlines():
@@ -843,19 +840,16 @@ async def install_missing_package(
         f"    print('EMPTY')\n"
     )
     from aidp_executor import format_outputs
+    from context_tools import _unwrap_aidp_text
     result = await session.execute(read_code, timeout=30)
-    output = format_outputs(result.get("outputs", []))
-    try:
-        import json as _json
-        parsed = _json.loads(output)
-        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
-            output = parsed[0]["value"]
-    except Exception:
-        pass
+    # See note in ensure_requirements_installed: unwrap a leading "[]" wrapper
+    # too, else "[]EMPTY" is treated as a real requirement.
+    output = _unwrap_aidp_text(format_outputs(result.get("outputs", [])))
 
     existing = set()
     if output.strip() and output.strip() != "EMPTY":
-        existing = {line.strip() for line in output.strip().splitlines() if line.strip()}
+        existing = {line.strip() for line in output.strip().splitlines()
+                    if line.strip() and line.strip() != "EMPTY"}
 
     if pip_name in existing:
         print(f"[cluster-lifecycle] {pip_name} already in requirements.txt — re-installing", flush=True)

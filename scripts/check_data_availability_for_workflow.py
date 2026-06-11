@@ -220,11 +220,20 @@ def classify_table_usage(source_code: str, table: str) -> str:
 # ─── AIDP Output Helpers ────────────────────────────────────────────
 
 def _unwrap(raw: str) -> str:
-    """Unwrap AIDP JSON output wrapper."""
+    """Unwrap AIDP JSON output wrapper.
+
+    AIDP wraps display output as [{"type": ..., "value": ...}]; an empty
+    wrapper [] carries no value and must be dropped, otherwise it gets
+    concatenated ahead of real stdout (e.g. "[]{...json...}") and breaks the
+    json.loads() at the call sites.
+    """
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, list) and parsed and "value" in parsed[0]:
-            return parsed[0]["value"]
+        if isinstance(parsed, list):
+            if not parsed:
+                return ""  # empty wrapper — no value
+            if "value" in parsed[0]:
+                return parsed[0]["value"]
     except Exception:
         pass
     return raw
@@ -245,6 +254,59 @@ def unwrap_outputs(outputs: list) -> str:
             text += val
             seen.add(val)
     return text
+
+
+def parse_cluster_json(output: str) -> dict:
+    """Parse the result object from concatenated cluster stdout.
+
+    Every cluster block here ends with exactly one `print(json.dumps(<dict>))`,
+    but Spark job-progress events (JSON arrays like [{"stageStatus":"running"}])
+    and empty [] display wrappers get interleaved into the stream ahead of it.
+    Since every real result is a JSON OBJECT ({...}) and the noise is arrays,
+    scan for the LAST top-level {...} span (string-aware brace matching; objects
+    nested inside arrays are ignored) and parse that. Raises ValueError if none.
+    """
+    try:
+        v = json.loads(output)
+        if isinstance(v, dict):
+            return v
+    except Exception:
+        pass
+
+    spans = []
+    depth = 0
+    obj_start = None
+    in_str = False
+    esc = False
+    quote = ""
+    for i, ch in enumerate(output):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                in_str = False
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            quote = ch
+        elif ch in "{[":
+            if ch == "{" and depth == 0:
+                obj_start = i
+            depth += 1
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and ch == "}" and obj_start is not None:
+                    spans.append((obj_start, i + 1))
+                    obj_start = None
+    for s, e in reversed(spans):
+        try:
+            return json.loads(output[s:e])
+        except Exception:
+            continue
+    raise ValueError("no top-level JSON object found in cluster output")
 
 
 # ─── Data Reference Extraction ──────────────────────────────────────
@@ -295,10 +357,32 @@ for nb_path in notebook_paths:
                 code = re.sub(r'//[^\\n]*', '', code)
                 return code
 
+            # Notebook default language (Jupyter/Databricks metadata).
+            default_lang = (nb.get("metadata", {{}}).get("language_info", {{}}).get("name", "") or "python").lower()
             all_source = ""
             for cell in nb.get("cells", []):
-                src = "".join(cell.get("source", []))
-                src = _strip_comments(src)
+                raw_src = "".join(cell.get("source", []))
+                # Databricks marks a non-default-language cell with a leading
+                # %scala/%python/%sql/%r magic. Some exports wrap the whole cell
+                # body as "# MAGIC <code>" — recover the real code first, else
+                # _strip_comments would delete every line.
+                if "# MAGIC" in raw_src or "#MAGIC" in raw_src:
+                    raw_src = "\\n".join(
+                        (re.match(r'^#\\s*MAGIC ?(.*)$', l).group(1)
+                         if re.match(r'^#\\s*MAGIC', l) else l)
+                        for l in raw_src.splitlines()
+                    )
+                # Per-cell language overrides the notebook default. This is the
+                # authoritative signal — Databricks encodes a cell's language as
+                # this magic, there is no separate per-cell language field.
+                cell_lang = default_lang
+                _first = next((l.strip() for l in raw_src.splitlines() if l.strip()), "")
+                _lm = re.match(r'^%(\\w+)', _first)
+                if _lm:
+                    _lang = _lm.group(1).lower()
+                    cell_lang = {{"py": "python", "python": "python", "scala": "scala",
+                                 "sql": "sql", "r": "r"}}.get(_lang, _lang)
+                src = _strip_comments(raw_src)
                 all_source += src + "\\n"
 
                 # S3 paths
@@ -379,24 +463,29 @@ for nb_path in notebook_paths:
                            "oci", "azure", "google",
                            "py4j", "six", "dateutil", "pytz",
                            "setuptools", "pip", "pkg_resources", "wheel"}}
+                # JVM namespace roots — secondary guard for python cells in case
+                # the notebook language metadata is wrong/missing.
+                _JVM_ROOTS = {{"java", "javax", "scala", "com", "org", "net", "io", "akka"}}
                 for line in src.splitlines():
                     stripped = line.strip()
-                    # Python: "from X.Y import ..." or "import X"
-                    py_from = re.match(r'^from\\s+([\\w\\.]+)\\s+import', stripped)
-                    py_imp = re.match(r'^import\\s+([\\w\\.]+)', stripped)
-                    if py_from:
-                        top = py_from.group(1).split(".")[0]
-                        if top not in _SKIP_PY:
-                            nb_data["python_imports"].append(py_from.group(1))
-                    elif py_imp:
-                        top = py_imp.group(1).split(".")[0]
-                        if top not in _SKIP_PY:
-                            nb_data["python_imports"].append(py_imp.group(1))
-                    # Scala: "import com.navi.spade.SpadeClient"
-                    sc_imp = re.match(r'^import\\s+((?:com|org|net|io|java|javax|scala)\\.[\\w\\.]+)', stripped)
-                    if sc_imp:
-                        nb_data["scala_imports"].append(sc_imp.group(1))
-                    # JVM access: spark._jvm.com.navi...
+                    if cell_lang == "python":
+                        # Python: "from X.Y import ..." or "import X"
+                        py_from = re.match(r'^from\\s+([\\w\\.]+)\\s+import', stripped)
+                        py_imp = re.match(r'^import\\s+([\\w\\.]+)', stripped)
+                        if py_from:
+                            top = py_from.group(1).split(".")[0]
+                            if top not in _SKIP_PY and top not in _JVM_ROOTS:
+                                nb_data["python_imports"].append(py_from.group(1))
+                        elif py_imp:
+                            top = py_imp.group(1).split(".")[0]
+                            if top not in _SKIP_PY and top not in _JVM_ROOTS:
+                                nb_data["python_imports"].append(py_imp.group(1))
+                    elif cell_lang == "scala":
+                        # In a Scala cell, any `import X` is a Scala/JVM import.
+                        sc_imp = re.match(r'^import\\s+([\\w\\.]+)', stripped)
+                        if sc_imp:
+                            nb_data["scala_imports"].append(sc_imp.group(1))
+                    # JVM access via spark._jvm works from any language (e.g. PySpark)
                     for jvm_m in re.findall(r'spark\\._jvm\\.([\\w\\.]+)', stripped):
                         nb_data["scala_imports"].append(jvm_m)
 
@@ -421,7 +510,7 @@ print(json.dumps({{k: {{"paths": v["paths"], "tables": v["tables"],
 """, timeout=120)
     output = unwrap_outputs(result.get("outputs", []))
     try:
-        raw = json.loads(output)
+        raw = parse_cluster_json(output)
     except Exception:
         print(f"ERROR parsing extraction output: {output[:500]}")
         return {}
@@ -546,7 +635,7 @@ print(json.dumps(results))
 """, timeout=120)
     output = unwrap_outputs(result.get("outputs", []))
     try:
-        classified = json.loads(output)
+        classified = parse_cluster_json(output)
     except Exception:
         print(f"WARNING: Classification failed, treating all as read: {output[:300]}")
         # Fallback — treat everything as read
@@ -609,7 +698,7 @@ print(json.dumps(results))
 """, timeout=300)
     output = unwrap_outputs(result.get("outputs", []))
     try:
-        return json.loads(output)
+        return parse_cluster_json(output)
     except Exception:
         print(f"WARNING: Table check failed: {output[:300]}")
         return {}
@@ -657,7 +746,7 @@ print(json.dumps(results))
 """, timeout=60)
     output = unwrap_outputs(result.get("outputs", []))
     try:
-        return json.loads(output)
+        return parse_cluster_json(output)
     except Exception:
         print(f"WARNING: OCI path check failed: {output[:300]}")
         return {}
@@ -690,7 +779,7 @@ print(json.dumps(results))
 """, timeout=60)
     output = unwrap_outputs(result.get("outputs", []))
     try:
-        return json.loads(output)
+        return parse_cluster_json(output)
     except Exception:
         print(f"WARNING: Local path check failed: {output[:300]}")
         return {}
@@ -715,6 +804,10 @@ import json, importlib, subprocess
 py_imports = {py_json}
 sc_imports = {sc_json}
 results = {{"python": {{}}, "scala": {{}}}}
+
+# Dedupe Python imports to their top-level package — submodules
+# (slack_sdk.errors, slack_sdk.webhook) all resolve to the same install.
+py_imports = sorted({{m.split(".")[0] for m in py_imports}})
 
 # Step 1: Check Python imports, collect missing
 missing_py = []
@@ -758,22 +851,35 @@ for mod in missing_py:
     except Exception as e:
         results["python"][mod] = {{"available": False, "error": str(e)[:200]}}
 
-# Scala/JVM classes — no auto-install possible
+# Scala/JVM classes — no auto-install possible. Class.forName cannot resolve
+# wildcard/group imports or Scala type aliases (e.g. DataFrame = Dataset[Row]),
+# and core platform namespaces are always present on the cluster — verify only
+# genuine third-party classes to avoid false "missing" reports.
+_CORE_JVM = ("java.", "javax.", "scala.", "org.apache.spark.", "spark.")
 for cls in sc_imports:
-    try:
-        spark._jvm.java.lang.Class.forName(cls)
-    except Exception as e:
-        err = str(e)
-        if "ClassNotFoundException" in err or "NoClassDefFoundError" in err:
-            results["scala"][cls] = {{"available": False, "error": f"Class not found: {{cls}}"}}
-        else:
-            results["scala"][cls] = {{"available": False, "error": err[:200]}}
+    # Wildcard (pkg._), group (pkg.{{A,B}} -> captured as "pkg.") and trailing-dot
+    # imports name a package, not a class — skip.
+    if cls.endswith(".") or cls.endswith("._") or "{{" in cls or "}}" in cls:
+        continue
+    # Core platform classes are guaranteed present.
+    if cls.startswith(_CORE_JVM):
+        continue
+    loaded = False
+    for cand in (cls, cls + "$"):  # try class, then Scala object form
+        try:
+            spark._jvm.java.lang.Class.forName(cand)
+            loaded = True
+            break
+        except Exception:
+            pass
+    if not loaded:
+        results["scala"][cls] = {{"available": False, "error": f"Class not found: {{cls}}"}}
 
 print(json.dumps(results))
 """, timeout=300)
     output = unwrap_outputs(check_result.get("outputs", []))
     try:
-        return json.loads(output)
+        return parse_cluster_json(output)
     except Exception:
         print(f"WARNING: Library check failed: {output[:300]}")
         return result
@@ -807,7 +913,7 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
 
     for nb_path, data in refs.items():
         nb_name = os.path.basename(nb_path)
-        nb_report = {"tables": [], "paths": [], "unresolved": data.get("unresolved", []),
+        nb_report = {"read_tables": [], "read_paths": [], "unresolved": data.get("unresolved", []),
                      "write_tables": [], "write_paths": [], "libraries": []}
 
         # Tables
@@ -819,20 +925,15 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
                 continue
 
             info = table_results.get(table, {})
-            entry = {
-                "table": table,
-                "usage": usage,
-                "exists": info.get("exists", False),
-            }
-            if info.get("resolved"):
+            entry = {"table": table, "exists": info.get("exists", False)}
+            # resolved_name only when it actually differs (e.g. resolved via default.)
+            if info.get("resolved") and info["resolved"] != table:
                 entry["resolved_name"] = info["resolved"]
             if info.get("columns"):
                 entry["columns"] = info["columns"]
-            if info.get("schema_preview"):
-                entry["schema_preview"] = info["schema_preview"]
             if info.get("error"):
                 entry["error"] = info["error"]
-            nb_report["tables"].append(entry)
+            nb_report["read_tables"].append(entry)
 
             if info.get("exists") is True:
                 report["summary"]["tables_found"] += 1
@@ -847,7 +948,7 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
                 nb_report["write_paths"].append(path)
                 continue
 
-            entry = {"source": path, "usage": usage}
+            entry = {"source": path}
 
             if path.startswith("oci://"):
                 info = oci_results.get(path, {})
@@ -871,8 +972,6 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
                 mapped = map_to_oci_path(path)
                 entry["type"] = "s3" if "s3" in path else "dbfs" if "dbfs" in path else "mnt"
                 entry["oci_path"] = mapped["oci_path"]
-                entry["bucket"] = mapped["bucket"]
-                entry["namespace"] = mapped["namespace"]
                 if mapped["oci_path"]:
                     info = oci_results.get(mapped["oci_path"], {})
                     entry["exists"] = info.get("exists", False)
@@ -889,7 +988,7 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
             elif entry.get("exists") != "unmapped":
                 report["summary"]["paths_missing"] += 1
 
-            nb_report["paths"].append(entry)
+            nb_report["read_paths"].append(entry)
 
         # Libraries — only report items that needed attention
         for mod in data.get("python_imports", []):
@@ -919,7 +1018,11 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
                 report["summary"]["libs_missing"] += 1
 
         report["summary"]["unresolved"] += len(nb_report["unresolved"])
-        report["notebooks"][nb_path] = nb_report
+        # Only include notebooks that actually have something to report — skip
+        # the ones whose buckets are all empty (most notebooks) to cut noise.
+        if any(nb_report[k] for k in ("read_tables", "read_paths", "write_tables",
+                                      "write_paths", "unresolved", "libraries")):
+            report["notebooks"][nb_path] = nb_report
 
     return report
 
@@ -930,8 +1033,8 @@ def print_report(report: dict):
 
     for nb_path, nb_data in report["notebooks"].items():
         nb_name = os.path.basename(nb_path)
-        tables = nb_data["tables"]
-        paths = nb_data["paths"]
+        tables = nb_data.get("read_tables", [])
+        paths = nb_data.get("read_paths", [])
         unresolved = nb_data.get("unresolved", [])
         libraries = nb_data.get("libraries", [])
 

@@ -85,19 +85,23 @@ class Report:
         return {
             "notebooks_total": len(self.notebooks),
             "notebooks_validated": nb_status.get("VALIDATED", 0),
-            "notebooks_placeholder": nb_status.get("PLACEHOLDER", 0),
+            "notebooks_export_failed": nb_status.get("EXPORT_FAILED", 0),
+            "notebooks_fingerprint_mismatch": nb_status.get("FINGERPRINT_MISMATCH", 0),
+            # Retained from main: counts notebooks recorded with the legacy
+            # FAILED status (superseded by EXPORT_FAILED but kept so nothing is lost).
             "notebooks_failed": nb_status.get("FAILED", 0),
             "notebooks_skipped_exists": nb_status.get("SKIPPED_EXISTS", 0),
-            "task_notebooks_placeholder": sum(
-                1 for n in self.notebooks if n.status == "PLACEHOLDER" and n.role == "task"
+            "task_notebooks_export_failed": sum(
+                1 for n in self.notebooks if n.status == "EXPORT_FAILED" and n.role == "task"
             ),
-            "run_dep_notebooks_placeholder": sum(
-                1 for n in self.notebooks if n.status == "PLACEHOLDER" and n.role == "run_dep"
+            "run_dep_notebooks_export_failed": sum(
+                1 for n in self.notebooks if n.status == "EXPORT_FAILED" and n.role == "run_dep"
             ),
             "files_total": len(self.files),
             "files_validated": file_status.get("VALIDATED", 0),
             "files_failed": file_status.get("FAILED", 0),
             "jobs_created": sum(1 for j in self.jobs if j.status == "CREATED"),
+            "jobs_updated": sum(1 for j in self.jobs if j.status == "UPDATED"),
             "jobs_skipped": sum(1 for j in self.jobs if j.status == "SKIPPED_EXISTS"),
             "jobs_failed": sum(1 for j in self.jobs if j.status == "FAILED"),
             "external_refs": len(self.external_refs),
@@ -118,15 +122,21 @@ def render_pre_flight(
     workflow_name: str,
     cluster_summary: List[str],
     notebooks_real: int,
-    notebooks_placeholder: List[Dict[str, str]],
+    notebooks_failed: List[Dict[str, str]],
     run_dep_real: int,
-    run_dep_placeholder: List[Dict[str, str]],
+    run_dep_failed: List[Dict[str, str]],
     files_ok: int,
     files_failed: List[Dict[str, str]],
     child_jobs: List[str],
     external_refs: List[str],
 ) -> str:
-    """Render the human-readable pre-flight summary."""
+    """Render the human-readable pre-flight summary.
+
+    Failed notebooks do NOT get a placeholder upload — the workflow task
+    is still created with the canonical path, runtime task will fail with
+    'notebook not found' if anyone tries to run it. We surface the count
+    + reasons here so the user knows what's missing.
+    """
     lines = []
     lines.append("=== PRE-FLIGHT SUMMARY ===")
     lines.append(f"Target base:        {target_base}")
@@ -134,14 +144,14 @@ def render_pre_flight(
     for c in cluster_summary:
         lines.append(f"Cluster:            {c}")
     lines.append("")
-    lines.append(f"Task notebooks:     {notebooks_real} real, {len(notebooks_placeholder)} placeholder")
-    for ph in notebooks_placeholder:
+    lines.append(f"Task notebooks:     {notebooks_real} OK, {len(notebooks_failed)} export-failed (no upload, task path still set)")
+    for ph in notebooks_failed:
         lines.append(f"                      - {ph['dbx_path']}  ({ph['reason']})")
-    lines.append(f"%run dep notebooks: {run_dep_real} real, {len(run_dep_placeholder)} placeholder")
-    for ph in run_dep_placeholder[:10]:
+    lines.append(f"%run dep notebooks: {run_dep_real} OK, {len(run_dep_failed)} export-failed")
+    for ph in run_dep_failed[:10]:
         lines.append(f"                      - {ph['dbx_path']}  ({ph['reason']})")
-    if len(run_dep_placeholder) > 10:
-        lines.append(f"                      … and {len(run_dep_placeholder) - 10} more")
+    if len(run_dep_failed) > 10:
+        lines.append(f"                      … and {len(run_dep_failed) - 10} more")
     lines.append(f"Files (jar/whl/init): {files_ok} OK, {len(files_failed)} FAILED")
     for ff in files_failed:
         lines.append(f"                      - {ff['dbx_source']}  ({ff['reason']})")

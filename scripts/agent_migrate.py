@@ -641,18 +641,14 @@ If the documented substitutions cannot make the cell pass, call make_note() desc
 the failure and return the migrated code as-is. A failing cell with a clear note is
 better than a "passing" cell with hidden runtime scaffolding.
 
-CRITICAL — NEVER use direct JVM Hadoop FileSystem calls in migrated/fixed code:
-The following patterns FAIL in customer's scheduled workflow runs and MUST NOT appear in any
-cell you produce as a fix:
-  spark._jvm.org.apache.hadoop.fs.FileSystem.get(uri, conf)
-  jvm.org.apache.hadoop.fs.Path(...) + jvm.org.apache.hadoop.fs.FileSystem.get(...)
-  fs.open(p) / fs.exists(p) / fs.listStatus(p) / fs.delete(p) — when `fs` came from the
-    direct jvm.org.apache.hadoop.fs.FileSystem.get(...) call above
-These work during exploratory tool execution but break in workflow because the BmcFilesystem
-JVM class isn't initialized the same way at scheduled-job execution time. Use these instead:
-  - Spark APIs for tabular data: spark.read.parquet("oci://...") / df.write.parquet("oci://...")
-    These ARE safe — Spark wires BmcFilesystem internally for SQL/DataFrame ops.
-  - OCI Python SDK for non-Spark I/O (read a JSON config, list bucket contents, copy objects):
+OCI PATH / FILESYSTEM OPERATIONS — ONE simple rule for BOTH Python and Scala:
+- TABULAR data: use Spark (spark.read / df.write on "oci://...") — Spark wires BmcFilesystem
+  internally and is always safe (interactive AND scheduled).
+- ANY non-Spark filesystem op (existence check, listing, copy / delete / put objects, read a
+  JSON config, etc.): ALWAYS use the OCI Python SDK with API-key auth. Do NOT use Hadoop
+  FileSystem — in Scala it is unreachable (AIDP runs SPARK CONNECT: spark.sparkContext,
+  spark.sessionState, and a fresh Configuration all fail), and in Python it can initialize
+  differently at scheduled-job time. The OCI SDK works everywhere:
       import oci
       _oci_config = oci.config.from_file("/Workspace/sachin-connection-keys/Config", "DEFAULT")
       _oci_signer = oci.signer.Signer(
@@ -664,10 +660,11 @@ JVM class isn't initialized the same way at scheduled-job execution time. Use th
       _oci_client = oci.object_storage.ObjectStorageClient(config=_oci_config, signer=_oci_signer)
       _oci_namespace = _oci_client.get_namespace().data
       # then use _oci_client.get_object(...) / .list_objects(...) / .put_object(...)
-NEVER substitute boto3/S3 code with direct jvm Hadoop FS — that's the trap Opus fell into
-in past runs and it breaks customer's scheduled workflow. Always use the OCI Python SDK + API
-key pattern above for non-Spark I/O. If a cell fails because customer code used jvm Hadoop FS
-for a non-Spark read/write, REWRITE that body to use the OCI Python SDK.
+- SCALA cell needing a non-Spark FS op: the OCI SDK is Python, so do the op in a %python block
+  and bridge the result back to Scala (spark.conf.set/get for a scalar; a temp view for a
+  list). NEVER use spark.sparkContext / spark.sessionState / jvm Hadoop FS in Scala.
+- NEVER substitute boto3/S3 with raw Hadoop FS. If customer code uses jvm Hadoop FS for a
+  non-Spark read/write, REWRITE it to the OCI Python SDK above.
 
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
@@ -697,10 +694,54 @@ Do NOT preemptively cast values — only apply this fix when the Py4J type-misma
 
 Key AIDP facts:
 - aidp_compat is installed as a cluster library (just import it directly)
-- spark and sc are pre-initialized
+- spark (SparkSession) is pre-initialized. AIDP runs SPARK CONNECT: in %scala,
+  `spark.sparkContext` and `sc` DO NOT EXIST (SparkSession has no `sparkContext`
+  member — `value sparkContext is not a member of org.apache.spark.sql.SparkSession`).
+  NEVER use `spark.sparkContext`, `sc`, or anything derived from them (e.g.
+  `spark.sparkContext.hadoopConfiguration`, `new org.apache.hadoop.fs.Path(p).getFileSystem(
+  spark.sparkContext.hadoopConfiguration)`). Use `spark` SQL/DataFrame APIs directly. There
+  is NO Scala fallback for filesystem listing via sparkContext — do not attempt one.
+- dbutils.fs.* in a %scala cell: `dbutils` is a Python object (aidp_compat) and is NOT in
+  scope in the Scala kernel ("not found: value dbutils"). Do NOT reimplement it with jvm
+  Hadoop FS / spark.sparkContext / spark.sessionState (ALL unavailable on AIDP Spark Connect
+  Scala — forbidden above). If the FS operation can be expressed with Spark DataFrame/SQL
+  APIs (spark.read/write for oci:// paths), do that. Otherwise do NOT comment out or delete
+  the code and do NOT stub it — the symbol may be used by ANOTHER job and this is the shared
+  migrated copy, so silently no-op'ing it there would break that job. Call make_note()
+  describing the blocker and return the cell UNCHANGED; the runtime continues past a failed
+  helper cell on its own.
+- Scala (%scala) UDF with an `Any` parameter — `def f(x: Any)...` + `val u = udf(f(_:Any))`:
+  AIDP Spark Connect's udf() CANNOT build an encoder for `Any` (fails with
+  "[ENCODER_NOT_FOUND] Not found an encoder of the type Any to Spark SQL internal
+  representation"). FIX: change the `Any` to the CONCRETE type the function actually
+  operates on — infer it from the function body AND the call sites:
+    • body does numeric work (e.g. `x.toString.toDouble`, compares to Double.MinValue) and
+      the udf is applied to a numeric column/expression  →  `Double`
+    • body does pure string ops and the column is a string  →  `String`
+  Update BOTH the `def` signature and the `udf(f(_:<type>))` ascription, and PRESERVE the
+  function's logic exactly. This is a TYPE-ANNOTATION fix, NOT a rewrite to native Spark
+  functions (do not change the business logic). Example:
+    def getTruncatedValue(num: Any): Double = {...}   ;  val u = udf(getTruncatedValue(_:Any))
+      → def getTruncatedValue(num: Double): Double = {...} ;  val u = udf(getTruncatedValue(_:Double))
+  If the concrete type is genuinely ambiguous, make_note() for customer review rather than
+  guess. (PYTHON UDFs are NOT affected — they declare only a return type and take
+  dynamically-typed input, so there is no `Any` input-encoder; never apply this to Python.)
 - /Workspace/ paths work for local file access
 - AIDP does not support spaces in paths — replace spaces with underscores in ALL /Workspace/ paths
 - dbutils.notebook.exit() -> oidlUtils.notebook.exit() — NEVER comment out or replace with pass
+- notebook.run TIMEOUT: if the failure is "timeoutSeconds is null or empty" (AIDP
+  CreateUtilsRun / InvalidParameter), the 2nd positional arg of notebook.run is the
+  timeout in seconds and it is 0 or missing. AIDP REJECTS 0/null — set it to a positive
+  value (3600, or the max supported). Applies to Scala and Python:
+    oidlUtils.notebook.run(path, 3600, args)   // never 0
+- notebook.run RESULT-AS-JSON: if the failure is from parsing the notebook.run result
+  (e.g. `new JSONObject(oidlUtils.notebook.run(...))` throwing JSONException / "A JSONObject
+  text must begin with", or getString on a missing key), the child may return empty/non-JSON
+  on AIDP. Capture the result, then parse DEFENSIVELY: guard `raw.trim.startsWith("{")`, use
+  optString/opt* (not getString), treat empty/non-JSON as success, and throw only on an
+  explicit non-OK status. Do NOT silently swallow real errors. If the child gets the wrong
+  params, check the notebook.run Map keys match the child's getParameter("<key>") names
+  (read the child with read_notebook_source) — prefer real names over positional arg1/arg2.
 - dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
   Comment out the original line and add the oidlUtils replacement below it.
 - oci:// paths work via BmcFilesystem (configured at cluster level with API key auth)
@@ -2292,20 +2333,37 @@ The code field must contain ONLY valid executable Python."""
         # so the returned string is already clean Python — no further processing needed.
         resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, max_tool_rounds=25, log_fn=log_fn)
         # Safety check: if tool rounds exhausted, Opus may return prose instead of code.
-        # Detect this and try to extract code, or fall back to original code.
-        if resp and not resp.strip().startswith(("#", "import ", "from ", "def ", "class ",
-                                                  "if ", "for ", "while ", "try:", "with ",
-                                                  "spark.", "print(", "display(", "dbutils.",
-                                                  "oidlUtils.", "result", "return")):
-            # Looks like prose, not code — try extracting code from it
+        # Detect PROSE explicitly (language-agnostic) rather than whitelisting Python
+        # prefixes. The old Python-only whitelist silently reverted VALID %scala/%sql
+        # fixes — code starting with "%scala", "val ", "object ", "SELECT ", etc. is
+        # not Python, failed the whitelist, and got thrown away in favor of the
+        # original. That's why scala Any->concrete-type and sqlContext->spark fixes
+        # never took effect (they came back as "%scala\n..." / "val ... = spark...").
+        # Now: trust the response as code UNLESS it clearly opens like English prose
+        # or is wrapped in a markdown fence (then extract the fenced code).
+        stripped_resp = resp.strip() if resp else ""
+        _PROSE_OPENERS = (
+            "i ", "i'", "i’", "here", "to fix", "to resolve", "to make", "sure",
+            "let me", "let's", "the error", "the issue", "the problem", "the cell",
+            "the code", "this ", "it ", "we ", "you ", "based on", "looking at",
+            "note:", "note that", "unfortunately", "apologies", "sorry", "first,",
+            "the fix", "the root", "the failure", "okay", "ok,", "certainly",
+        )
+        _looks_like_prose = (
+            not stripped_resp
+            or stripped_resp.lower().startswith(_PROSE_OPENERS)
+            or stripped_resp.startswith("```")
+        )
+        if _looks_like_prose:
+            # Looks like prose (or markdown-fenced) — try extracting code from it
             extracted = _extract_code_from_response(resp)
             if extracted and extracted != resp:
                 if log_fn:
-                    log_fn("  [fix] Forced answer was prose — extracted code from response")
+                    log_fn("  [fix] Answer was prose/fenced — extracted code from response")
                 return extracted
             # Still prose — return original code unchanged so it doesn't execute garbage
             if log_fn:
-                log_fn(f"  [fix] WARNING: Forced answer is prose, not code — keeping original code")
+                log_fn(f"  [fix] WARNING: Answer is prose, not code — keeping original code")
             return code  # return the ORIGINAL code, not the prose
         return resp
     else:

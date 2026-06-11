@@ -175,16 +175,23 @@ def phase2_upload_notebooks(
     graph: Graph,
     target_base: str,
     overwrite: bool,
-    no_placeholder: bool,
     run_id: str,
     root_job_id: str,
     report: Report,
 ) -> Tuple[Dict[str, str], List[str]]:
-    """Upload every notebook (or its placeholder).
+    """Upload every successfully-exported notebook.
+
+    Failed exports get NO upload — the workflow task that references the
+    canonical AIDP path is still created (AIDP allows a workflow with a
+    dangling notebookPath; the task fails at runtime if anyone tries to
+    run it). This avoids cluttering AIDP with placeholder notebooks.
 
     Returns:
-        nb_target_paths: {dbx_path → aidp_path}
-        failed_task_notebook_paths: list of dbx_path where role=task AND upload failed
+        nb_target_paths: {dbx_path → aidp_path} (always populated for all
+                         notebooks, even failed exports, so the workflow
+                         payload uses the canonical path)
+        failed_task_notebook_paths: list of dbx_path where role=task AND
+                         the export OR upload failed (consumed by --strict)
     """
     nb_target_paths: Dict[str, str] = {}
     failed_task = []
@@ -207,57 +214,31 @@ def phase2_upload_notebooks(
 
         # Defensive: if the BFS somehow skipped fetching this notebook (e.g.
         # discovered late and not re-queued), treat it as an export failure
-        # so it becomes a placeholder rather than crashing on nb_dict=None.
+        # so the rest of the pipeline doesn't crash on nb_dict=None.
         if node.export_error is None and node.content is None:
             node.export_error = "not_fetched"
             node.error_detail = "Notebook was discovered but never fetched from DBX (BFS gap)"
-            tprint(f"  [WARN] {dbx_path}: discovered but never fetched; treating as placeholder")
+            tprint(f"  [WARN] {dbx_path}: discovered but never fetched")
 
-        # Case A: notebook export failed → upload placeholder (unless no_placeholder).
+        # Case A: notebook export failed → skip upload. The workflow task
+        # still references the canonical AIDP path (computed above); AIDP
+        # accepts dangling notebookPath values, the task just fails at
+        # runtime if anyone runs it. No placeholder is created.
         if node.export_error is not None:
-            if no_placeholder:
-                tprint(f"  [SKIP] notebook export failed and --no-placeholder: {dbx_path}")
-                if node.role == "task":
-                    failed_task.append(dbx_path)
-                # Nothing was uploaded (no_placeholder), so this is a hard
-                # failure — record it as FAILED, not PLACEHOLDER, otherwise the
-                # report's placeholder counts are inflated and failures hidden.
-                report.notebooks.append(NotebookResult(
-                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
-                    status="FAILED", placeholder_reason=node.export_error,
-                    placeholder_detail=node.error_detail,
-                ))
-                continue
-            content = ph_mod.build_placeholder(
-                dbx_path=dbx_path, aidp_path=aidp_path,
-                dbx_job_id=root_job_id, run_id=run_id,
-                failure_reason=node.export_error,
-                failure_detail=node.error_detail or "",
-            )
-            if existing is not None and not existing_is_placeholder and not overwrite:
-                tprint(f"  [SKIP] real notebook exists at {aidp_path}, not overwriting with placeholder")
-                report.notebooks.append(NotebookResult(
-                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
-                    status="SKIPPED_EXISTS",
-                ))
-                continue
-            try:
-                aidp.put_notebook(aidp_path, content)
-                tprint(f"  [PLACEHOLDER] uploaded: {aidp_path}  ({node.export_error})")
-                report.notebooks.append(NotebookResult(
-                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
-                    status="PLACEHOLDER", placeholder_reason=node.export_error,
-                    placeholder_detail=node.error_detail,
-                ))
-            except AidpApiError as e:
-                tprint(f"  [FAIL] placeholder upload: {aidp_path}: {e}")
-                if node.role == "task":
-                    failed_task.append(dbx_path)
-                report.errors.append(f"placeholder-upload-failed: {aidp_path}: {e}")
+            tprint(f"  [SKIP] export failed, no upload: {dbx_path}  ({node.export_error})")
+            if node.role == "task":
+                failed_task.append(dbx_path)
+            report.notebooks.append(NotebookResult(
+                dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                status="EXPORT_FAILED",
+                placeholder_reason=node.export_error,   # reused field for the reason
+                placeholder_detail=node.error_detail,
+            ))
             continue
 
         # Case B: real export OK.
-        # Skip if real exists and not overwriting (but DO overwrite placeholders).
+        # Skip if real exists and not overwriting (but DO overwrite placeholders
+        # left by older runs — that's the migration path).
         if existing is not None and not existing_is_placeholder and not overwrite:
             tprint(f"  SKIP notebook (exists): {aidp_path}")
             report.notebooks.append(NotebookResult(
@@ -329,26 +310,17 @@ def phase2_upload_notebooks(
             report.errors.append(
                 f"fingerprint-mismatch: {aidp_path}: {mismatches[:2]}"
             )
-            # Replace with placeholder to signal corruption explicitly.
-            if not no_placeholder:
-                content = ph_mod.build_placeholder(
-                    dbx_path=dbx_path, aidp_path=aidp_path,
-                    dbx_job_id=root_job_id, run_id=run_id,
-                    failure_reason="fingerprint_mismatch",
-                    failure_detail=str(mismatches[:2])[:500],
-                )
-                try:
-                    aidp.put_notebook(aidp_path, content)
-                except AidpApiError as e:
-                    report.errors.append(f"placeholder-upload-after-mismatch-failed: {aidp_path}: {e}")
-                report.notebooks.append(NotebookResult(
-                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
-                    status="PLACEHOLDER", placeholder_reason="fingerprint_mismatch",
-                    placeholder_detail=str(mismatches[:2])[:500],
-                ))
-            else:
-                if node.role == "task":
-                    failed_task.append(dbx_path)
+            # The notebook uploaded but didn't round-trip cleanly. Leave the
+            # (possibly-corrupted) upload on AIDP and record the failure — no
+            # placeholder. Workflow task still references the path.
+            if node.role == "task":
+                failed_task.append(dbx_path)
+            report.notebooks.append(NotebookResult(
+                dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                status="FINGERPRINT_MISMATCH",
+                placeholder_reason="fingerprint_mismatch",
+                placeholder_detail=str(mismatches[:2])[:500],
+            ))
             continue
 
         tprint(f"  [OK] notebook: {aidp_path}  ({len(node.nb_dict.get('cells', []))} cells)")
@@ -506,6 +478,7 @@ def phase3_create_clusters_and_workflows(
     overwrite_workflow: bool,
     cluster_override_key: Optional[str],
     report: Report,
+    force_pause_schedule: bool = True,
 ) -> None:
     """For each job in the graph, build cluster registry + workflow payload, create."""
     for job_id, job_node in graph.jobs.items():
@@ -636,26 +609,27 @@ def phase3_create_clusters_and_workflows(
             prefix=prefix,
             dbx_cluster_key_to_aidp_key=dbx_key_to_aidp_key,
             aidp_default_cluster_key=default_cluster_key,
+            force_pause_schedule=force_pause_schedule,
         )
 
-        # Final consistency check: every task's notebookPath must exist on AIDP.
-        missing = []
-        for t in payload.get("tasks", []):
-            nb_p = t.get("notebookPath")
-            if nb_p and aidp.get_notebook(nb_p) is None:
-                missing.append((t.get("taskKey"), nb_p))
-        if missing:
-            tprint(f"  [FAIL] final consistency: {len(missing)} task notebooks missing on AIDP")
-            for tk, p in missing[:5]:
-                tprint(f"      - task {tk} → {p}")
-            report.jobs.append(JobResult(
-                dbx_job_id=job_id, dbx_job_name=dbx_name,
-                aidp_workflow_name=aidp_workflow_name,
-                status="FAILED",
-                failure_reason=f"missing_notebooks: {len(missing)}",
-                cluster_status="; ".join(cluster_status_msgs),
-            ))
-            continue
+        # Surface schedule handling: pausing an otherwise-active DBX cron is the
+        # single most expensive thing to get wrong (AIDP would keep launching
+        # failing runs), so log it explicitly.
+        _dbx_sched = (job_node.job_def.get("settings") or job_node.job_def).get("schedule") or {}
+        if _dbx_sched.get("quartz_cron_expression"):
+            if force_pause_schedule and _dbx_sched.get("pause_status") != "PAUSED":
+                tprint(f"  [SCHEDULE] forcing PAUSED for {aidp_workflow_name} "
+                       f"(DBX was {_dbx_sched.get('pause_status', 'UNPAUSED')}; "
+                       f"use --preserve-schedule-status to keep it active)")
+            elif not force_pause_schedule and _dbx_sched.get("pause_status") != "PAUSED":
+                tprint(f"  [SCHEDULE] preserving ACTIVE schedule for {aidp_workflow_name} "
+                       f"— AIDP will run this on its cron")
+
+        # Note: we intentionally do NOT pre-check that every task's
+        # notebookPath exists on AIDP. AIDP accepts workflows with dangling
+        # paths — those tasks just fail at runtime with a clear "notebook
+        # not found" error. Pre-checking would waste GETs and block the
+        # workflow creation unnecessarily.
 
         try:
             if existing_wf and overwrite_workflow:
@@ -719,7 +693,7 @@ def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) ->
     notebooks_real = sum(
         1 for n in graph.notebooks.values() if n.role == "task" and n.export_error is None
     )
-    notebooks_placeholder = [
+    notebooks_failed = [
         {"dbx_path": n.dbx_path, "reason": n.export_error or "?"}
         for n in graph.notebooks.values()
         if n.role == "task" and n.export_error is not None
@@ -727,7 +701,7 @@ def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) ->
     run_dep_real = sum(
         1 for n in graph.notebooks.values() if n.role == "run_dep" and n.export_error is None
     )
-    run_dep_ph = [
+    run_dep_failed = [
         {"dbx_path": n.dbx_path, "reason": n.export_error or "?"}
         for n in graph.notebooks.values()
         if n.role == "run_dep" and n.export_error is not None
@@ -745,9 +719,9 @@ def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) ->
         workflow_name=workflow_name,
         cluster_summary=cluster_msgs,
         notebooks_real=notebooks_real,
-        notebooks_placeholder=notebooks_placeholder,
+        notebooks_failed=notebooks_failed,
         run_dep_real=run_dep_real,
-        run_dep_placeholder=run_dep_ph,
+        run_dep_failed=run_dep_failed,
         files_ok=files_ok,
         files_failed=files_failed,
         child_jobs=child_jobs,
@@ -804,16 +778,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Behavior
     p.add_argument("--overwrite", action="store_true",
                    help="Force re-upload of notebooks/files under <target_base> and re-create workflows.")
-    p.add_argument("--no-placeholder", action="store_true",
-                   help="Do not upload placeholder notebooks for failed exports.")
     p.add_argument("--strict", action="store_true",
-                   help="Abort if any task notebook fails (do not upload placeholders for task notebooks).")
+                   help="Abort if any task notebook fails to export — refuses to create "
+                        "a workflow with dangling notebookPath references.")
     p.add_argument("--strict-deps", action="store_true",
                    help="Abort if any %%run dep notebook or child job fails.")
     p.add_argument("--max-depth", type=int, default=10,
                    help="BFS depth cap for child-job recursion.")
     p.add_argument("--dry-run", action="store_true",
                    help="Phase 1 + pre-flight only; no AIDP writes.")
+    p.add_argument("--preserve-schedule-status", action="store_true",
+                   help="Carry over the DBX schedule pause_status as-is. By default every "
+                        "exported workflow's schedule is forced to PAUSED so AIDP does not "
+                        "auto-launch (and bill for) runs before the job is verified.")
     p.add_argument("--report-dir", default="reports/dbx_export",
                    help="Where to write the JSON report.")
     return p
@@ -927,16 +904,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     tprint("Phase 2: uploading notebooks…")
     nb_target_paths, failed_task_paths = phase2_upload_notebooks(
         aidp=aidp, graph=graph, target_base=target_base,
-        overwrite=args.overwrite, no_placeholder=args.no_placeholder,
+        overwrite=args.overwrite,
         run_id=run_id, root_job_id=str(args.job_id), report=report,
     )
     if failed_task_paths:
-        print(f"\nERROR: {len(failed_task_paths)} task notebook upload(s) failed even with placeholder fallback. Aborting Phase 3.", file=sys.stderr)
+        # AIDP accepts workflows with dangling notebookPath references, so
+        # we only abort here under --strict. Default: log + continue; the
+        # workflow gets created with the canonical paths and tasks for
+        # failed notebooks will fail at runtime with a clear AIDP error.
+        if args.strict:
+            print(f"\nERROR (--strict): {len(failed_task_paths)} task notebook(s) "
+                  f"failed to export or upload. Aborting before Phase 3.", file=sys.stderr)
+            for p in failed_task_paths:
+                print(f"  - {p}", file=sys.stderr)
+            path = report.write(args.report_dir)
+            print(f"Report: {path}", file=sys.stderr)
+            return 8
+        tprint(f"[WARN] {len(failed_task_paths)} task notebook(s) failed to export/upload — "
+               f"workflow will be created with dangling notebookPath references "
+               f"(runtime failure, not export failure).")
         for p in failed_task_paths:
-            print(f"  - {p}", file=sys.stderr)
-        path = report.write(args.report_dir)
-        print(f"Report: {path}", file=sys.stderr)
-        return 8
+            tprint(f"        - {p}")
 
     tprint("Phase 2: uploading files (jars / init scripts / wheels)…")
     uri_to_aidp, cluster_file_upload_failed = phase2_upload_files(
@@ -958,6 +946,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         overwrite_workflow=args.overwrite,
         cluster_override_key=args.cluster_key,
         report=report,
+        force_pause_schedule=not args.preserve_schedule_status,
     )
 
     # ─── Done ─────────────────────────────────────────────────────

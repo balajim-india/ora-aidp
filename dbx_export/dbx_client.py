@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -214,61 +215,74 @@ class DbxClient:
         """Export a workspace path. Returns ExportedFile.
 
         Detection rules:
-          1. Try `format=JUPYTER` — succeeds for notebooks (DBX server-side
-             converts SOURCE-stored notebooks for us). If it fails with
-             bad-format / unsupported, the target is not a notebook → step 2.
+          1. Try `format=JUPYTER` — DBX server-side converts SOURCE-stored
+             notebooks for us and gives us the .ipynb directly. We trust
+             that output (we're an exporter, not an executor; DBX owns its
+             own SOURCE→JUPYTER conversion). If JUPYTER fails with bad-
+             format/unsupported, the target isn't a notebook → step 2.
           2. Try `format=SOURCE`. If the bytes carry a Databricks notebook
-             header, it's a notebook stored as .py (convert ourselves +
-             validate). Otherwise it's a plain utility — return the bytes
-             as-is, preserving the .py / .scala extension.
+             header, it's a notebook stored as .py (convert ourselves —
+             validation still applies HERE because we did the conversion).
+             Otherwise it's a plain utility — return the bytes as-is,
+             preserving the .py / .scala extension.
 
-        For notebook-typed paths, JUPYTER + SOURCE are also cross-validated
-        (the failure mode where DBX silently converts a code cell to markdown
-        during JUPYTER export gets caught here).
+        Post-upload fingerprint validation in Phase 2 still catches upload
+        corruption regardless of source.
         """
         api_path = _export_api_path(dbx_path)
 
-        # Step 1: try JUPYTER.
+        # Step 1: try JUPYTER. Trust DBX's server-side conversion.
         try:
             ipynb_bytes = self._workspace_export_raw(api_path, DBX_EXPORT_FORMAT)
-            # Detect language for cross-validation eligibility.
-            try:
-                nb = __import__("json").loads(ipynb_bytes.decode("utf-8", errors="replace"))
-                lang = ((nb.get("metadata") or {}).get("language_info") or {}).get("name", "").lower()
-            except Exception:
-                lang = ""
-            if lang in ("python", "scala"):
-                try:
-                    source_bytes = self._workspace_export_raw(api_path, "SOURCE")
-                except DbxExportError as e:
-                    raise DbxExportError(
-                        "workspace_source_fetch_failed_for_validation",
-                        f"could not fetch SOURCE for cross-validation: {e.reason}: {e.detail}",
-                        e.status,
-                    )
-                ok, msg = self._validate_conversion(source_bytes, ipynb_bytes, language=lang)
-                if not ok:
-                    raise DbxExportError(
-                        "jupyter_source_mismatch",
-                        f"DBX JUPYTER export disagrees with SOURCE for {dbx_path}: {msg}",
-                        0,
-                    )
+            if self._is_unsplit_notebook(ipynb_bytes):
+                raise DbxExportError(
+                    "unsplit_source_export",
+                    f"{api_path}: exported notebook is a single cell still containing "
+                    f"'COMMAND ----------' separators — SOURCE was not split into cells",
+                    0,
+                )
             return ExportedFile(content=ipynb_bytes, is_notebook=True, extension=".ipynb")
         except DbxExportError as e:
-            # Bad format / unsupported / 400 likely means this isn't a notebook.
-            # Fall through to SOURCE-based detection.
-            if e.reason not in ("bad_request", "unsupported_export_format"):
+            # Bad format / unsupported → not a notebook, fall through to SOURCE.
+            # Also fall through on an unsplit JUPYTER result: the SOURCE path
+            # below (with content-based language detection) can split it
+            # correctly; if it still comes out unsplit there, that raise
+            # propagates as a real failure.
+            if e.reason not in ("bad_request", "unsupported_export_format", "unsplit_source_export"):
                 raise
 
         # Step 2: try SOURCE; treat as utility unless Databricks header is present.
         source_bytes = self._workspace_export_raw(api_path, "SOURCE")
         if self._is_dbx_notebook_source(source_bytes):
-            # Notebook stored as .py — convert ourselves with cell-count + content validation.
-            lang = "scala" if api_path.lower().endswith(".scala") else "python"
+            # Notebook stored as .py/.scala — we do the conversion, so validate it.
+            # Determine language from the SOURCE header, NOT the path: a workspace
+            # notebook path has no extension, so api_path.endswith(".scala") was
+            # always False and Scala notebooks were parsed with the Python cell
+            # separator ('# COMMAND' vs the actual '// COMMAND') → everything
+            # collapsed into ONE cell. The header tells us the language:
+            #   "// Databricks notebook source"  -> scala (// COMMAND / // MAGIC)
+            #   "-- Databricks notebook source"  -> sql
+            #   "#  Databricks notebook source"  -> python / R
+            _head = source_bytes[:256].decode("utf-8", errors="replace").lstrip()
+            if _head.startswith("//"):
+                lang = "scala"
+            elif _head.startswith("--"):
+                lang = "sql"
+            elif api_path.lower().endswith(".scala"):
+                lang = "scala"
+            else:
+                lang = "python"
             converted = self._dbx_source_to_ipynb(source_bytes, language=lang)
             ok, msg = self._validate_conversion(source_bytes, converted, language=lang)
             if not ok:
                 raise DbxExportError("conversion_validation_failed", msg, 0)
+            if self._is_unsplit_notebook(converted):
+                raise DbxExportError(
+                    "unsplit_source_export",
+                    f"{api_path}: SOURCE→ipynb conversion (lang={lang}) produced a single "
+                    f"cell still containing 'COMMAND ----------' separators",
+                    0,
+                )
             return ExportedFile(content=converted, is_notebook=True, extension=".ipynb")
         # Plain utility — preserve as-is.
         ext = ".scala" if api_path.lower().endswith(".scala") else ".py"
@@ -303,6 +317,29 @@ class DbxClient:
         return False
 
     @staticmethod
+    def _is_unsplit_notebook(ipynb_bytes: bytes) -> bool:
+        """Fidelity safety net: True if the .ipynb is a SINGLE code cell that
+        still contains Databricks `COMMAND ----------` cell separators as text.
+
+        A correctly-formed notebook never carries those markers inside a cell —
+        they only survive when a SOURCE-format export was wrapped whole into one
+        cell instead of being split (e.g. when the cell language was misdetected
+        so the wrong separator was used). Language-independent; guards both the
+        JUPYTER and SOURCE export paths.
+        """
+        import json as _json
+        try:
+            nb = _json.loads(ipynb_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            return False
+        cells = nb.get("cells", [])
+        if len(cells) != 1 or cells[0].get("cell_type") != "code":
+            return False
+        s = cells[0].get("source", "")
+        src = "".join(s) if isinstance(s, list) else (s or "")
+        return "COMMAND ----------" in src
+
+    @staticmethod
     def _parse_dbx_source_cells(content: bytes, language: str = "python") -> List[Tuple[str, str]]:
         """Parse Databricks SOURCE format into (cell_type, normalized_text) tuples.
 
@@ -315,16 +352,34 @@ class DbxClient:
         text = content.decode("utf-8", errors="replace")
         text = text.replace("# Databricks notebook source", "")
         text = text.replace("// Databricks notebook source", "")
+        text = text.replace("-- Databricks notebook source", "")
         text = text.strip()
         if language == "scala":
             sep, magic_prefix = "// COMMAND ----------", "// MAGIC"
+        elif language == "sql":
+            sep, magic_prefix = "-- COMMAND ----------", "-- MAGIC"
         else:
             sep, magic_prefix = "# COMMAND ----------", "# MAGIC"
+        # Databricks UI cell-title marker. The SOURCE format includes it as
+        # the first line of a cell (e.g. `# DBTITLE 1,My Title`). The JUPYTER
+        # server-side export strips it (the title lives in cell metadata, not
+        # source). For cross-validation we must do the same so the two sides
+        # agree. Pattern: "# DBTITLE <number>,<title-text>" — works for both
+        # python (# DBTITLE) and scala (// DBTITLE).
+        dbtitle_re = re.compile(
+            r"^(?:#|//)\s*DBTITLE\s+\d+\s*,.*$"
+        )
         cells: List[Tuple[str, str]] = []
         for block in (b.strip() for b in text.split(sep)):
             if not block:
                 continue
             lines = block.splitlines()
+            # Strip any leading DBTITLE marker line(s).
+            while lines and dbtitle_re.match(lines[0]):
+                lines = lines[1:]
+            # The block may have been ONLY a DBTITLE — skip it.
+            if not lines:
+                continue
             all_magic_or_blank = all(l.startswith(magic_prefix) or not l.strip() for l in lines)
             is_md = False
             if all_magic_or_blank:

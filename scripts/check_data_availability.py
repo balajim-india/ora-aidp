@@ -8,8 +8,7 @@ references, then verifies they exist on the AIDP cluster.
 Usage:
     python3 check_data_availability.py \
         --root "Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime" \
-        --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89 \
-        --bucket-mapping reports/s3_to_oci_bucket_mapping.csv
+        --cluster <cluster-id>
 """
 
 import argparse
@@ -196,7 +195,7 @@ async def main():
     parser.add_argument("--root", required=True, help="Workspace root path")
     parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
                         help="AIDP cluster ID (default: %(default)s)")
-    parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"))
+    parser.add_argument("--bucket-mapping", default=None)  # CSV removed; mapping comes from config/oci_bucket_tenancy_mapping.json
     # AIDP environment — override these for non-Navi deployments
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
                         help="AIDP data lake OCID (default: %(default)s)")

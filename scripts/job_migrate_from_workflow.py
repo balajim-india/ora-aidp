@@ -81,6 +81,24 @@ DEFAULT_OCI_PROFILE = "NAVI"
 DEFAULT_OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
 
 
+def derive_export_base(manifest):
+    """Return the workspace-relative export base (e.g. 'ai_dbx_exported/notebooks')
+    from the manifest's task notebook paths, or '' if the notebooks aren't under
+    a dbx_export base. Recognizes the export convention <base>/notebooks/<user-tree>.
+    Empty result => non-export job, job_migrate behaves exactly as before.
+    """
+    import re as _re
+    for job in manifest.get("jobs", []):
+        for t in job.get("tasks", []):
+            p = t.get("notebook_path", "")
+            if p.startswith("/Workspace/"):
+                p = p[len("/Workspace/"):]
+            m = _re.match(r'^(.*?/notebooks)/(?:Users|Repos|Shared)/', p)
+            if m:
+                return m.group(1)
+    return ""
+
+
 def tprint(*args, **kwargs):
     ts = datetime.now().strftime("%H:%M:%S")
     print(f"[{ts}]", *args, **kwargs)
@@ -131,9 +149,10 @@ async def main():
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID)
     parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID)
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE)
-    parser.add_argument("--bucket-mapping",
-                        default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"),
-                        help="Path to S3-to-OCI bucket mapping CSV")
+    parser.add_argument("--bucket-mapping", default=None,
+                        help="(Deprecated/ignored) OCI namespace mapping now comes from "
+                             "config/oci_bucket_tenancy_mapping.json; the old "
+                             "s3_to_oci_bucket_mapping.csv no longer exists.")
 
     args = parser.parse_args()
 
@@ -324,6 +343,12 @@ async def main():
     jm.WORKSPACE_ID = args.workspace_id
     jm.OCI_PROFILE = args.oci_profile
     jm.OUTPUT_BASE = args.output_base
+    # Export base: source all notebooks (tasks + transitive %run/notebook.run deps)
+    # from under the exported tree and strip it from migrated output paths. Empty
+    # for non-export jobs (behaviour unchanged).
+    jm.EXPORT_BASE = derive_export_base(manifest)
+    if jm.EXPORT_BASE:
+        tprint(f"Export base: /Workspace/{jm.EXPORT_BASE} (deps sourced from here; stripped from output paths)")
     jm.DOWNLOAD_META_URL = (
         f"{jm.AIDP_BASE}/dataLakes/{jm.DATALAKE_OCID}"
         f"/workspaces/{jm.WORKSPACE_ID}/actions/downloadFileMeta")

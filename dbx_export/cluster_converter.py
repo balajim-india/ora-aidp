@@ -124,6 +124,21 @@ _DROP_ENV_KEYS = {
     "PYSPARK_DRIVER_PYTHON",
 }
 
+# Spark properties AIDP reserves for internal use. Overriding any of them fails
+# the cluster create with SPARK_CONFIGURATION_PROPERTY_RESERVED — the platform
+# (not the user) sets these, but a DBX cluster spec often carries them. Matched
+# by exact key (case-insensitive) and dropped. AIDP reports reserved props one
+# at a time, so extend this set if the create rejects another one.
+_RESERVED_CONF_KEYS = {
+    "spark.master",
+    "spark.submit.deploymode",
+    "spark.app.id",
+    "spark.driver.host",
+    "spark.driver.port",
+    "spark.driver.bindaddress",
+    "spark.executor.id",
+}
+
 # Substrings matched (case-insensitive) against Spark conf keys.
 _DROP_CONF_KEY_SUBSTRINGS = (
     "databricks",
@@ -161,6 +176,9 @@ def _filter_spark_dict(
         vl = str(v) if v is not None else ""
         if is_env and k in _DROP_ENV_KEYS:
             dropped.append((k, v, "DBX-specific env var"))
+            continue
+        if not is_env and kl in _RESERVED_CONF_KEYS:
+            dropped.append((k, v, "AIDP-reserved Spark property (internal use)"))
             continue
         if not is_env and any(s in kl for s in _DROP_CONF_KEY_SUBSTRINGS):
             dropped.append((k, v, "DBX/cloud-specific conf key"))

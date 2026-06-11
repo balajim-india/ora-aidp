@@ -29,13 +29,27 @@ def _convert_parameters(items) -> List[Dict[str, str]]:
     return out
 
 
-def _convert_schedule(sched: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def _convert_schedule(
+    sched: Optional[Dict[str, Any]],
+    force_pause: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Convert a DBX schedule to the AIDP shape.
+
+    By default the schedule is forced to PAUSED: a freshly-exported workflow is
+    not yet known to run cleanly on AIDP, and an active cron would keep firing
+    failing runs and wasting compute. Pass force_pause=False to carry over the
+    original DBX pause_status instead.
+    """
     if not sched:
         return None
+    if force_pause:
+        pause_status = "PAUSED"
+    else:
+        pause_status = sched.get("pause_status", "PAUSED")
     return {
         "timezoneId": sched.get("timezone_id"),
         "quartzCronExpression": sched.get("quartz_cron_expression"),
-        "pauseStatus": sched.get("pause_status", "PAUSED"),
+        "pauseStatus": pause_status,
     }
 
 
@@ -53,6 +67,7 @@ def convert_dbx_task(
     dbx_task: Dict[str, Any],
     target_base: str,
     dbx_cluster_key_to_aidp_key: Dict[str, str],
+    force_no_retries: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Convert a single DBX task. Returns None if unsupported task type."""
     task_key = sanitize_task_key(dbx_task.get("task_key", ""))
@@ -73,9 +88,23 @@ def convert_dbx_task(
     # when DBX has no timeout (workflows commonly omit it). AIDP rejects 0
     # here, so any falsy value becomes the default.
     timeout = dbx_task.get("timeout_seconds") or 36000
-    max_retries = dbx_task.get("max_retries") or 0
-    min_retry_interval_ms = dbx_task.get("min_retry_interval_millis") or 20
-    retry_on_timeout = bool(dbx_task.get("retry_on_timeout") or False)
+    if force_no_retries:
+        # A freshly-exported workflow is not yet known to run cleanly on AIDP;
+        # retries would just re-run failing tasks and waste compute (same
+        # rationale as forcing the schedule PAUSED). Force 0 at the task level
+        # (AIDP has no separate job-level retry). --preserve-retries opts out.
+        max_retries = 0
+        retry_on_timeout = False
+    else:
+        max_retries = dbx_task.get("max_retries") or 0
+        retry_on_timeout = bool(dbx_task.get("retry_on_timeout") or False)
+    # AIDP caps minRetryIntervalMillis at 600000 (10 min) and validates the
+    # range regardless of maxRetries. When maxRetries is 0 the value is
+    # functionally unused; set a safe default. Otherwise clamp DBX's value.
+    if max_retries <= 0:
+        min_retry_interval_ms = 20
+    else:
+        min_retry_interval_ms = min(dbx_task.get("min_retry_interval_millis") or 20, 600000)
 
     nb = dbx_task.get("notebook_task")
     if nb:
@@ -153,6 +182,7 @@ def convert_dbx_job(
     prefix: str,
     dbx_cluster_key_to_aidp_key: Dict[str, str],
     aidp_default_cluster_key: Optional[str] = None,
+    force_pause_schedule: bool = True,
 ) -> Dict[str, Any]:
     """Build the AIDP job payload (without the shell — caller POSTs shell first).
 
@@ -191,7 +221,7 @@ def convert_dbx_job(
         # Respect DBX job-level timeout. Default to 10 hours when missing.
         "timeoutSeconds": settings.get("timeout_seconds") or 36000,
     }
-    sched = _convert_schedule(settings.get("schedule"))
+    sched = _convert_schedule(settings.get("schedule"), force_pause=force_pause_schedule)
     if sched:
         payload["schedule"] = sched
     return payload

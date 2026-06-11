@@ -44,6 +44,11 @@ def unwrap(outputs):
     for o in outputs:
         if o.get("type") == "stream":
             raw = o.get("text", "")
+            # AIDP sometimes prepends an empty-envelope artifact (exactly "[]",
+            # no trailing newline) before the real stdout. A genuine print([])
+            # arrives as "[]\n", so skip only the exact bare-"[]" case.
+            if raw == "[]":
+                continue
             val = _unwrap_aidp_text(raw)
             if val not in seen:
                 text += val
@@ -113,14 +118,20 @@ for path in _nb_paths:
             runs = []
             cell_count = 0
             code_cells = 0
+            _default_lang = (nb.get("metadata", {{}}).get("language_info", {{}}).get("name", "") or "").lower()
             for cell in nb.get("cells", []):
                 cell_count += 1
                 src = "".join(cell.get("source", []))
                 if cell.get("cell_type") == "code" and src.strip():
                     code_cells += 1
 
-                # %run (only uncommented lines)
-                _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
+                # %run (only uncommented lines) — language-aware comment strip
+                # (Python/R '#', Scala/Java '//', SQL '--'); notebook default + %magic.
+                _first = next((l.strip() for l in src.splitlines() if l.strip()), "")
+                _mm = re.match(r'^(?:#\\s*MAGIC\\s+)?%(\\w+)', _first)
+                _clang = (_mm.group(1).lower() if _mm else _default_lang)
+                _cmt = {{"python": ("#",), "py": ("#",), "r": ("#",), "scala": ("//",), "java": ("//",), "sql": ("--",)}}.get(_clang, ("#", "//", "--"))
+                _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith(_cmt))
                 for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                     target = m.strip()
                     if target.startswith('"') or target.startswith("'"):
@@ -203,9 +214,16 @@ else:
         with open(path) as fh:
             nb = json.load(fh)
         runs = []
+        _default_lang = (nb.get("metadata", {{}}).get("language_info", {{}}).get("name", "") or "").lower()
         for cell in nb.get("cells", []):
             src = "".join(cell.get("source", []))
-            _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith("#"))
+            # Language-aware comment strip: Python/R '#', Scala/Java '//', SQL '--'.
+            # Use the notebook default + any per-cell %magic to pick the right marker.
+            _first = next((l.strip() for l in src.splitlines() if l.strip()), "")
+            _mm = re.match(r'^(?:#\\s*MAGIC\\s+)?%(\\w+)', _first)
+            _clang = (_mm.group(1).lower() if _mm else _default_lang)
+            _cmt = {{"python": ("#",), "py": ("#",), "r": ("#",), "scala": ("//",), "java": ("//",), "sql": ("--",)}}.get(_clang, ("#", "//", "--"))
+            _active_src = "\\n".join(l for l in src.splitlines() if l.strip() and not l.strip().startswith(_cmt))
             # %run
             for m in re.findall(r'%run\\s+([^\\n#]+)', _active_src):
                 target = m.strip()

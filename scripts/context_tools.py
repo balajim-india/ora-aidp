@@ -69,6 +69,15 @@ def _unwrap_aidp_text(raw_text: str) -> str:
                     deduped.append(e)
             return "".join(deduped)
 
+    # AIDP sometimes emits an empty display-output wrapper "[]" concatenated
+    # ahead of plain stdout (e.g. "[]40121"). Strip leading empty arrays so
+    # callers that parse the value (int(size), etc.) aren't tripped up.
+    stripped = raw_text.lstrip()
+    while stripped.startswith("[]"):
+        stripped = stripped[2:].lstrip()
+    if stripped != raw_text.lstrip():
+        return stripped
+
     return raw_text
 
 # AIDP config for log fetching
@@ -234,30 +243,88 @@ print(json.dumps(catalog))
 
 # ─── Dependent Notebook Context ──────────────────────────────────────
 
-def extract_notebook_dependencies(source: str) -> List[str]:
-    """Extract %run and dbutils.notebook.run paths from source (comments excluded)."""
-    # Strip comments before scanning so commented-out %run / notebook.run lines
-    # are not treated as real dependencies.
-    active = "\n".join(
-        l for l in source.splitlines()
-        if l.strip() and not l.strip().startswith("#")
-    )
+# ─── Language-aware comment handling ─────────────────────────────────
+# A cell's comment marker is language-specific: Python/R use '#', Scala/Java
+# use '//', SQL uses '--'. Stripping the wrong marker (or all of them blindly)
+# is incorrect. These helpers detect a cell's language and strip only that
+# language's line comments. Shared so every scanner behaves identically.
+
+_LINE_COMMENT_BY_LANG = {
+    "python": "#", "r": "#",
+    "scala": "//", "java": "//",
+    "sql": "--",
+}
+
+
+def comment_prefixes_for_lang(lang: str):
+    """Line-comment prefix(es) for a cell language. Unknown language → all known
+    markers (safe fallback: a live %run/notebook.run never starts a line with a
+    comment marker, so over-stripping can't drop a real dependency)."""
+    marker = _LINE_COMMENT_BY_LANG.get((lang or "").lower())
+    return (marker,) if marker else ("#", "//", "--")
+
+
+def detect_cell_language(cell_source: str, default_lang: str = "") -> str:
+    """Per-cell language: a leading %scala/%python/%sql/%r magic (or Databricks
+    '# MAGIC %scala') overrides the notebook default."""
+    first = next((l.strip() for l in cell_source.splitlines() if l.strip()), "")
+    m = re.match(r'^(?:#\s*MAGIC\s+)?%(\w+)', first)
+    if m:
+        lang = m.group(1).lower()
+        return {"py": "python", "python": "python", "scala": "scala",
+                "sql": "sql", "r": "r"}.get(lang, lang)
+    return (default_lang or "").lower()
+
+
+def notebook_default_language(nb: dict) -> str:
+    meta = nb.get("metadata", {}) or {}
+    return (meta.get("language_info", {}).get("name")
+            or meta.get("kernelspec", {}).get("language") or "").lower()
+
+
+def strip_comment_lines(cell_source: str, lang: str) -> str:
+    """Drop blank lines and whole-line comments for the cell's language."""
+    prefixes = comment_prefixes_for_lang(lang)
+    return "\n".join(l for l in cell_source.splitlines()
+                     if l.strip() and not l.lstrip().startswith(prefixes))
+
+
+def _scan_run_targets(active_source: str) -> List[str]:
+    """Find %run / dbutils.notebook.run / oidlUtils.notebook.run targets in
+    already-comment-stripped source."""
     deps = []
-    # %run magic (absolute and relative paths)
-    for match in re.findall(r'%run\s+([^\s$]+)', active):
+    for match in re.findall(r'%run\s+([^\s$]+)', active_source):
         clean = re.sub(r'\$\w+', '', match).strip()
-        # Strip surrounding quotes
         if clean and clean[0] in ('"', "'") and clean[-1] == clean[0]:
             clean = clean[1:-1]
         if clean:
             deps.append(clean)
-    # dbutils.notebook.run
-    for match in re.findall(r'dbutils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
-        deps.append(match)
-    # oidlUtils.notebook.run
-    for match in re.findall(r'oidlUtils\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active):
+    for match in re.findall(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', active_source):
         deps.append(match)
     return deps
+
+
+def extract_notebook_dependencies(nb_or_source) -> List[str]:
+    """Extract %run / notebook.run dependency paths, excluding commented-out
+    refs using LANGUAGE-SPECIFIC comment syntax.
+
+    Accepts either a parsed notebook dict (preferred — per-cell language-aware,
+    handles mixed %python/%scala notebooks) or a raw source string (legacy —
+    falls back to a safe blanket strip of all comment markers).
+    """
+    if isinstance(nb_or_source, dict):
+        default_lang = notebook_default_language(nb_or_source)
+        deps = []
+        for cell in nb_or_source.get("cells", []):
+            if cell.get("cell_type") != "code":
+                continue
+            src = cell.get("source", "")
+            src = "".join(src) if isinstance(src, list) else (src or "")
+            lang = detect_cell_language(src, default_lang)
+            deps.extend(_scan_run_targets(strip_comment_lines(src, lang)))
+        return deps
+    # Legacy: raw blob with no per-cell boundaries → blanket strip (lang="").
+    return _scan_run_targets(strip_comment_lines(nb_or_source, ""))
 
 
 def get_dependent_notebook_context(nb_content: str, all_downloaded: Dict[str, bytes]) -> str:
@@ -267,12 +334,9 @@ def get_dependent_notebook_context(nb_content: str, all_downloaded: Dict[str, by
     except:
         return ""
 
-    full_source = ""
-    for cell in nb.get("cells", []):
-        if cell.get("cell_type") == "code":
-            full_source += "".join(cell.get("source", [])) + "\n"
-
-    deps = extract_notebook_dependencies(full_source)
+    # Pass the parsed notebook (not a concatenated blob) so dependency scanning
+    # is per-cell language-aware (correct comment syntax per cell language).
+    deps = extract_notebook_dependencies(nb)
     if not deps:
         return ""
 
@@ -445,32 +509,19 @@ def find_oci_bucket(s3_name: str) -> List[Dict[str, str]]:
 
 
 def load_bucket_mapping(csv_path: str = None) -> Dict[str, List[Dict[str, str]]]:
-    """Load S3-to-OCI bucket mapping from CSV.
-    Returns: {s3_bucket: [{oci_bucket, oci_namespace}, ...]}
-    Multiple entries per s3_bucket possible (different namespaces).
+    """Load the OCI bucket→tenancy mapping (the single source of truth for
+    namespaces) from config/oci_bucket_tenancy_mapping.json.
+    Returns: {bucket: [{oci_bucket, oci_namespace}, ...]} and populates
+    _BUCKET_NS_INDEX = {oci_bucket: namespace}.
+
+    The legacy reports/s3_to_oci_bucket_mapping.csv no longer exists in the
+    project and is NOT used. The `csv_path` arg is accepted for backward
+    compatibility but ignored.
     """
     global _BUCKET_MAPPING
     if _BUCKET_MAPPING is not None:
         return _BUCKET_MAPPING
-
-    if csv_path is None:
-        csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
-    if not os.path.exists(csv_path):
-        # Fallback: build mapping from oci_bucket_tenancy_mapping.json
-        _BUCKET_MAPPING = _load_bucket_ns_json()
-        return _BUCKET_MAPPING
-
-    import csv
-    mapping = {}
-    with open(csv_path) as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            s3 = row.get("s3_bucket", "").strip()
-            oci_bucket = row.get("oci_bucket", "").strip()
-            ns = row.get("oci_namespace", "").strip()
-            if s3 and oci_bucket and ns:
-                mapping.setdefault(s3, []).append({"oci_bucket": oci_bucket, "oci_namespace": ns})
-    _BUCKET_MAPPING = mapping
+    _BUCKET_MAPPING = _load_bucket_ns_json()
     return _BUCKET_MAPPING
 
 
@@ -527,8 +578,12 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
 
     if "oci://" in s3_or_oci_path:
         # oci://bucket@namespace/sub/path
-        # If the bucket already exists in the index with matching namespace,
-        # return as-is — it's already a valid OCI path from a previous migration.
+        # The mapping is the authoritative source for the namespace. If the
+        # bucket's namespace already matches the mapping, the path is correct —
+        # return as-is. Otherwise fall through and suggest the MAPPING's
+        # namespace (exported notebooks often carry a wrong namespace, e.g.
+        # oci-navi-datascience-feature-bucket tagged @bm5q8tugc2bl when the
+        # mapping + manual gold say @bmhoofc0wv5e).
         m = re.match(r'oci://([^@]+)@([^/]+)(/.*)?', s3_or_oci_path)
         if m:
             existing_bucket = m.group(1)
@@ -536,7 +591,6 @@ def suggest_oci_path(s3_or_oci_path: str) -> List[str]:
             sub_path = m.group(3) or "/"
             if _BUCKET_NS_INDEX and existing_bucket in _BUCKET_NS_INDEX:
                 if _BUCKET_NS_INDEX[existing_bucket] == existing_ns:
-                    # Exact match — path is already correct
                     return [s3_or_oci_path]
             bucket_name = existing_bucket
     elif "s3://" in s3_or_oci_path or "s3a://" in s3_or_oci_path:

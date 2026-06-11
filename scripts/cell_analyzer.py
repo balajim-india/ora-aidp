@@ -581,18 +581,31 @@ def _strip_comments(source: str) -> str:
 def _is_unconditional_notebook_exit(source: str) -> bool:
     """Return True if source contains an unconditional notebook.exit() call.
 
-    Unconditional = the exit line has zero indentation (not inside if/for/try/etc).
-    A line inside a conditional block is always indented by at least one space/tab.
+    Unconditional = the exit is at the top level: zero indentation AND not
+    inside an open brace block. Indentation alone is NOT sufficient — Scala/Java
+    code inside `if (...) { ... }` may be written at column 0, so a conditional
+    Scala exit can look unindented. We also track brace depth: an exit while a
+    `{` block is still open (depth > 0) is conditional, so we do NOT treat it as
+    unconditional. (Python conditional bodies are indented, so depth stays 0 and
+    the indent check still handles them.)
+
+    Bias to safety: if brace counting is thrown off (e.g. braces in strings),
+    it can only over-count depth → we under-report "unconditional" → cells are
+    executed rather than wrongly skipped. The dangerous direction (skipping
+    reachable cells) is what we guard against.
     """
+    depth = 0
     for line in source.splitlines():
         stripped = line.lstrip()
-        if stripped.startswith("#"):
+        if stripped.startswith("#") or stripped.startswith("//"):
             continue
         if (stripped.startswith("oidlUtils.notebook.exit(") or
                 stripped.startswith("dbutils.notebook.exit(")):
             indent = len(line) - len(stripped)
-            if indent == 0:
+            if indent == 0 and depth == 0:
                 return True
+        # Update brace depth AFTER the exit check (the if-open is on a prior line).
+        depth += stripped.count("{") - stripped.count("}")
     return False
 
 
@@ -652,7 +665,9 @@ def analyze_cell_static(cell_index: int, cell_source: str,
         if "dbutils.notebook.run(" in active_source:
             plan["changes_needed"].append(
                 "Convert dbutils.notebook.run(path, timeout, params) → oidlUtils.notebook.run(path, timeout, params) "
-                "if inlining is not available — tag # Oracle tool modification:"
+                "if inlining is not available — tag # Oracle tool modification:. "
+                "AIDP REJECTS timeoutSeconds=0/null ('timeoutSeconds is null or empty'); if the timeout "
+                "(2nd arg) is 0, set a positive value (3600 or max supported)."
             )
         return plan
 

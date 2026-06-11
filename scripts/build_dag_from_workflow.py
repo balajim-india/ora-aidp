@@ -178,52 +178,79 @@ print(json.dumps(status))
 
 # ─── %run Dependency Discovery ──────────────────────────────────────
 
-async def discover_run_deps_for_tasks(session, tasks):
+def _to_export_paths(norm_path, base_prefix):
+    """Map a normalized /Workspace/... notebook path to (original_path, migrated_path).
+
+    original_path = the raw Databricks workspace path (/Workspace/<canonical>).
+    migrated_path = the same notebook under the export base
+                    (<base_prefix>/<canonical>), where base_prefix is
+                    "<target-base>/notebooks".
+
+    Idempotent: a path already under base_prefix maps to itself for the
+    migrated form. `canonical` is the path with the /Workspace (or base) prefix
+    stripped, e.g. "/Users/foo@bar/nb.ipynb".
+    """
+    if base_prefix and norm_path.startswith(base_prefix + "/"):
+        canonical = norm_path[len(base_prefix):]            # -> /Users/...
+    elif norm_path.startswith("/Workspace/"):
+        canonical = norm_path[len("/Workspace"):]           # -> /Users/...
+    else:
+        canonical = norm_path if norm_path.startswith("/") else "/" + norm_path
+    original = "/Workspace" + canonical
+    migrated = (base_prefix + canonical) if base_prefix else original
+    return original, migrated
+
+
+async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
     """For each task notebook, discover %run / notebook.run dependencies.
 
-    Returns {task_key: [run_dep_entry, ...]} using the same recursive
-    scanning logic as build_dag.py.
+    Returns {task_key: [run_dep_entry, ...]}. Each entry records both the
+    `original_path` (raw Databricks reference) and the migrated `path` (under
+    the export base). Resolution, scanning and existence validation all happen
+    against the migrated path — the raw copy is never relied upon.
     """
-    # Cache for external deps (shared across all tasks)
+    # Cache for external deps (shared across all tasks), keyed by migrated path.
     _ext_cache = {}
-    all_task_paths = {t["notebook_path"] for t in tasks}
+    all_task_paths = {t["notebook_path"] for t in tasks}  # already migrated paths
 
-    async def _resolve_dep(path, depth):
-        """Recursively resolve a single notebook's deps."""
-        norm = _normalize_ws_path(path)
-        if norm in _ext_cache:
-            return _ext_cache[norm]
+    async def _resolve_dep(ref_path, depth):
+        """Recursively resolve a single notebook's deps, on the migrated path."""
+        norm = _normalize_ws_path(ref_path)
+        original, migrated = _to_export_paths(norm, base_prefix)
+        if migrated in _ext_cache:
+            return _ext_cache[migrated]
 
         if depth >= MAX_RECURSION_DEPTH:
-            entry = {"path": norm, "location": "external", "exists": None,
+            entry = {"original_path": original, "path": migrated,
+                     "location": "external", "exists": None,
                      "nested_deps": [], "note": "max recursion depth reached"}
-            _ext_cache[norm] = entry
+            _ext_cache[migrated] = entry
             return entry
 
         # Mark in-progress (cycle detection)
-        _ext_cache[norm] = {"path": norm, "location": "external", "exists": None,
-                            "nested_deps": [], "note": "circular dependency"}
+        _ext_cache[migrated] = {"original_path": original, "path": migrated,
+                                "location": "external", "exists": None,
+                                "nested_deps": [], "note": "circular dependency"}
 
-        exists, child_runs = await scan_external_notebook(session, path)
+        # Scan + validate the MIGRATED copy under the export base, not the raw ref.
+        exists, child_runs = await scan_external_notebook(session, migrated)
 
-        # Try name variants if not found: space↔underscore, hyphen→underscore
+        # Try name variants if not found: space↔underscore, hyphen→underscore.
+        # original_path keeps the source form; migrated tracks the real file.
         if not exists:
             variants = set()
-            # space <-> underscore
-            alt = path.replace(" ", "_") if " " in path else path.replace("_", " ")
+            alt = migrated.replace(" ", "_") if " " in migrated else migrated.replace("_", " ")
             variants.add(_normalize_ws_path(alt))
-            # hyphen -> underscore
-            if "-" in path:
-                variants.add(_normalize_ws_path(path.replace("-", "_")))
-            # space->underscore AND hyphen->underscore combined
-            if " " in path or "-" in path:
-                variants.add(_normalize_ws_path(path.replace(" ", "_").replace("-", "_")))
-            variants.discard(norm)  # don't retry the original
+            if "-" in migrated:
+                variants.add(_normalize_ws_path(migrated.replace("-", "_")))
+            if " " in migrated or "-" in migrated:
+                variants.add(_normalize_ws_path(migrated.replace(" ", "_").replace("-", "_")))
+            variants.discard(migrated)
             for alt in variants:
                 alt_exists, alt_runs = await scan_external_notebook(session, alt)
                 if alt_exists:
-                    print(f"    -> Resolved via variant: {norm} -> {alt}")
-                    norm = alt
+                    print(f"    -> Resolved via variant: {migrated} -> {alt}")
+                    migrated = alt
                     exists, child_runs = alt_exists, alt_runs
                     break
 
@@ -231,20 +258,20 @@ async def discover_run_deps_for_tasks(session, tasks):
         seen_children = set()
         if exists and child_runs:
             for child_path in child_runs:
-                child_norm = _normalize_ws_path(child_path)
-                if child_norm in seen_children:
+                c_norm = _normalize_ws_path(child_path)
+                c_original, c_migrated = _to_export_paths(c_norm, base_prefix)
+                if c_migrated in seen_children:
                     continue
-                seen_children.add(child_norm)
-                if child_norm in all_task_paths:
-                    nested.append({"path": child_norm, "location": "task",
-                                   "exists": True, "nested_deps": []})
+                seen_children.add(c_migrated)
+                if c_migrated in all_task_paths:
+                    nested.append({"original_path": c_original, "path": c_migrated,
+                                   "location": "task", "exists": True, "nested_deps": []})
                 else:
-                    child_entry = await _resolve_dep(child_path, depth + 1)
-                    nested.append(child_entry)
+                    nested.append(await _resolve_dep(child_path, depth + 1))
 
-        entry = {"path": norm, "location": "external", "exists": exists,
-                 "nested_deps": nested}
-        _ext_cache[norm] = entry
+        entry = {"original_path": original, "path": migrated,
+                 "location": "external", "exists": exists, "nested_deps": nested}
+        _ext_cache[migrated] = entry
         return entry
 
     run_deps = {}
@@ -253,23 +280,23 @@ async def discover_run_deps_for_tasks(session, tasks):
         print(f"  Scanning %run deps: {task['task_key']} ({os.path.basename(path)})")
         exists, direct_runs = await scan_external_notebook(session, path)
 
-        # Deduplicate %run targets (same notebook referenced multiple times)
+        # Deduplicate %run targets by migrated path
         seen_targets = set()
         unique_runs = []
         for target in direct_runs:
-            norm = _normalize_ws_path(target)
-            if norm not in seen_targets:
-                seen_targets.add(norm)
+            _, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
+            if t_migrated not in seen_targets:
+                seen_targets.add(t_migrated)
                 unique_runs.append(target)
 
         task_deps = []
         for target in unique_runs:
-            target_norm = _normalize_ws_path(target)
-            if target_norm in all_task_paths:
-                task_deps.append({"path": target_norm, "location": "task",
-                                  "exists": True, "nested_deps": []})
+            t_original, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
+            if t_migrated in all_task_paths:
+                task_deps.append({"original_path": t_original, "path": t_migrated,
+                                  "location": "task", "exists": True, "nested_deps": []})
             else:
-                print(f"    External dep: {target_norm}")
+                print(f"    External dep: {t_migrated}")
                 entry = await _resolve_dep(target, 0)
                 task_deps.append(entry)
 
@@ -314,7 +341,7 @@ def build_execution_layers(tasks):
     return layers
 
 
-def build_manifest(job_name, tasks, layers, run_deps, job_data):
+def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix=""):
     """Build manifest compatible with job_migrate.py.
 
     Uses the AIDP workflow's task structure + %run deps.
@@ -323,10 +350,12 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
     for task in tasks:
         key = task["task_key"]
         path = task["notebook_path"]
+        original_path, _ = _to_export_paths(_normalize_ws_path(path), base_prefix)
 
         task_entry = {
             "task_key": key,
             "notebook_path": path,
+            "original_path": original_path,
             "depends_on": task["depends_on"],
             "base_parameters": {p.get("key", p.get("name", "")): p.get("value", "")
                                 for p in (task.get("parameters") or [])
@@ -384,7 +413,18 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data):
     if default_cluster:
         job_entry["default_cluster"] = default_cluster
 
-    return {"jobs": [job_entry]}
+    return {
+        "notes": (
+            "'notebook_path' and run_dep 'path' are migrated AIDP locations under "
+            "the export base — this is what downstream tooling (job_migrate, data "
+            "validation) should consume, and existence is validated there. "
+            "'original_path' is the source Databricks path, kept for traceability. "
+            "The notebooks' internal %run/notebook.run references still use the "
+            "original paths and must be rewritten to the migrated paths during the "
+            "actual code-migration step."
+        ),
+        "jobs": [job_entry],
+    }
 
 
 # ─── Main ───────────────────────────────────────────────────────────
@@ -404,6 +444,10 @@ async def main():
                         help="Output file for manifest (default: stdout)")
     parser.add_argument("--validate-only", action="store_true",
                         help="Only validate notebooks exist and print task graph")
+    parser.add_argument("--target-base", default="/Workspace/ai_dbx_exported",
+                        help="AIDP export base the notebooks were migrated to. Nested "
+                             "deps are re-rooted and validated under <target-base>/notebooks "
+                             "(default: %(default)s)")
     # AIDP environment
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
                         help="AIDP data lake OCID (default: %(default)s)")
@@ -412,6 +456,12 @@ async def main():
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
                         help="OCI config profile (default: %(default)s)")
     args = parser.parse_args()
+
+    # Derive the export base prefix that nested deps are re-rooted under.
+    _tb = args.target_base.rstrip("/")
+    if not _tb.startswith("/Workspace"):
+        _tb = "/Workspace/" + _tb.lstrip("/")
+    base_prefix = _tb + "/notebooks"
 
     # ── Step 1: Fetch job definition from AIDP API ──
     print(f"Fetching job definition: {args.job_key}")
@@ -455,7 +505,7 @@ async def main():
 
     # ── Step 4: Discover %run dependencies ──
     print("\nScanning %run dependencies...")
-    run_deps = await discover_run_deps_for_tasks(session, tasks)
+    run_deps = await discover_run_deps_for_tasks(session, tasks, base_prefix)
 
     await session.close()
 
@@ -494,7 +544,7 @@ async def main():
         return
 
     # ── Step 6: Build and write manifest ──
-    manifest = build_manifest(job_name, tasks, layers, run_deps, job_data)
+    manifest = build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix)
 
     total_tasks = len(manifest["jobs"][0]["tasks"])
     print(f"\nJob: {job_name}")

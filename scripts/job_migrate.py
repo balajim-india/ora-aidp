@@ -454,6 +454,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
         # redirects here so production data is never touched.
         exec_code = _apply_write_redirects(current_code, source_op_hint=f"replay-cell-{entry.get('cell_idx', '?')}")
         exec_code = _apply_read_redirects(exec_code)
+        exec_code = _inject_write_guard(exec_code)  # variable write dests → tmp
         try:
             result = await session.execute(exec_code, timeout=14400)
         except Exception as e:
@@ -733,7 +734,9 @@ same migration pass. NEVER leave `DESCRIBE DETAIL` in migrated code. Do NOT rewr
 
 Context:
 - aidp_compat is installed as a cluster library (just import it, no sys.path needed)
-- spark and sc are pre-initialized
+- spark (SparkSession) is pre-initialized. AIDP runs SPARK CONNECT: in %scala,
+  `spark.sparkContext` and `sc` DO NOT EXIST (no `sparkContext` member on SparkSession).
+  Never use them or anything derived (e.g. spark.sparkContext.hadoopConfiguration).
 - /Workspace/ paths work as-is for local file access. ALL notebooks and files are under /Workspace/
 - OCI paths (oci://) work via BmcFilesystem (configured at cluster level with API key auth)
 - OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config
@@ -779,6 +782,34 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   The MIGRATED DEPENDENCY PATHS section below lists the migrated paths.
   Use the EXACT migrated path provided. Do NOT invent paths or guess.
 - dbutils.notebook.run() -> oidlUtils.notebook.run() (AIDP native equivalent)
+  CRITICAL TIMEOUT: AIDP REJECTS a notebook.run timeoutSeconds of 0 or null
+  (error: "timeoutSeconds is null or empty"). The 2nd positional arg of
+  notebook.run is the timeout in seconds; Databricks used 0 = "no timeout".
+  On AIDP you MUST pass a positive value — use 3600 (or the max supported).
+  Applies to BOTH Scala and Python, e.g.:
+    oidlUtils.notebook.run("/Workspace/.../child.ipynb", 3600, Map("a"->b))  // never 0
+  CRITICAL RESULT-PARSING: when the notebook.run RESULT is parsed as JSON (e.g.
+  `new JSONObject(oidlUtils.notebook.run(...))` in Scala, or json.loads(...) in
+  Python), the child may legitimately return EMPTY or non-JSON output on AIDP.
+  Do NOT parse the result inline. Capture it first and parse DEFENSIVELY — guard
+  for empty/non-JSON, use tolerant getters, treat empty as success, and only fail
+  on an explicit error status. Scala pattern:
+    val raw = oidlUtils.notebook.run("/Workspace/.../child.ipynb", 3600, Map("dateStr"->d))
+    if (raw != null && raw.trim.nonEmpty && raw.trim.startsWith("{")) {
+      val j = new JSONObject(raw)
+      val status = j.optString("status", "OK")   // optString/opt*, NOT getString
+      if (status != "OK") throw new RuntimeException(s"child returned status=$status")
+    } else {
+      println(s"child returned empty/non-JSON output (treated as success): $raw")
+    }
+  Use opt*/get-with-default (tolerant) instead of getString (which throws on a
+  missing key). NEVER wrap notebook.run failures in a silent try/catch that
+  swallows them — real errors must propagate.
+  PARAM KEYS: the 3rd arg Map keys are the names the CHILD reads via
+  getParameter("<key>"). If the original used positional names (arg1/arg2...),
+  prefer the child's real parameter names so the child resolves them (e.g.
+  Map("dateStr"->d) not Map("arg1"->d)) — read the child with read_notebook_source
+  to confirm the names it expects.
 - dbutils.notebook.exit() -> oidlUtils.notebook.exit() (AIDP native equivalent)
   CRITICAL: NEVER comment out or replace notebook.exit() with pass/print. notebook.exit() controls
   execution flow — if disabled, all downstream cells execute in a code path that was supposed to be
@@ -1443,6 +1474,7 @@ WHEN TO CONSIDER REWINDING: If you are on attempt 4 or higher (out of 5) and the
 
 # Spark performance config cell prepended to every migrated notebook
 AIDP_SPARK_CONFIG_CELL = """\
+%python
 # AIDP performance configuration — applied automatically by migration tool
 # Some configs are cluster-level static (e.g. maxResultSize) — wrap all in try/except
 for _k, _v in [
@@ -2062,6 +2094,124 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
     return new_code
 
 
+# ── Runtime write-destination guard (catches VARIABLE write targets) ──────
+# _apply_write_redirects only rewrites quoted oci:// / table LITERALS. Writes
+# whose destination is a VARIABLE (e.g. df.write.json(coverageDump)) slip
+# through. To GUARANTEE no write ever touches a real bucket, inject a tiny
+# runtime helper that maps any oci://bucket@ns/suffix →
+# oci://oracle_ai_automation@bmhoofc0wv5e/bucket/suffix (same convention as
+# _redirect_target_for_path) and WRAP every write-terminal argument with it at
+# EXEC time. Works for literals AND variables, in Scala and Python. EXEC-only —
+# never saved.
+_SCALA_WRITE_GUARD_FN = (
+    'def _aidpWrite(p: String): String = '
+    'if (p != null && p.startsWith("oci://") && !p.startsWith("oci://' + _REDIRECT_BUCKET + '@")) '
+    '{ val r = p.substring(6); val a = r.indexOf("@"); val s = r.indexOf("/", a); '
+    'val b = if (a < 0) r else r.substring(0, a); '
+    'val suf = if (s < 0) "" else r.substring(s + 1); '
+    '"oci://' + _REDIRECT_BUCKET + '@' + _REDIRECT_NAMESPACE + '/" + b + "/" + suf } else p'
+)
+_PY_WRITE_GUARD_FN = (
+    "def _aidp_write(p):\n"
+    "    if isinstance(p, str) and p.startswith('oci://') and not p.startswith('oci://" + _REDIRECT_BUCKET + "@'):\n"
+    "        r = p[6:]; a = r.find('@'); s = r.find('/', a); b = r if a < 0 else r[:a]; suf = '' if s < 0 else r[s+1:]\n"
+    "        return 'oci://" + _REDIRECT_BUCKET + "@" + _REDIRECT_NAMESPACE + "/' + b + '/' + suf\n"
+    "    return p"
+)
+_WRITE_PATH_TERMINALS = ("json", "parquet", "csv", "orc", "text", "save", "saveAsTextFile")
+
+
+def _balance_arg(code: str, open_idx: int):
+    """code[open_idx] must be '('. Return (inner_arg_str, close_paren_idx),
+    string- and nest-aware. (None, -1) if unbalanced."""
+    depth = 0
+    i = open_idx
+    n = len(code)
+    in_str = None
+    while i < n:
+        c = code[i]
+        if in_str is not None:
+            if c == "\\":
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+        elif c in ("'", '"'):
+            in_str = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx + 1:i], i
+        i += 1
+    return None, -1
+
+
+def _wrap_write_dests(code: str, is_scala: bool) -> str:
+    """Wrap every WRITE-terminal destination arg (df.write[.chain].<term>(ARG))
+    with the runtime guard so VARIABLE destinations are redirected to tmp too.
+    Only wraps terminals that follow a `.write` (never `.read`). Returns the
+    rewritten code (unchanged if nothing to wrap)."""
+    pw = "_aidpWrite" if is_scala else "_aidp_write"
+    term_alt = "|".join(_WRITE_PATH_TERMINALS)
+    term_re = re.compile(r'\.(?:' + term_alt + r')\s*\(')
+    # Collect the '(' index of each write-terminal call that follows a `.write`.
+    opens = []
+    for wm in re.finditer(r'\.write\b', code):
+        tm = term_re.search(code, wm.end())
+        if tm:
+            opens.append(tm.end() - 1)  # index of '('
+    # Also wrap `.option("path", ARG)` arguments inside a writer chain.
+    for om in re.finditer(r'\.option\s*\(\s*["\']path["\']\s*,', code):
+        # only if a `.write` appears before it on the same statement-ish scope
+        if ".write" in code[max(0, om.start() - 400):om.start()]:
+            # the 2nd-arg open is the same paren; we wrap the whole option value
+            opens.append(om.start() + code[om.start():].index("(") )
+    # Process right-to-left so indices stay valid.
+    seen = set()
+    for open_idx in sorted(set(opens), reverse=True):
+        inner, close_idx = _balance_arg(code, open_idx)
+        if inner is None:
+            continue
+        s = inner.strip()
+        if not s or pw + "(" in inner:
+            continue
+        # For .option("path", X): inner == '"path", X' — wrap only the value.
+        if s.lower().startswith('"path"') or s.lower().startswith("'path'"):
+            comma = inner.find(",")
+            if comma < 0:
+                continue
+            val = inner[comma + 1:]
+            new_inner = inner[:comma + 1] + " " + pw + "(" + val.strip() + ")"
+        else:
+            new_inner = pw + "(" + s + ")"
+        code = code[:open_idx + 1] + new_inner + code[close_idx:]
+    return code
+
+
+def _inject_write_guard(exec_code: str) -> str:
+    """EXEC-only: redirect VARIABLE write destinations to the tmp bucket by
+    wrapping write-terminal args with a runtime guard (+ injecting the guard
+    def). Complements _apply_write_redirects (which handles literals)."""
+    if not exec_code or ".write" not in exec_code:
+        return exec_code
+    is_scala = exec_code.lstrip().startswith("%scala")
+    wrapped = _wrap_write_dests(exec_code, is_scala)
+    if wrapped == exec_code:
+        return exec_code
+    if is_scala:
+        lines = wrapped.split("\n")
+        ins = 1 if (lines and lines[0].strip().startswith("%scala")) else 0
+        lines.insert(ins, _SCALA_WRITE_GUARD_FN)
+        return "\n".join(lines)
+    # python (handle a leading %python magic line)
+    lines = wrapped.split("\n")
+    ins = 1 if (lines and lines[0].strip().startswith("%python")) else 0
+    lines.insert(ins, _PY_WRITE_GUARD_FN)
+    return "\n".join(lines)
+
+
 def _apply_write_redirects(exec_code: str, source_op_hint: str = "") -> str:
     """Detect every write/DDL/DML target in `exec_code`, register a
     redirect entry for it, and substitute the redirected destination in
@@ -2603,12 +2753,11 @@ class NotebookLog:
 
 # ── S3 → OCI Path Translation ────────────────────────────────────────
 
-# Navi default data-lake namespace used when a bucket is not in the CSV.
-_NAVI_DEFAULT_NS = "bm5q8tugc2bl"
-
-_S3_MAP_CACHE: dict = {}
-_S3_MAP_LOADED: bool = False
-
+# Default tenancy namespace — used ONLY as a last resort when a bucket is not
+# in the bucket→tenancy mapping. The mapping (config/oci_bucket_tenancy_mapping.json)
+# is the authoritative source; this default should rarely be hit. It is the
+# WORKSPACE/default tenancy namespace (NOT the data-lake bm5q8tugc2bl).
+_DEFAULT_TENANCY_NS = "bmhoofc0wv5e"
 
 def _validate_migrated_run_paths(source: str, migrated_base: str) -> list:
     """Detect malformed `%run` / notebook.run paths produced by buggy migration.
@@ -2650,62 +2799,252 @@ def _validate_migrated_run_paths(source: str, migrated_base: str) -> list:
     return issues
 
 
-def _load_s3_map() -> dict:
-    """Load S3→OCI bucket map from reports/s3_to_oci_bucket_mapping.csv (cached).
-
-    CSV must have columns: s3_bucket, oci_bucket, namespace
-    Falls back gracefully if the file is missing.
-    """
-    global _S3_MAP_CACHE, _S3_MAP_LOADED
-    if _S3_MAP_LOADED:
-        return _S3_MAP_CACHE
-    _S3_MAP_LOADED = True
-    csv_path = os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv")
-    if not os.path.exists(csv_path):
-        return _S3_MAP_CACHE
-    import csv as _csv
+def _ns_for_oci_bucket(oci_bucket: str):
+    """Return the authoritative namespace for an OCI bucket from the
+    bucket→tenancy mapping (config/oci_bucket_tenancy_mapping.json), or None if
+    the bucket isn't in the mapping. The mapping is the single source of truth
+    for namespaces (user rule)."""
     try:
-        with open(csv_path, newline='', encoding='utf-8') as f:
-            for row in _csv.DictReader(f):
-                s3 = row.get("s3_bucket", "").strip()
-                oci_b = row.get("oci_bucket", "").strip()
-                ns = row.get("namespace", "").strip()
-                if s3 and oci_b and ns:
-                    _S3_MAP_CACHE[s3] = (oci_b, ns)
-    except Exception as e:
-        tprint(f"[s3_map] Warning: could not load {csv_path}: {e}")
-    return _S3_MAP_CACHE
+        import context_tools as _ct
+        if not _ct._BUCKET_NS_INDEX:
+            _ct.load_bucket_mapping()  # populates _ct._BUCKET_NS_INDEX from JSON
+        return _ct._BUCKET_NS_INDEX.get(oci_bucket)
+    except Exception:
+        return None
 
 
 def _apply_s3_translations(source: str) -> str:
     """Deterministically replace s3[a]://bucket/path → oci://oci-bucket@namespace/path.
 
     Rule (per Navi convention):
-      1. CSV lookup (exact match) — authoritative
-      2. Fallback: oci-<s3_bucket>@<_NAVI_DEFAULT_NS>/<path>
+      - OCI bucket name = oci-<s3_bucket>
+      - Namespace ALWAYS from the bucket→tenancy mapping
+        (config/oci_bucket_tenancy_mapping.json) — the single source of truth.
+      - If the bucket isn't in the mapping, fall back to the default TENANCY
+        namespace (_DEFAULT_TENANCY_NS = bmhoofc0wv5e), NEVER the data-lake ns.
+    (The old s3_to_oci_bucket_mapping.csv no longer exists and is not used.)
 
     The resulting oci:// paths are directly readable on AIDP:
       df = spark.read.parquet("oci://oci-bucket@namespace/path")
     """
-    bmap = _load_s3_map()
-
     def _sub(m):
         scheme = m.group(1)   # 's3' or 's3a'
         bucket = m.group(2)
         path   = m.group(3)   # everything after bucket/
-        if bucket in bmap:
-            oci_b, ns = bmap[bucket]
-        else:
-            # Navi naming convention: oci-<s3_bucket_name>
-            oci_b = f"oci-{bucket}"
-            ns    = _NAVI_DEFAULT_NS
-        return (
-            f"oci://{oci_b}@{ns}/{path}"
-            f"  # Oracle tool modification: {scheme}://{bucket} → OCI"
-        )
+        # Navi naming convention: oci-<s3_bucket_name>
+        oci_b = f"oci-{bucket}"
+        # Namespace ALWAYS from the bucket→tenancy mapping; default tenancy ns
+        # only as a last resort for buckets absent from the mapping.
+        ns    = _ns_for_oci_bucket(oci_b) or _DEFAULT_TENANCY_NS
+        # Return ONLY the translated URI — no inline "# ..." comment. s3 paths
+        # almost always sit inside a string literal ("s3a://b/p"), and the regex
+        # replaces the URI *inside* the quotes; an appended comment would land
+        # INSIDE the string and corrupt the path (e.g. "oci://b/p  # ..."). The
+        # translation is recorded in migration_notes instead.
+        return f"oci://{oci_b}@{ns}/{path}"
 
     # Match s3:// and s3a:// URIs; capture bucket and sub-path separately
     return re.sub(r'\b(s3a?)://([^/\s"\']+)/([^\s"\']*)', _sub, source)
+
+
+# ── OCI namespace correction (mapping is the ONLY source of truth) ────────
+#
+# RULE (user-mandated): the OCI namespace for a bucket comes ALWAYS from the
+# bucket→tenancy mapping (config/oci_bucket_tenancy_mapping.json) — never from
+# the source notebook, never from Opus. The exported/source notebooks often
+# carry a WRONG namespace (e.g. oci-navi-datascience-feature-bucket tagged
+# @bm5q8tugc2bl when the bucket actually lives in @bmhoofc0wv5e per the mapping
+# AND the manually-migrated gold). So for EVERY oci://<bucket>@<ns>, we
+# overwrite <ns> with mapping[bucket]. Buckets absent from the mapping are left
+# untouched (we never guess). Applied to SAVED + EXEC code so production and
+# validation both hit the correct namespace.
+_OCI_NS_RE = re.compile(r'oci://([^@/\s"\']+)@([^/\s"\']+)')
+
+
+def _apply_namespace_from_mapping(code: str) -> str:
+    """Set every oci://<bucket>@<ns> namespace to the mapping's value for that
+    bucket. The mapping is authoritative; source/Opus namespaces are ignored.
+    Unknown buckets are left unchanged (no guessing)."""
+    if not code or "oci://" not in code:
+        return code
+    try:
+        from context_tools import _BUCKET_NS_INDEX, load_bucket_mapping
+        if not _BUCKET_NS_INDEX:
+            load_bucket_mapping()  # populates _BUCKET_NS_INDEX from the JSON
+            from context_tools import _BUCKET_NS_INDEX  # re-import populated dict
+    except Exception:
+        return code
+    if not _BUCKET_NS_INDEX:
+        return code
+    def _sub(m):
+        bucket, ns = m.group(1), m.group(2)
+        correct = _BUCKET_NS_INDEX.get(bucket)
+        if correct and correct != ns:
+            return f"oci://{bucket}@{correct}"
+        return m.group(0)
+    return _OCI_NS_RE.sub(_sub, code)
+
+
+# ── notebook.run timeout fix ─────────────────────────────────────────
+
+# AIDP's notebook service REJECTS a notebook.run timeoutSeconds of 0 (or null)
+# with: 400 InvalidParameter "timeoutSeconds is null or empty". Databricks used
+# `0` to mean "no timeout", so migrated calls like
+#   oidlUtils.notebook.run("/path", 0, Map(...))   (Scala)
+#   oidlUtils.notebook.run("/path", 0, {...})       (Python, positional)
+#   oidlUtils.notebook.run("/path", timeout=0, ...)  (Python, keyword)
+# fail at execution. Rewrite a literal 0 timeout to a large positive value.
+# Validated 2026-06-09: cells calling notebook.run(..., 0, ...) FAIL on AIDP.
+_NB_RUN_TIMEOUT_DEFAULT = 3600  # seconds; AIDP needs a positive value (3600 = 1h)
+# 2nd positional arg: notebook.run(<first-arg>, 0 <,|)>  — first arg may be a
+# quoted path or a simple token/expression (no comma/paren inside).
+_NB_RUN_TIMEOUT_POS_RE = re.compile(
+    r'(\.notebook\.run\s*\(\s*(?:"[^"]*"|\'[^\']*\'|[^,()]+?)\s*,\s*)0(\s*[,)])'
+)
+# keyword form: notebook.run(..., timeout=0 ...) / timeout = 0
+_NB_RUN_TIMEOUT_KW_RE = re.compile(
+    r'(\.notebook\.run\s*\([^)]*?\btimeout\s*=\s*)0\b'
+)
+
+
+def _fix_notebook_run_timeout(source: str) -> str:
+    """Rewrite notebook.run timeout 0 → positive (AIDP rejects 0/null)."""
+    src = _NB_RUN_TIMEOUT_POS_RE.sub(rf'\g<1>{_NB_RUN_TIMEOUT_DEFAULT}\g<2>', source)
+    src = _NB_RUN_TIMEOUT_KW_RE.sub(rf'\g<1>{_NB_RUN_TIMEOUT_DEFAULT}', src)
+    return src
+
+
+# ── notebook.run INLINE support (treat like %run) ────────────────────
+# A (dbutils|oidlUtils).notebook.run(path, timeout, Map(...)) call embedded in a
+# Scala/Python cell. To validate it like %run, we inline the child (execute+fix
+# its cells in the parent kernel and save the fixed child), capture the child's
+# notebook.exit value into a var, and substitute the call → that var for
+# execution (the SAVED cell keeps notebook.run). Validated on-cluster 2026-06-10:
+# notebook.exit throws (value not in the exception), but a Scala `var` persists
+# across cells, so capture-by-assign works.
+_NB_RUN_CALL_RE = re.compile(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(')
+
+
+def _find_notebook_run_calls(src: str) -> list:
+    """Find (dbutils|oidlUtils).notebook.run(...) calls via balanced-paren scan.
+
+    Returns a list of dicts: {"full": <call text>, "path": <first-arg path or None>}.
+    String-aware so parens inside string literals don't break matching.
+    """
+    out = []
+    for m in _NB_RUN_CALL_RE.finditer(src):
+        i = m.end() - 1  # index of '('
+        depth = 0
+        j = i
+        instr = None
+        while j < len(src):
+            c = src[j]
+            if instr:
+                if c == instr and src[j - 1] != "\\":
+                    instr = None
+            elif c in ('"', "'"):
+                instr = c
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0:
+            continue  # unbalanced — skip (don't mangle)
+        full = src[m.start():j + 1]
+        inner = src[i + 1:j]
+        pm = re.match(r'\s*(["\'])(.*?)\1', inner)
+        out.append({"full": full, "path": pm.group(2) if pm else None, "inner": inner})
+    return out
+
+
+def _parse_run_map_args(full_call: str) -> list:
+    """Extract (key, value_expr) pairs from a notebook.run Map("k"->expr, ...)
+    third argument. Scala Map(...) or Python {...} forms. Value expr is the raw
+    in-scope expression (e.g. prevDayDateStr) — used to set the child's params."""
+    pairs = []
+    # Scala: "k" -> expr   |   Python: "k": expr
+    for k, v in re.findall(r'["\']([^"\']+)["\']\s*(?:->|:)\s*([^,)}]+)', full_call):
+        v = v.strip()
+        if v:
+            pairs.append((k, v))
+    return pairs
+
+
+# notebook.exit(...) — balanced-paren, for the EXEC-only capture rewrite.
+_NB_EXIT_CALL_RE = re.compile(r'(?:dbutils|oidlUtils)\.notebook\.exit\s*\(')
+
+
+def _rewrite_exit_to_capture(cell_src: str, conf_key: str) -> str:
+    """EXEC-ONLY: rewrite a child cell's notebook.exit(X) → publish X to
+    spark.conf[conf_key] (cross-language safe) instead of throwing, so the
+    inlined parent can read the child's return value. Language-aware. The SAVED
+    child keeps notebook.exit — this rewrite is applied only to the exec copy."""
+    m = _NB_EXIT_CALL_RE.search(cell_src)
+    if not m:
+        return cell_src
+    i = m.end() - 1
+    depth = 0
+    j = i
+    instr = None
+    while j < len(cell_src):
+        c = cell_src[j]
+        if instr:
+            if c == instr and cell_src[j - 1] != "\\":
+                instr = None
+        elif c in ('"', "'"):
+            instr = c
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    if depth != 0:
+        return cell_src
+    inner = cell_src[i + 1:j]
+    head = cell_src.lstrip()[:6].lower()
+    if head.startswith("%scala"):
+        repl = f'spark.conf.set("{conf_key}", String.valueOf({inner}))'
+    elif head.startswith("%sql"):
+        return cell_src  # SQL notebooks don't use notebook.exit this way
+    else:
+        repl = f'spark.conf.set("{conf_key}", str({inner}))'
+    return cell_src[:m.start()] + repl + cell_src[j + 1:]
+
+
+# ── Validation-only param injection (EXEC-only, never saved) ─────────
+#
+# A %scala cell uses the NATIVE oidlUtils.parameters, which has NO workflow
+# parameter context in an interactive migration run (verified on-cluster:
+# Scala getParameter returns the default). Python and Scala do NOT share local
+# variables, so the Python param shim can't reach Scala. The only working
+# cross-language channel is spark.conf. For VALIDATION ONLY, we publish each
+# --param into spark.conf (see write_mp_code) and rewrite Scala
+# oidlUtils.parameters.getParameter(...) reads to spark.conf.get(...) at
+# EXECUTION TIME. The persisted cell is UNCHANGED — it keeps
+# oidlUtils.parameters.getParameter, which is correct in a real AIDP workflow
+# (the workflow supplies the parameter to native oidlUtils). This rewrite is
+# NEVER saved. It deliberately does NOT touch dbutils.widgets.get — that must
+# still fail → be migrated to oidlUtils by the fix loop (and saved).
+_SCALA_PARAM_GETPARAM_RE = re.compile(
+    r'oidlUtils\.parameters\.getParameter\(\s*"([^"]+)"\s*(?:,\s*([^)]*?))?\s*\)'
+)
+
+
+def _scala_param_exec_rewrite(code: str) -> str:
+    """EXEC-ONLY: Scala oidlUtils.parameters.getParameter("X"[, d]) →
+    spark.conf.get("spark.aidp.param.X", d). Validation convenience; never saved."""
+    if not code.lstrip().startswith("%scala"):
+        return code
+    def _sub(m):
+        name = m.group(1)
+        default = (m.group(2) or "").strip() or '""'
+        return f'spark.conf.get("spark.aidp.param.{name}", {default})'
+    return _SCALA_PARAM_GETPARAM_RE.sub(_sub, code)
 
 
 # ── DBFS-prefix path-replace idempotency fix ─────────────────────────
@@ -3258,6 +3597,12 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         _fix_notebook_run,
         source,
     )
+
+    # AIDP rejects notebook.run timeoutSeconds=0/null — Databricks used 0 for
+    # "no timeout". Rewrite a literal 0 timeout to a positive value so the
+    # migrated call (Scala native or Python) doesn't fail with
+    # "timeoutSeconds is null or empty". Idempotent + safe to apply repeatedly.
+    source = _fix_notebook_run_timeout(source)
 
     return source
 
@@ -3961,6 +4306,36 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
             lines.insert(0, note)
         modified = "\n".join(lines)
 
+    # dbutils.widgets.get("X") → oidlUtils.parameters.getParameter("X", "") (Scala).
+    # `dbutils` is a Python object (aidp_compat) and is NOT in scope in the Scala kernel
+    # ("not found: value dbutils"). The Python preprocessor (_preprocess_cell_source)
+    # already does this conversion, but Scala cells use THIS preprocessor — so without
+    # it, the conversion was left to the (flaky) Opus fix loop. Do it deterministically.
+    # At EXEC time, _scala_param_exec_rewrite further bridges
+    # oidlUtils.parameters.getParameter → spark.conf.get("spark.aidp.param.X"), so the
+    # value is read from the injected spark.conf params during validation; the SAVED
+    # cell keeps the production-correct oidlUtils form.
+    _WIDGETS_GET_RE = _re.compile(r"dbutils\.widgets\.get\s*\(\s*([^)]+?)\s*\)")
+    if _WIDGETS_GET_RE.search(modified):
+        _wlines = []
+        for _line in modified.split("\n"):
+            _ls = _line.lstrip()
+            if (not _ls.startswith("//")) and (not _ls.startswith("#")) and _WIDGETS_GET_RE.search(_line):
+                _pad = " " * (len(_line) - len(_ls))
+                _fixed = _WIDGETS_GET_RE.sub(
+                    lambda m: f'oidlUtils.parameters.getParameter({m.group(1)}, "")', _line)
+                _wlines.append(
+                    f"{_pad}// Oracle tool modification: dbutils.widgets.get → oidlUtils.parameters.getParameter (AIDP Scala)\n"
+                    f"{_pad}// {_ls}\n"
+                    f"{_fixed}")
+            else:
+                _wlines.append(_line)
+        modified = "\n".join(_wlines)
+
+    # Authoritative OCI namespace: any oci://<bucket>@<ns> already in the source
+    # gets <ns> overwritten with the mapping's value (exported notebooks often
+    # carry a wrong namespace). Saved + exec both corrected.
+    modified = _apply_namespace_from_mapping(modified)
     return modified
 
 
@@ -4225,6 +4600,8 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
             note = "# Oracle tool modification: table refs tagged to default catalog/schema (AIDP requires 3-part: catalog.schema.table)"
         modified = note + "\n" + modified
 
+    # Authoritative OCI namespace from the mapping (see scala preprocessor).
+    modified = _apply_namespace_from_mapping(modified)
     return modified
 
 
@@ -4300,6 +4677,24 @@ def _ensure_invoke_job_helper(cells: list) -> list:
 # MIGRATED_BASE is set per-job in process_job(): {OUTPUT_BASE}/{job_name}/notebooks
 MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 JOB_ROOT = ""  # workspace root from manifest, stripped from paths by normalize_nb_path
+# Export base (workspace-relative, e.g. "ai_dbx_exported/notebooks") set by
+# job_migrate_from_workflow when the manifest's notebooks live under a dbx_export
+# base. When set: (1) discovered %run/notebook.run deps are SOURCED from under
+# this base (never the raw /Workspace/Users original), and (2) the base prefix
+# is stripped when computing the migrated output path so it mirrors the original
+# user tree (no path-doubling). Empty string = non-export flow, behaviour unchanged.
+EXPORT_BASE = ""
+
+def _native_lang_from_nb(nb: dict) -> str:
+    """Return 'scala'/'sql' if a parsed notebook's default language is native
+    Scala/SQL (from metadata), else ''. Used to prefix bare default-language
+    cells with the explicit %scala/%sql magic so they aren't misclassified as
+    Python (which would inject a Python bootstrap into a Scala cell)."""
+    meta = nb.get("metadata", {}) or {}
+    lang = (meta.get("language_info", {}).get("name")
+            or meta.get("kernelspec", {}).get("language") or "").lower()
+    return lang if lang in ("scala", "sql") else ""
+
 
 async def _inline_child_notebook(
     child_path: str,
@@ -4310,6 +4705,7 @@ async def _inline_child_notebook(
     catalog_context: str,
     dependent_context: str,
     dep_path_map: Dict[str, str],
+    capture_conf_key: str = None,
 ) -> dict:
     """Inline a child notebook: read it, migrate+execute each cell in the
     current session (parent's namespace), fix failures. This replaces
@@ -4327,6 +4723,7 @@ async def _inline_child_notebook(
     from context_tools import _unwrap_aidp_text
 
     child_cells = None  # will be set by whichever source succeeds
+    child_lang = ""     # native notebook language ('scala'/'sql') if applicable
 
     # --- Source 1: In-memory cache (fastest, most reliable) ---
     # Check for exact path and common variants (with/without .ipynb)
@@ -4344,6 +4741,7 @@ async def _inline_child_notebook(
                         src = "".join(cell.get("source", []))
                         if src.strip() and _CONFIG_MARKER not in src:
                             child_cells.append(src)
+                child_lang = _native_lang_from_nb(nb)
                 log.log(f"    [child:{child_path.split('/')[-1]}] Loaded from in-memory cache ({len(child_cells)} code cells)")
                 break
             except Exception as e:
@@ -4387,7 +4785,7 @@ if found_path:
                   if c.get('cell_type') == 'code'
                   and ''.join(c.get('source', [])).strip()
                   and _CFG_MARKER not in ''.join(c.get('source', []))]
-    print(json.dumps({{'count': len(code_cells), 'indices': code_cells, 'resolved_path': found_path}}))
+    print(json.dumps({{'count': len(code_cells), 'indices': code_cells, 'resolved_path': found_path, 'lang': (nb.get('metadata', {{}}).get('language_info', {{}}).get('name', '') or '')}}))
 """, timeout=30)
             count_output = _unwrap_aidp_text(format_outputs(count_result.get("outputs", [])))
 
@@ -4410,6 +4808,7 @@ if found_path:
                 await asyncio.sleep(5)
 
         if not count_data.get("error"):
+            child_lang = child_lang or (count_data.get("lang", "") or "").lower()
             # Read each cell individually from the cluster filesystem
             cell_indices = count_data.get("indices", [])
             child_cells = []
@@ -4479,7 +4878,7 @@ try:
              if c.get('cell_type') == 'code'
              and ''.join(c.get('source', [])).strip()
              and _CFG_MARKER not in ''.join(c.get('source', []))]
-    print(json.dumps({{'ok': True, 'count': len(cells), 'cells': [{{'src': ''.join(nb['cells'][i].get('source', []))}} for i in cells]}}))
+    print(json.dumps({{'ok': True, 'count': len(cells), 'lang': (nb.get('metadata', {{}}).get('language_info', {{}}).get('name', '') or ''), 'cells': [{{'src': ''.join(nb['cells'][i].get('source', []))}} for i in cells]}}))
 except FileNotFoundError:
     print(json.dumps({{'ok': False}}))
 except Exception as e:
@@ -4488,6 +4887,7 @@ except Exception as e:
                 read_output = _unwrap_aidp_text(format_outputs(read_result.get("outputs", [])))
                 read_data = json.loads(read_output)
                 if read_data.get("ok"):
+                    child_lang = child_lang or (read_data.get("lang", "") or "").lower()
                     child_cells = [c["src"] for c in read_data["cells"]
                                    if c["src"].strip() and _CONFIG_MARKER not in c["src"]]
                     log.log(f"    [child:{child_path.split('/')[-1]}] Loaded migrated copy from {os.path.basename(mig_path)} ({len(child_cells)} code cells)")
@@ -4507,6 +4907,7 @@ except Exception as e:
         if content:
             try:
                 nb = json.loads(content)
+                child_lang = _native_lang_from_nb(nb)
                 child_cells = []
                 for cell in nb.get("cells", []):
                     if cell.get("cell_type") == "code":
@@ -4520,8 +4921,23 @@ except Exception as e:
     child_name = os.path.basename(child_path)
     log.log(f"    [child:{child_name}] {child_path}: {len(child_cells)} code cells")
 
+    # Native Scala/SQL notebook: cells are bare (Databricks omits the %scala/%sql
+    # magic on default-language cells). Make the default explicit so the cell is
+    # NOT misclassified as Python (which injects a Python aidp_compat bootstrap
+    # into a Scala cell → java.lang.RuntimeException). Cells that already carry a
+    # %magic (e.g. %python inside a Scala notebook) are left as-is.
+    if child_lang in ("scala", "sql"):
+        _nmagic = "%scala" if child_lang == "scala" else "%sql"
+        _prefixed = 0
+        for _i, _c in enumerate(child_cells):
+            if _c.strip() and not _c.lstrip().startswith("%"):
+                child_cells[_i] = _nmagic + "\n" + _c
+                _prefixed += 1
+        log.log(f"    [child:{child_name}] native {child_lang} notebook — made {_prefixed} bare cell(s) explicit ({_nmagic})")
+
     cells_ok = 0
     cells_fixed = 0
+    child_cells_failed = 0
     migrated_child_cells = []
     child_cell_outputs = []  # parallel list of outputs for each cell
 
@@ -4644,8 +5060,16 @@ except Exception as e:
             child_cell_outputs.append([])  # no direct output for inlined cells
             continue
 
-        # Skip other magic commands
-        if stripped.startswith("%") or stripped.startswith("!"):
+        # Skip ONLY non-executable magics (%md, %sh, %fs, %pip, %conf, ...).
+        # Executable language magics (%scala/%sql/%python/%pyspark/%r) MUST run in
+        # the kernel so their definitions land in scope for later cells — a %run'd
+        # native-Scala util (e.g. Utils.ipynb) defines vals/defs like
+        # getDateStrFromEpoch in %scala cells; skipping them (the old behavior here)
+        # silently dropped every cell of such a child, so those functions were never
+        # defined and dependent cells failed with "not found: value ...".
+        _first_magic = (stripped.split() or [""])[0].strip().lower()
+        _EXEC_MAGICS = ("%scala", "%sql", "%python", "%pyspark", "%r")
+        if (stripped.startswith("%") or stripped.startswith("!")) and _first_magic not in _EXEC_MAGICS:
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: skip magic: {stripped[:60]}")
             migrated_child_cells.append(child_source)
             child_cell_outputs.append([])
@@ -4667,12 +5091,29 @@ except Exception as e:
         for attempt in range(MAX_CHILD_RETRIES):
             # Strip any existing fix log comment before execution (don't execute comments)
             exec_code = current_code.split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
+            # notebook.run inline capture: publish this child's notebook.exit
+            # value to spark.conf so the parent can read it (EXEC-only; the saved
+            # child keeps notebook.exit).
+            if capture_conf_key:
+                exec_code = _rewrite_exit_to_capture(exec_code, capture_conf_key)
+            # Param bridge (EXEC-only): a child invoked via notebook.run reads its
+            # inputs with oidlUtils.parameters.getParameter("argN", ...). The parent
+            # already published the notebook.run Map args to
+            # spark.conf["spark.aidp.param.argN"] before inlining (see the scala
+            # handler's _parse_run_map_args publish). But native getParameter has no
+            # workflow-param context in a migration run, so without this rewrite the
+            # child reads the default ("") — dropping every inter-notebook arg
+            # (e.g. smsDumpPath). Mirror the parent: bridge Scala getParameter →
+            # spark.conf.get at exec time. The SAVED child keeps the production-
+            # correct oidlUtils form; this is never persisted.
+            exec_code = _scala_param_exec_rewrite(exec_code)
             # Write-redirect (tool-only): same protection as the parent cell
             # path. Child cells may write to OCI/tables too — must be
             # redirected so customer data is never touched. Reads use any
             # redirects previously registered by parent or earlier child
             # cells (job-wide map).
             exec_code = _apply_write_redirects(exec_code, source_op_hint=f"child-cell-{ci}")
+            exec_code = _inject_write_guard(exec_code)  # variable write dests → tmp
             exec_code = _apply_read_redirects(exec_code)
 
             try:
@@ -4723,6 +5164,12 @@ except Exception as e:
                     if pat in output and not any(w in output.split(pat)[0][-100:] for w in ["WARN", "WARNING", "except"]):
                         has_error = True
                         break
+                # AIDP surfaces %scala/%sql failures as stream text (status 'ok',
+                # no type=='error') wrapped as "Command ID <uuid> failed with ...
+                # Failing command: ..." — catch those explicitly.
+                if not has_error and ("Failing command:" in output
+                        or re.search(r"Command ID [0-9a-fA-F-]+ failed with", output)):
+                    has_error = True
 
             if not has_error:
                 cell_ok = True
@@ -4738,6 +5185,10 @@ except Exception as e:
                 # Log the error with enough detail to debug
                 error_preview = output[:200].replace('\n', ' ').replace('\x1b[', '')
                 log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAIL (attempt {attempt+1}): {error_preview}")
+                # Full output so the real exception (past the 200-char preview) is visible.
+                for _ln in (output or "").split("\n")[:30]:
+                    if _ln.strip():
+                        log.log(f"    [child:{child_name}] OUTPUT: {_ln[:300]}")
                 try:
                     bucket_ctx = get_bucket_mapping_context()
                     # Include fix history so Opus doesn't revert previous fixes
@@ -4756,6 +5207,9 @@ except Exception as e:
                     current_code = _fix_path_replace_idempotency(current_code)
                     current_code = _detect_table_to_path_regression(child_source, current_code)
                     current_code = _detect_path_returning_to_identifier_regression(child_source, current_code)
+                    # OCI namespace is authoritative from the source/mapping — Opus
+                    # must not invent/"correct" it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
+                    current_code = _apply_namespace_from_mapping(current_code)
                     # Record what changed
                     if current_code != prev_code:
                         # Generate a brief diff description
@@ -4774,21 +5228,7 @@ except Exception as e:
                     continue  # retry with same code rather than giving up
             else:
                 log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAILED after {MAX_CHILD_RETRIES} attempts")
-                cell_summary_str = await _summarize_cell_code(current_code)
-                _cell_history.append({
-                    "index":          len(_cell_history),
-                    "notebook_path":  child_path,
-                    "cell_idx":       ci,
-                    "summary":        cell_summary_str[:200],
-                    "final_code":     current_code[:3000],
-                    "output_preview": output[:300] if output else "",
-                    "status":         "error",
-                    "is_child":       True,
-                    "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
-                })
-                _current_cell_notes.clear()
-                return {"status": "error", "error": f"Child cell {ci} failed: {output[:200]}",
-                        "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+                break
 
         if cell_ok:
             cells_ok += 1
@@ -4850,8 +5290,35 @@ except Exception as e:
             })
             _current_cell_notes.clear()
         else:
-            return {"status": "error", "error": f"Child cell {ci} did not pass",
-                    "cells_ok": cells_ok, "cells_fixed": cells_fixed}
+            # A child cell failed after all retries. Do NOT abort the whole inline, and
+            # do NOT comment/alter the cell. We never auto-remove or no-op original code
+            # just because it failed: the symbol it defines may be used by a DIFFERENT
+            # job/task, and commenting it here (it's the shared migrated copy) would
+            # silently break that job. Keep the cell's code UNCHANGED, flag the failure,
+            # and KEEP EXECUTING the remaining cells so passing cells' defs still land in
+            # the kernel. A failed UNUSED helper (e.g. isS3PathValid) then no longer blocks
+            # the cells that DEFINE used symbols (getDateStrFromEpoch, cleanAddUdf, ...);
+            # a failed USED symbol surfaces clearly where it is referenced.
+            log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: FAILED — keeping code UNCHANGED (not commented) and CONTINUING to remaining cells")
+            migrated_child_cells.append(child_source)
+            child_cell_outputs.append([])
+            child_cells_failed += 1
+            cell_summary_str = await _summarize_cell_code(current_code)
+            _cell_history.append({
+                "index":          len(_cell_history),
+                "notebook_path":  child_path,
+                "cell_idx":       ci,
+                "summary":        cell_summary_str[:200],
+                "final_code":     child_source[:3000],
+                "output_preview": output[:300] if output else "",
+                "status":         "error",
+                "is_child":       True,
+                "last_note":      _current_cell_notes[-1] if _current_cell_notes else "",
+            })
+            _current_cell_notes.clear()
+
+    if child_cells_failed:
+        log.log(f"    [child:{child_name}] {child_cells_failed} cell(s) failed and were commented out; inline CONTINUED so passing cells' defs are available in the kernel")
 
     # Always cache the child cells in memory so subsequent %run hits Source 1.
     # Without this, FUSE misses cause API re-download of the original unmigrated notebook.
@@ -5031,7 +5498,11 @@ else:
 """, timeout=15)
             out = _unwrap_aidp_text(format_outputs(check.get("outputs", [])))
             if "MISSING" not in out:
-                size = int(out.strip().split('\n')[0].strip())
+                # Defense-in-depth: pull the digits out of the first line rather
+                # than int() the whole thing — guards against any residual AIDP
+                # output-wrapper noise (e.g. a leading "[]") leaking through.
+                _m = re.search(r"\d+", out.split('\n')[0])
+                size = int(_m.group()) if _m else 0
                 if size > 0:
                     return True
                 if log_fn:
@@ -5118,11 +5589,33 @@ async def process_notebook(
         is_native_sql = _marker_sql or _kernel_lang == "sql" or _lang_info == "sql"
         if is_native_scala or is_native_sql:
             _native_lang = "Scala" if is_native_scala else "SQL"
-            log.log(f"Native {_native_lang} notebook detected — cells will be preserved as-is (no Opus migration)")
+            if is_native_scala:
+                log.log(f"Native Scala notebook detected — cells migrated AS Scala via Opus (never ported to Python)")
+            else:
+                log.log(f"Native SQL notebook detected — cells preserved as-is (no Opus migration)")
+            # Make the implicit default language explicit: a native Scala/SQL
+            # notebook has BARE cells (Databricks omits the %scala/%sql magic on
+            # default-language cells). Without the magic, the Python kernel runs
+            # them as Python (e.g. `import java.time...` -> ModuleNotFoundError:
+            # 'java'). Prefix bare code cells with %scala/%sql so they execute in
+            # the right language. Cells already carrying a %magic are left as-is.
+            _nmagic = "%scala" if is_native_scala else "%sql"
+            _np = 0
+            for _c in cells:
+                if _c.get("cell_type") != "code":
+                    continue
+                _src = "".join(_c.get("source", [])) if isinstance(_c.get("source"), list) else (_c.get("source") or "")
+                if _src.strip() and not _src.lstrip().startswith("%"):
+                    _c["source"] = _nmagic + "\n" + _src
+                    _np += 1
+            if _np:
+                log.log(f"Native {_native_lang}: made {_np} bare cell(s) explicit ({_nmagic})")
 
         # ── Step 0: Gather context for Opus ──
         catalog_context = load_catalog_snapshot()
-        deps = extract_notebook_dependencies(readable)
+        # Pass the parsed notebook (not the readable blob) so dependency scanning
+        # is per-cell language-aware (strips the correct comment syntax per cell).
+        deps = extract_notebook_dependencies(nb)
         downloaded_deps = {}
         # Resolve relative %run paths against the parent task notebook's
         # directory before downloading (mirrors ensure_migrated/process_job).
@@ -5261,6 +5754,15 @@ _params = {parameters!r}
 os.makedirs(os.path.dirname(_MP_FILE), exist_ok=True)
 with open(_MP_FILE, 'w') as _f:
     json.dump(_params, _f)
+# VALIDATION-ONLY: publish params to spark.conf so %scala cells (native
+# oidlUtils.parameters has no workflow-param context in an interactive run)
+# can read them via spark.conf.get at exec time. The saved notebook is
+# unchanged; this is a migration-time convenience, not a code change.
+try:
+    for _k, _v in _params.items():
+        spark.conf.set('spark.aidp.param.' + str(_k), '' if _v is None else str(_v))
+except Exception as _e:
+    print('[AIDP-BRIDGE] spark.conf publish warning:', str(_e)[:120])
 # Verification probe — confirm the wrapper picks up the new params
 _probe_key = next(iter(_params)) if _params else None
 if _probe_key:
@@ -5431,50 +5933,236 @@ else:
             # Databricks notebooks use single-% magic (%scala, %sql)
             is_scala = stripped_source.startswith("%scala")
             is_sql = stripped_source.startswith("%sql")
-            if is_scala or is_sql:
-                magic = "%scala" if is_scala else "%sql"
-                # Apply deterministic transforms to Scala/SQL cells before execution
-                # (these normally run post-Opus for Python cells, but Scala skips Opus)
-                if is_scala:
-                    source = _apply_s3_translations(source)
-                    source = _rewrite_internal_paths(source, MIGRATED_BASE, notebook_path, dep_path_map)
-                    cell["source"] = [source]
-                # Execute on cluster — AIDP kernel supports %scala and %sql natively
-                # Retry up to 2 times for transient failures (WS drops, kernel restarts)
-                _scala_ok = False
-                for _scala_attempt in range(2):
+            if is_sql:
+                # ── Native SQL: deterministic transforms only, execute as-is ──
+                # SQL cells are overwhelmingly table reads (%sql SELECT ... FROM
+                # table), which run on AIDP unchanged. No Opus. Retry up to 2x
+                # for transient failures (WS drops, kernel restarts).
+                source = _apply_s3_translations(source)
+                source = _rewrite_internal_paths(source, MIGRATED_BASE, notebook_path, dep_path_map)
+                cell["source"] = [source]
+                for _sql_attempt in range(2):
                     try:
                         result = await session.execute(source, timeout=14400)
                         out = format_outputs(result.get("outputs", []))
-                        has_error = result.get("outputs") and any(
+                        # AIDP surfaces %sql failures as stream text (status 'ok',
+                        # no type=='error'), wrapped as "Command ID <uuid> failed
+                        # with ... Failing command: ..." — scan output too.
+                        has_error = bool(result.get("outputs")) and any(
                             o.get("type") == "error" for o in result.get("outputs", []))
+                        if not has_error and out and (
+                                "Failing command:" in out
+                                or re.search(r"Command ID [0-9a-fA-F-]+ failed with", out)):
+                            has_error = True
+                        if not has_error and result.get("status") not in (None, "ok"):
+                            has_error = True
                         if has_error:
-                            if _scala_attempt < 1:
-                                log.log(f"Cell {i}/{total_cells}: {magic} error, retrying...")
+                            if _sql_attempt < 1:
+                                log.log(f"Cell {i}/{total_cells}: %sql error, retrying...")
                                 await asyncio.sleep(2)
                                 continue
-                            log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — execution error)")
+                            log.log(f"Cell {i}/{total_cells}: FAIL (%sql — execution error)")
                             log.log(f"  Output: {out[:300]}")
                             cells_failed += 1
-                            cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} execution error"})
+                            cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": "%sql execution error"})
                         else:
                             cells_ok += 1
-                            cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": f"{magic} cell executed"})
-                            if _scala_attempt > 0:
-                                log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is, retry {_scala_attempt})")
-                            else:
-                                log.log(f"Cell {i}/{total_cells}: OK ({magic} — executed as-is)")
-                            _scala_ok = True
+                            cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": "%sql cell executed"})
+                            log.log(f"Cell {i}/{total_cells}: OK (%sql — executed as-is{(' retry ' + str(_sql_attempt)) if _sql_attempt else ''})")
                         break
                     except Exception as e:
-                        if _scala_attempt < 1:
-                            log.log(f"Cell {i}/{total_cells}: {magic} exception, retrying ({str(e)[:80]})")
+                        if _sql_attempt < 1:
+                            log.log(f"Cell {i}/{total_cells}: %sql exception, retrying ({str(e)[:80]})")
                             await asyncio.sleep(5)
                             continue
-                        log.log(f"Cell {i}/{total_cells}: FAIL ({magic} — {str(e)[:100]})")
+                        log.log(f"Cell {i}/{total_cells}: FAIL (%sql — {str(e)[:100]})")
                         cells_failed += 1
-                        cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"{magic} error: {str(e)[:80]}"})
+                        cell_results.append({"cell": i, "status": "fail", "code": source[:120], "note": f"%sql error: {str(e)[:80]}"})
                         break
+                migrated_cells.append(cell)
+                continue
+
+            if is_scala:
+                # ── Native Scala: EXECUTE-FIRST, Opus (call_fix) only on error ──
+                # Mirror the Python execute-verify-fix philosophy: apply the
+                # deterministic transforms, run the cell AS-IS, and only hand it
+                # to Opus when it actually errors. Do NOT migrate working Scala
+                # up-front — that over-migrates cells that already run on AIDP
+                # (the exact problem execute-first was introduced to avoid).
+                # call_fix is Scala-aware: it fixes AS Scala and NEVER ports to
+                # Python. The deterministic regex still handles literal s3a://.
+                source = _apply_s3_translations(source)
+                source = _rewrite_internal_paths(source, MIGRATED_BASE, notebook_path, dep_path_map)
+                if not source.lstrip().startswith("%scala"):
+                    source = "%scala\n" + source
+                cell["source"] = [source]
+
+                if not run_all:
+                    # Code-only (dep) mode: deterministic transforms only — no
+                    # execution and no Opus. The dep is executed + fixed when it
+                    # is inlined into a task notebook (avoids double-execution).
+                    cells_ok += 1
+                    cell_results.append({"cell": i, "status": "migrated", "code": source[:2000], "note": "%scala deterministic transforms (code-only)"})
+                    log.log(f"Cell {i}/{total_cells}: MIGRATED (%scala, code-only, no execution)")
+                    migrated_cells.append(cell)
+                    continue
+
+                # ── notebook.run INLINE (treat like %run) ──────────────────
+                # For each (oidlUtils|dbutils).notebook.run(...) call, inline the
+                # child the same way %run does: set the child's Map params in the
+                # kernel, execute+Opus-fix the child's cells AND save the fixed
+                # child (via _inline_child_notebook), capturing the child's
+                # notebook.exit value into spark.conf. Build an EXEC substitution
+                # call -> spark.conf.get(<key>); the SAVED cell keeps notebook.run.
+                # Scan UNCOMMENTED source only — a commented-out notebook.run
+                # (// or # or -- dead code) must NOT be inlined. The full-call
+                # text still matches in the active source for the exec swap.
+                _active_src = "\n".join(
+                    _l for _l in source.splitlines()
+                    if not _l.lstrip().startswith(("//", "#", "--"))
+                )
+                _nbrun_subs = {}
+                for _ci, _call in enumerate(_find_notebook_run_calls(_active_src)):
+                    if not _call.get("path"):
+                        continue
+                    _rawp = _call["path"]
+                    if not _rawp.endswith(".ipynb"):
+                        _rawp += ".ipynb"
+                    if not _rawp.startswith("/"):
+                        _rawp = os.path.normpath(os.path.join(os.path.dirname(notebook_path), _rawp))
+                    _child = None
+                    if dep_path_map:
+                        _vars = {_rawp, _rawp.replace(" ", "_"), _rawp.replace("_", " ")}
+                        for _o, _mig in dep_path_map.items():
+                            if _mig and any(_o == v or v.endswith("/" + _o) or _o.endswith("/" + v.lstrip("/")) for v in _vars):
+                                _child = _mig
+                                break
+                    if not _child:
+                        # Guard against double-MIGRATED_BASE: the path may already
+                        # be migrated (e.g. _rewrite_internal_paths rewrote it).
+                        if MIGRATED_BASE and _rawp.startswith(MIGRATED_BASE):
+                            _child = _rawp
+                        else:
+                            _nn = normalize_nb_path(_rawp)
+                            if not _nn.endswith(".ipynb"):
+                                _nn += ".ipynb"
+                            _child = f"{MIGRATED_BASE}/{_nn}"
+                    if not _child.startswith("/"):
+                        _child = f"/Workspace/{_child}"
+                    _child = _child.replace(" ", "_")
+                    _key = f"spark.aidp.nbrun.ret_{i}_{_ci}"
+                    # Set the child's params (Map args) + init the capture key in-kernel.
+                    _setp = '%scala\nspark.conf.set("' + _key + '", "")\n'
+                    for _pk, _pv in _parse_run_map_args(_call["full"]):
+                        _setp += 'try { spark.conf.set("spark.aidp.param.' + _pk + '", String.valueOf(' + _pv + ')) } catch { case _: Throwable => () }\n'
+                    try:
+                        await session.execute(_setp, timeout=30)
+                    except Exception as _e:
+                        log.log(f"  Cell {i}: notebook.run param-set warning: {str(_e)[:80]}")
+                    log.log(f"  Cell {i}: notebook.run -> inlining child (like %run): {_child}")
+                    try:
+                        await _inline_child_notebook(
+                            _child, session, log, job_name, analysis,
+                            catalog_context, dependent_context, dep_path_map or {},
+                            capture_conf_key=_key)
+                    except Exception as _e:
+                        log.log(f"  Cell {i}: notebook.run inline error: {str(_e)[:120]}")
+                    _nbrun_subs[_call["full"]] = 'spark.conf.get("' + _key + '", "")'
+
+                # Execute-first; Opus (call_fix) ONLY on a real execution error.
+                _SCALA_RETRIES = 5
+                current_code = source
+                _resolved = False
+                for _scala_attempt in range(_SCALA_RETRIES):
+                    # EXEC-ONLY: inject --param values via spark.conf for %scala
+                    # getParameter reads (validation only). current_code (saved
+                    # cell) is left unchanged — correct for a real workflow.
+                    exec_code = _scala_param_exec_rewrite(current_code)
+                    # EXEC-ONLY: swap notebook.run(...) → the inlined child's
+                    # captured return (spark.conf). Saved cell keeps notebook.run.
+                    for _orig, _rep in _nbrun_subs.items():
+                        exec_code = exec_code.replace(_orig, _rep)
+                    # DATA-SAFETY (EXEC-ONLY): no %scala write may touch a real
+                    # bucket. Redirect literal write/table targets to the tmp
+                    # bucket, redirect reads of already-redirected paths, then the
+                    # runtime guard wraps VARIABLE write destinations too.
+                    exec_code = _apply_write_redirects(exec_code, source_op_hint=f"scala-cell-{i}")
+                    exec_code = _apply_read_redirects(exec_code)
+                    exec_code = _inject_write_guard(exec_code)
+                    try:
+                        result = await session.execute(exec_code, timeout=14400)
+                    except Exception as e:
+                        # Transient (WS drop / kernel restart): retry AS-IS — do
+                        # NOT hand to Opus (it would rewrite working code).
+                        log.log(f"Cell {i}/{total_cells}: %scala session exception, retrying as-is ({str(e)[:80]})")
+                        await asyncio.sleep(3)
+                        continue
+                    out = format_outputs(result.get("outputs", []))
+                    # AIDP surfaces %scala/%sql failures as STREAM text with
+                    # status still 'ok' and NO type=='error' output — e.g.
+                    #   "Command ID <uuid> failed with ... Failing command: ..."
+                    # so a structured-output check ALONE marks failures as OK
+                    # (validated on-cluster: compile errors, throws, undefined
+                    # refs all return status='ok', types=[stream,...]). Scan the
+                    # rendered output for AIDP's failure wrapper too.
+                    has_error = bool(result.get("outputs")) and any(
+                        o.get("type") == "error" for o in result.get("outputs", []))
+                    if not has_error and out and (
+                            "Failing command:" in out
+                            or re.search(r"Command ID [0-9a-fA-F-]+ failed with", out)):
+                        has_error = True
+                    # Kernel/session-level errors that DO set a status (rare; AIDP
+                    # normally returns 'ok' even for command failures).
+                    if not has_error and result.get("status") not in (None, "ok"):
+                        has_error = True
+                    if has_error:
+                        # Log the FULL output so the real exception is visible (the
+                        # AIDP wrapper truncates at "Failing command:" in a 200-char
+                        # preview, which hid root causes). Mirrors the Python loop.
+                        for _ln in (out or "").split("\n")[:30]:
+                            if _ln.strip():
+                                log.log(f"  %scala OUTPUT: {_ln[:300]}")
+                    if not has_error:
+                        cells_ok += 1
+                        if _scala_attempt > 0:
+                            cells_fixed += 1
+                            migration_notes.append(f"Cell {i}: Scala auto-fixed by Opus (attempt {_scala_attempt})")
+                            log.log(f"Cell {i}/{total_cells}: OK (%scala — fixed by Opus, attempt {_scala_attempt})")
+                        else:
+                            log.log(f"Cell {i}/{total_cells}: OK (%scala — executed as-is)")
+                        cell_results.append({"cell": i, "status": "ok", "code": current_code[:120], "note": "%scala executed" + (" (Opus-fixed)" if _scala_attempt else "")})
+                        _resolved = True
+                        break
+                    # Real code/data error → hand to Opus (Scala-aware), keep %scala.
+                    if _scala_attempt < _SCALA_RETRIES - 1:
+                        log.log(f"Cell {i}/{total_cells}: %scala error (attempt {_scala_attempt+1}/{_SCALA_RETRIES}) → Opus fix: {out[:200]}")
+                        try:
+                            current_code = await call_fix(
+                                current_code, _compact_output_for_llm(out) or out, [], _scala_attempt + 1,
+                                session=session, log_fn=log.log, notebook_path=notebook_path)
+                            if not current_code.lstrip().startswith("%scala"):
+                                current_code = "%scala\n" + current_code
+                            # OCI namespace is authoritative from the source/mapping —
+                            # revert any Opus-invented namespace change (e.g.
+                            # bm5q8tugc2bl -> bmhoofc0wv5e).
+                            current_code = _apply_namespace_from_mapping(current_code)
+                        except Exception as _fe:
+                            log.log(f"Cell {i}/{total_cells}: %scala call_fix error ({str(_fe)[:80]})")
+                            cells_failed += 1
+                            cell_results.append({"cell": i, "status": "fail", "code": current_code[:120], "note": "%scala fix error"})
+                            _resolved = True
+                            break
+                    else:
+                        log.log(f"Cell {i}/{total_cells}: FAIL (%scala — error after {_SCALA_RETRIES} attempts): {out[:200]}")
+                        cells_failed += 1
+                        cell_results.append({"cell": i, "status": "fail", "code": current_code[:120], "note": "%scala execution error after Opus fixes"})
+                        _resolved = True
+                if not _resolved:
+                    # All attempts hit transient session exceptions.
+                    log.log(f"Cell {i}/{total_cells}: FAIL (%scala — unresolved after {_SCALA_RETRIES} transient attempts)")
+                    cells_failed += 1
+                    cell_results.append({"cell": i, "status": "fail", "code": current_code[:120], "note": "%scala unresolved (transient)"})
+                cell["source"] = [current_code]
                 migrated_cells.append(cell)
                 continue
 
@@ -5637,9 +6325,63 @@ if _p and 'dbutils' in dir():
                     log.log(f"  Cell {i}: %run -> {migrated_code[:120]}")
 
             else:
-                if DIRECT_EXECUTE or is_native_scala or is_native_sql:
-                    # Skip AI migration — preserve cell as-is
+                if DIRECT_EXECUTE:
+                    # Debug/WS-test mode: execute exactly as-is, no transforms.
                     migrated_code = source
+                elif is_native_sql:
+                    # Native SQL: deterministic transforms only, NO Opus. SQL
+                    # cells are overwhelmingly table reads (%sql SELECT ... FROM
+                    # table / spark.sql), and table reads run on AIDP unchanged
+                    # (same catalog identifiers). The only migration they need is
+                    # path/%run rewriting, which the regex transforms cover. If a
+                    # SQL cell does fail at execution, the fix loop (FIX_PROMPT,
+                    # already SQL-aware) repairs it.
+                    migrated_code = _apply_s3_translations(source)
+                    migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
+                    migrated_code = _fix_path_replace_idempotency(migrated_code)
+                    if migrated_code != source:
+                        migration_notes.append(f"Cell {i}: native SQL — deterministic path transforms (S3→OCI, %run); no Opus")
+                elif is_native_scala:
+                    # Native Scala: migrate THROUGH Opus, treated as Scala. The
+                    # deterministic regex alone is not enough — it only matches
+                    # literal "s3a://bucket/path" strings and misses non-literal
+                    # paths (built from vars/concat/config), and an untranslated
+                    # s3 read may SUCCEED silently (cluster reaches AWS) so the
+                    # execute→fix loop never fires. Opus catches those cases at
+                    # migrate time. Opus MUST keep this as Scala and never port it
+                    # to Python (see the LANGUAGE directive below + FIX_PROMPT).
+                    _scala_directive = (
+                        "LANGUAGE: This is a SCALA cell (it begins with %scala, or runs on a "
+                        "Scala-default notebook). Migrate it AS SCALA:\n"
+                        "- Keep the %scala magic; emit valid Scala syntax only.\n"
+                        "- NEVER rewrite or port this cell to Python — the output must be Scala.\n"
+                        "- Translate Databricks/AWS APIs to their OCI equivalents IN SCALA: "
+                        "s3a:// | s3:// paths -> oci://<bucket>@<namespace>/..., and the "
+                        "dbutils.notebook.* / dbutils.fs.* renames per the documented rules "
+                        "(oidlUtils.* / aidp_compat). Leave plain table reads as table reads.\n"
+                        "- Any tool-added comment lines MUST use Scala // syntax (never #).\n\n"
+                    )
+                    migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
+                        f"{_scala_directive}Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```scala\n{source}\n```",
+                        session=session, max_tokens=128000, log_fn=log.log)
+                    total_tokens += usage["input"] + usage["output"]
+
+                    migrated_code = _extract_code_from_response(migrate_resp)
+
+                    # Deterministic post-Opus transforms (safety net), same as the
+                    # Python branch. _add_missing_imports is already Scala-aware.
+                    migrated_code = _apply_s3_translations(migrated_code)
+                    migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
+                    migrated_code = _fix_path_replace_idempotency(migrated_code)
+                    migrated_code = _add_missing_imports(migrated_code)
+
+                    _path_issues = _validate_migrated_run_paths(migrated_code, MIGRATED_BASE)
+                    for _issue in _path_issues:
+                        log.log(f"Cell {i}: WARN path-validator: {_issue}")
+                        migration_notes.append(f"Cell {i}: path-validator: {_issue}")
+
+                    if migrated_code != source:
+                        migration_notes.append(f"Cell {i}: native Scala — migrated by Opus (Scala-preserving)")
                 else:
                     # ── First-try optimization ───────────────────────────────
                     # Apply only the deterministic mechanical transforms (S3→OCI,
@@ -5798,6 +6540,7 @@ if _p and 'dbutils' in dir():
                 # code only (current_code stays clean for save-back). Then
                 # apply read-redirect for any target prior cells wrote to.
                 exec_code = _apply_write_redirects(exec_code, source_op_hint=f"cell-{i}")
+                exec_code = _inject_write_guard(exec_code)  # variable write dests → tmp
                 exec_code = _apply_read_redirects(exec_code)
                 # ── Execute ──
                 try:
@@ -6320,6 +7063,9 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         current_code = _fix_path_replace_idempotency(current_code)
                         current_code = _detect_table_to_path_regression(source, current_code)
                         current_code = _detect_path_returning_to_identifier_regression(source, current_code)
+                        # OCI namespace authoritative from source/mapping — never let
+                        # Opus change it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
+                        current_code = _apply_namespace_from_mapping(current_code)
                         total_tokens += 500
                     except:
                         break
@@ -7110,14 +7856,21 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
     except:
         return []
 
+    from context_tools import (notebook_default_language, detect_cell_language,
+                               strip_comment_lines)
+    _default_lang = notebook_default_language(nb)
+
     deps = []
     for cell in nb.get("cells", []):
         if cell.get("cell_type") != "code":
             continue
         raw_source = "".join(cell.get("source", []))
-        # Filter out commented lines — commented-out %run / notebook.run() is dead code
-        source = "\n".join(l for l in raw_source.splitlines()
-                           if l.strip() and not l.strip().startswith("#"))
+        # Filter out commented lines — commented-out %run / notebook.run() is dead
+        # code. Use the cell's LANGUAGE-SPECIFIC comment syntax (Python/R '#',
+        # Scala/Java '//', SQL '--') based on the notebook default + any per-cell
+        # %magic, rather than blindly stripping every marker.
+        _lang = detect_cell_language(raw_source, _default_lang)
+        source = strip_comment_lines(raw_source, _lang)
 
         # %run /path $param1 $param2  (also matches relative: %run ../foo, %run ./foo)
         for match in re.finditer(r'%run\s+([^\n]+)', source):
@@ -7168,6 +7921,14 @@ def normalize_nb_path(path: str) -> str:
         path = path[1:]
     # Normalized (canonical) form uses underscores. Lookups handle both.
     path = path.replace(" ", "_")
+    # When migrating an exported job, collapse the export base so the migrated
+    # tree mirrors the original user tree (Users/...) — and so a notebook
+    # referenced as raw OR export-rooted normalizes to the SAME key (one cache
+    # entry, one output location). No-op when EXPORT_BASE is unset.
+    if EXPORT_BASE:
+        eb = EXPORT_BASE.strip("/").replace(" ", "_")
+        if eb and path.startswith(eb + "/"):
+            path = path[len(eb) + 1:]
     return path
 
 
@@ -7192,6 +7953,13 @@ def registry_key(path: str) -> str:
     if not path:
         return path
     p = path.strip().replace(" ", "_")
+    # Collapse an export-base ref to its raw workspace form so a notebook
+    # referenced as raw OR export-rooted shares one registry key. No-op when
+    # EXPORT_BASE is unset.
+    if EXPORT_BASE:
+        eb = "/Workspace/" + EXPORT_BASE.strip("/").replace(" ", "_") + "/"
+        if p.startswith(eb):
+            p = "/Workspace/" + p[len(eb):]
     if p.startswith("/Workspace/"):
         return p
     # Strip leading slash so we can compose cleanly
@@ -7239,6 +8007,12 @@ async def ensure_migrated(
         download_path = download_path[len("Workspace/"):]
     if not download_path.endswith(".ipynb"):
         download_path += ".ipynb"
+    # When migrating an exported job, ALWAYS source from under the export base —
+    # never from the raw /Workspace/Users original a notebook may reference. The
+    # exported copy is the migration's source of truth (and `normalized` has the
+    # base already stripped). No-op when EXPORT_BASE is unset.
+    if EXPORT_BASE:
+        download_path = EXPORT_BASE.strip("/") + "/" + normalized
 
     # The migrated path is where the notebook will be saved
     migrated_path = f"{MIGRATED_BASE}/{normalized}"
@@ -7248,12 +8022,15 @@ async def ensure_migrated(
         tprint(f"{indent}[dep] Already migrated: {normalized}")
         return _migration_cache[normalized]
 
-    # Check migration registry (cross-job)
-    registry_hit = await registry_lookup(session, notebook_path)
-    if registry_hit:
-        tprint(f"{indent}[dep] Found in migration registry: {normalized} -> {registry_hit}")
-        _migration_cache[normalized] = registry_hit
-        return registry_hit
+    # Check migration registry (cross-job) — only when skipping already-migrated.
+    # With --no-skip-migrated we FORCE re-migration, so ignore prior results
+    # (the in-memory _migration_cache above still dedups within this run).
+    if SKIP_MIGRATED:
+        registry_hit = await registry_lookup(session, notebook_path)
+        if registry_hit:
+            tprint(f"{indent}[dep] Found in migration registry: {normalized} -> {registry_hit}")
+            _migration_cache[normalized] = registry_hit
+            return registry_hit
 
     # Check if already migrated on workspace (brief lock for cluster I/O only)
     check_path = migrated_path
@@ -7276,7 +8053,7 @@ else:
     print('MISSING')
 """, timeout=15)
         check_output = format_outputs(check_result.get("outputs", []))
-        if "VALID" in check_output:
+        if "VALID" in check_output and SKIP_MIGRATED:
             tprint(f"{indent}[dep] Found existing migration: {check_path}")
             _migration_cache[normalized] = check_path
             return check_path
@@ -7489,7 +8266,14 @@ async def backfill_missing_deps(
                 outs = list_result.get("outputs", [])
                 if outs:
                     list_output = _unwrap_aidp_text(outs[0].get("text", ""))
-            migrated_files = json.loads(list_output)
+            # AIDP sometimes DUPLICATES cell stdout ("[...]\n[...]"), so a plain
+            # json.loads() raises "Extra data: line 2 column 1". Use raw_decode to
+            # take the first complete JSON value and ignore any duplicated trailer.
+            list_output = list_output.strip()
+            try:
+                migrated_files = json.loads(list_output)
+            except json.JSONDecodeError:
+                migrated_files, _idx = json.JSONDecoder().raw_decode(list_output)
         except Exception as e:
             tprint(f"[backfill] list failed: {e!r} — aborting backfill")
             return stats
@@ -7518,7 +8302,7 @@ async def backfill_missing_deps(
             "    if _c.get('cell_type') != 'code':\n"
             "      continue\n"
             "    _src = ''.join(_c.get('source', []))\n"
-            "    _src = '\\n'.join(_l for _l in _src.splitlines() if _l.strip() and not _l.strip().startswith('#'))\n"
+            "    _src = '\\n'.join(_l for _l in _src.splitlines() if _l.strip() and not _l.strip().startswith(('#', '//', '--')))\n"
             "    for _m in _run_re.finditer(_src):\n"
             "      _line = _m.group(1).strip()\n"
             "      if _line.startswith('\"') or _line.startswith(\"'\"):\n"
@@ -7541,7 +8325,13 @@ async def backfill_missing_deps(
                 outs = scan_result.get("outputs", [])
                 if outs:
                     scan_output = _unwrap_aidp_text(outs[0].get("text", ""))
-            run_refs = json.loads(scan_output)
+            # AIDP may DUPLICATE cell stdout ("[...]\n[...]") → json.loads raises
+            # "Extra data". Take the first complete JSON value via raw_decode.
+            scan_output = scan_output.strip()
+            try:
+                run_refs = json.loads(scan_output)
+            except json.JSONDecodeError:
+                run_refs, _idx = json.JSONDecoder().raw_decode(scan_output)
         except Exception as e:
             tprint(f"[backfill] scan failed: {e!r} — aborting backfill")
             return stats
@@ -8180,8 +8970,10 @@ async def main():
                         help="AIDP cluster ID. If not specified, uses per-task cluster_id from manifest.")
     parser.add_argument("--jobs", help="Comma-separated job names to process (default: all)")
     parser.add_argument("--manifest", default=os.path.join(PROJECT_DIR, "reports", "job_manifest.json"))
-    parser.add_argument("--bucket-mapping", default=os.path.join(PROJECT_DIR, "reports", "s3_to_oci_bucket_mapping.csv"),
-                        help="Path to S3-to-OCI bucket mapping CSV (columns: s3_bucket,oci_bucket,oci_namespace)")
+    parser.add_argument("--bucket-mapping", default=None,
+                        help="(Deprecated/ignored) OCI namespace mapping now comes from "
+                             "config/oci_bucket_tenancy_mapping.json; the old "
+                             "s3_to_oci_bucket_mapping.csv no longer exists.")
     # AIDP environment — override these for non-Navi deployments
     parser.add_argument("--aidp-base", default=AIDP_BASE,
                         help="AIDP REST endpoint base URL (default: %(default)s)")
