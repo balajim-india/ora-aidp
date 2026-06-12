@@ -126,7 +126,7 @@ Every executed cell (parent and child) is appended to `_cell_history: list` in `
 | `scripts/cell_analyzer.py` | Pre-migration cell-by-cell analysis (produces `cell_plan` dicts) |
 | `scripts/check_data_availability.py` | Verify data paths/tables before migration |
 | `aidp_compat/` | Drop-in `dbutils` replacement (fs, secrets, widgets, notebook, display, sql) installed as cluster library |
-| `reports/s3_to_oci_bucket_mapping.csv` | 470 S3→OCI bucket/namespace mappings |
+| `config/oci_bucket_tenancy_mapping.json` | S3→OCI bucket/namespace mappings (authoritative; replaced the old `reports/s3_to_oci_bucket_mapping.csv`) |
 | `reports/sigmoid_job_manifest.json` | DAG manifest for Sigmoid_Optimizer_Realtime (63 tasks) |
 
 ---

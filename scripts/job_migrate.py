@@ -1490,13 +1490,14 @@ for _k, _v in [
         pass  # static config — set at cluster level
 """
 
-# Marker substring identifying the AIDP config cell that process_notebook()
-# prepends to every saved notebook ([config_cell] + stripped_cells). Used by
-# _inline_child_notebook() to skip the config cell when re-loading a previously
-# migrated dep notebook from disk — without this skip, child_cells would include
-# the config cell and the save-back's `code_idx - config_offset` index math
-# would shift every real cell by one (duplicating the config cell at position 1
-# and dropping the last cell's migration).
+# Marker substring identifying the AIDP config cell. NOTE: the tool no longer
+# prepends this cell to migrated notebooks (perf-config injection was removed).
+# The marker + offset logic is RETAINED only for back-compat: notebooks migrated
+# by an earlier tool version still carry the cell on disk, and _inline_child_notebook()
+# must skip it when re-loading such a dep — otherwise child_cells would include
+# the config cell and the save-back's `code_idx - config_offset` index math would
+# shift every real cell by one (duplicating the cell at position 1 and dropping
+# the last cell's migration). Freshly migrated notebooks have no such cell.
 _CONFIG_MARKER = "# AIDP performance configuration"
 
 # ── Data-recovery override block markers ─────────────────────────────
@@ -2104,7 +2105,7 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
 # EXEC time. Works for literals AND variables, in Scala and Python. EXEC-only —
 # never saved.
 _SCALA_WRITE_GUARD_FN = (
-    'def _aidpWrite(p: String): String = '
+    'def _aidp__write_guard__(p: String): String = '
     'if (p != null && p.startsWith("oci://") && !p.startsWith("oci://' + _REDIRECT_BUCKET + '@")) '
     '{ val r = p.substring(6); val a = r.indexOf("@"); val s = r.indexOf("/", a); '
     'val b = if (a < 0) r else r.substring(0, a); '
@@ -2112,7 +2113,7 @@ _SCALA_WRITE_GUARD_FN = (
     '"oci://' + _REDIRECT_BUCKET + '@' + _REDIRECT_NAMESPACE + '/" + b + "/" + suf } else p'
 )
 _PY_WRITE_GUARD_FN = (
-    "def _aidp_write(p):\n"
+    "def _aidp__write_guard__(p):\n"
     "    if isinstance(p, str) and p.startswith('oci://') and not p.startswith('oci://" + _REDIRECT_BUCKET + "@'):\n"
     "        r = p[6:]; a = r.find('@'); s = r.find('/', a); b = r if a < 0 else r[:a]; suf = '' if s < 0 else r[s+1:]\n"
     "        return 'oci://" + _REDIRECT_BUCKET + "@" + _REDIRECT_NAMESPACE + "/' + b + '/' + suf\n"
@@ -2153,7 +2154,7 @@ def _wrap_write_dests(code: str, is_scala: bool) -> str:
     with the runtime guard so VARIABLE destinations are redirected to tmp too.
     Only wraps terminals that follow a `.write` (never `.read`). Returns the
     rewritten code (unchanged if nothing to wrap)."""
-    pw = "_aidpWrite" if is_scala else "_aidp_write"
+    pw = "_aidp__write_guard__"  # low-collision name so customer code can't shadow it
     term_alt = "|".join(_WRITE_PATH_TERMINALS)
     term_re = re.compile(r'\.(?:' + term_alt + r')\s*\(')
     # Collect the '(' index of each write-terminal call that follows a `.write`.
@@ -2164,12 +2165,13 @@ def _wrap_write_dests(code: str, is_scala: bool) -> str:
             opens.append(tm.end() - 1)  # index of '('
     # Also wrap `.option("path", ARG)` arguments inside a writer chain.
     for om in re.finditer(r'\.option\s*\(\s*["\']path["\']\s*,', code):
-        # only if a `.write` appears before it on the same statement-ish scope
-        if ".write" in code[max(0, om.start() - 400):om.start()]:
+        # only if a real `.write` (word-boundary, so NOT `.writeStream` /
+        # `.write_metadata`) appears before it; widen the lookback so long
+        # Scala writer chains aren't truncated.
+        if re.search(r'\.write\b', code[max(0, om.start() - 1500):om.start()]):
             # the 2nd-arg open is the same paren; we wrap the whole option value
             opens.append(om.start() + code[om.start():].index("(") )
     # Process right-to-left so indices stay valid.
-    seen = set()
     for open_idx in sorted(set(opens), reverse=True):
         inner, close_idx = _balance_arg(code, open_idx)
         if inner is None:
@@ -2872,10 +2874,23 @@ def _apply_namespace_from_mapping(code: str) -> str:
         if not _BUCKET_NS_INDEX:
             load_bucket_mapping()  # populates _BUCKET_NS_INDEX from the JSON
             from context_tools import _BUCKET_NS_INDEX  # re-import populated dict
-    except Exception:
-        return code
+    except Exception as e:
+        # The mapping is authoritative for oci:// namespaces. If it can't load,
+        # do NOT silently pass code through — that lets wrong namespaces survive
+        # while the run still reports PASS. Fail loud and stop.
+        tprint(f"  [namespace] FATAL: bucket→namespace mapping failed to load ({e!r}); "
+               f"cannot guarantee oci:// namespaces — aborting to avoid wrong-namespace writes.")
+        raise RuntimeError(
+            "bucket→namespace mapping unavailable; refusing to proceed (would risk "
+            "wrong-namespace writes). Check config/oci_bucket_tenancy_mapping.json."
+        ) from e
     if not _BUCKET_NS_INDEX:
-        return code
+        tprint("  [namespace] FATAL: bucket→namespace mapping loaded but is EMPTY; "
+               "cannot guarantee oci:// namespaces — aborting to avoid wrong-namespace writes.")
+        raise RuntimeError(
+            "bucket→namespace mapping is empty; refusing to proceed (would risk "
+            "wrong-namespace writes). Check config/oci_bucket_tenancy_mapping.json."
+        )
     def _sub(m):
         bucket, ns = m.group(1), m.group(2)
         correct = _BUCKET_NS_INDEX.get(bucket)
@@ -2894,7 +2909,7 @@ def _apply_namespace_from_mapping(code: str) -> str:
 #   oidlUtils.notebook.run("/path", 0, {...})       (Python, positional)
 #   oidlUtils.notebook.run("/path", timeout=0, ...)  (Python, keyword)
 # fail at execution. Rewrite a literal 0 timeout to a large positive value.
-# Validated 2026-06-09: cells calling notebook.run(..., 0, ...) FAIL on AIDP.
+# (AIDP rejects a 0/null notebook.run timeout, so a literal 0 must be rewritten.)
 _NB_RUN_TIMEOUT_DEFAULT = 3600  # seconds; AIDP needs a positive value (3600 = 1h)
 # 2nd positional arg: notebook.run(<first-arg>, 0 <,|)>  — first arg may be a
 # quoted path or a simple token/expression (no comma/paren inside).
@@ -2919,9 +2934,9 @@ def _fix_notebook_run_timeout(source: str) -> str:
 # Scala/Python cell. To validate it like %run, we inline the child (execute+fix
 # its cells in the parent kernel and save the fixed child), capture the child's
 # notebook.exit value into a var, and substitute the call → that var for
-# execution (the SAVED cell keeps notebook.run). Validated on-cluster 2026-06-10:
-# notebook.exit throws (value not in the exception), but a Scala `var` persists
-# across cells, so capture-by-assign works.
+# execution (the SAVED cell keeps notebook.run). On AIDP, notebook.exit throws
+# (the value is not carried in the exception), but a Scala `var` persists across
+# cells, so capture-by-assign works.
 _NB_RUN_CALL_RE = re.compile(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(')
 
 
@@ -4677,12 +4692,13 @@ def _ensure_invoke_job_helper(cells: list) -> list:
 # MIGRATED_BASE is set per-job in process_job(): {OUTPUT_BASE}/{job_name}/notebooks
 MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 JOB_ROOT = ""  # workspace root from manifest, stripped from paths by normalize_nb_path
-# Export base (workspace-relative, e.g. "ai_dbx_exported/notebooks") set by
-# job_migrate_from_workflow when the manifest's notebooks live under a dbx_export
-# base. When set: (1) discovered %run/notebook.run deps are SOURCED from under
-# this base (never the raw /Workspace/Users original), and (2) the base prefix
-# is stripped when computing the migrated output path so it mirrors the original
-# user tree (no path-doubling). Empty string = non-export flow, behaviour unchanged.
+# Export base (workspace-relative, e.g. "ai_dbx_exported/notebooks"), set
+# externally when the manifest's notebooks live under a dbx_export base
+# (currently only job_migrate_from_workflow sets it). When set: (1) discovered
+# %run/notebook.run deps are SOURCED from under this base (never the raw
+# /Workspace/Users original), and (2) the base prefix is stripped when computing
+# the migrated output path so it mirrors the original user tree (no
+# path-doubling). Empty string = non-export flow, behaviour unchanged.
 EXPORT_BASE = ""
 
 def _native_lang_from_nb(nb: dict) -> str:
@@ -5318,7 +5334,7 @@ except Exception as e:
             _current_cell_notes.clear()
 
     if child_cells_failed:
-        log.log(f"    [child:{child_name}] {child_cells_failed} cell(s) failed and were commented out; inline CONTINUED so passing cells' defs are available in the kernel")
+        log.log(f"    [child:{child_name}] {child_cells_failed} cell(s) failed; left UNCHANGED in the migrated child and inline CONTINUED so passing cells' defs are available in the kernel")
 
     # Always cache the child cells in memory so subsequent %run hits Source 1.
     # Without this, FUSE misses cause API re-download of the original unmigrated notebook.
@@ -5347,12 +5363,15 @@ except Exception as e:
     # extra cells crept in). Saving anyway would propagate the corruption.
     # Skip save-back, surface the drift, and require manual file deletion +
     # re-run to regenerate the dep cleanly.
-    safe_path_check = child_path.replace("'", "\\'")
+    # json.dumps yields a fully-escaped Python string literal (handles quotes,
+    # backslashes, newlines) — child_path can now come from manifest-supplied
+    # values, so a bare .replace("'", "\\'") is insufficient.
+    safe_path_check = json.dumps(child_path)
     try:
         check_result = await session.execute(f"""
 import json
 try:
-    with open('{safe_path_check}') as f:
+    with open({safe_path_check}) as f:
         _nb = json.load(f)
     _CFG_MARKER = '# AIDP performance configuration'
     _count = 0
@@ -5606,7 +5625,9 @@ async def process_notebook(
                     continue
                 _src = "".join(_c.get("source", [])) if isinstance(_c.get("source"), list) else (_c.get("source") or "")
                 if _src.strip() and not _src.lstrip().startswith("%"):
-                    _c["source"] = _nmagic + "\n" + _src
+                    # Keep nbformat's List[str] shape (not a bare str) so the
+                    # AIDP fingerprint comparison stays consistent.
+                    _c["source"] = (_nmagic + "\n" + _src).splitlines(keepends=True)
                     _np += 1
             if _np:
                 log.log(f"Native {_native_lang}: made {_np} bare cell(s) explicit ({_nmagic})")
@@ -5725,9 +5746,8 @@ async def process_notebook(
                 # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
                 + f"set_notebook_dir({notebook_dir!r})\n"
                 + local_syspath_block
-                # Spark performance configs — also prepended as the first artifact cell (see below)
-                # so they apply both during migration testing and when customers run the artifact.
-                + AIDP_SPARK_CONFIG_CELL
+                # (AIDP perf-config injection removed — we no longer set any
+                # spark.conf during migration or in the artifact, per request.)
                 # Object Storage CircuitBreaker + retry hardening — runtime-only.
                 # NOT prepended to the migrated artifact (operator decides per-deploy
                 # what concurrency profile to apply via AIDP_WAVE_SIZE env var).
@@ -7067,7 +7087,12 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         # Opus change it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
                         current_code = _apply_namespace_from_mapping(current_code)
                         total_tokens += 500
-                    except:
+                    except Exception as _fix_e:
+                        # Narrowed from a bare `except` (which also swallowed
+                        # KeyboardInterrupt / SystemExit). Surface what failed
+                        # instead of silently breaking the retry loop.
+                        log.log(f"    [fix] fix/transform step errored "
+                                f"({type(_fix_e).__name__}: {_fix_e}); stopping retries for this cell")
                         break
                 else:
                     # MAX_CELL_RETRIES exhausted. Branch on whether the
@@ -7357,14 +7382,8 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
 
             final_nb_path = os.path.join(tmpdir, "final.ipynb")
             final_nb = copy.deepcopy(nb)
-            # Prepend AIDP performance config cell to every migrated notebook
-            config_cell = {
-                "cell_type": "code",
-                "source": [AIDP_SPARK_CONFIG_CELL],
-                "outputs": [],
-                "metadata": {},
-                "execution_count": None,
-            }
+            # (AIDP perf-config cell is intentionally NOT prepended to migrated
+            # notebooks — we don't add any spark.conf configuration cell.)
             # Strip cell outputs before saving — execution outputs (e.g. Optuna trial
             # logs) can bloat the notebook to 100+ MB, causing multi-hour uploads via
             # base64 chunks over WebSocket.  The migrated notebook only needs correct code;
@@ -7397,7 +7416,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             # deployed workflow can resolve `from modules.config import ...`
             # without any external setup. Mirror lives under the migration
             # output dir which the customer retains.
-            prepend_cells = [config_cell]
+            prepend_cells = []  # no AIDP perf-config cell prepended
             if local_module_src_roots:
                 syspath_src = (
                     "# AIDP local-module sys.path — added automatically by migration tool.\n"
@@ -7669,20 +7688,38 @@ async def _load_one_registry(session: "AIDPSession", registry_path: str) -> Dict
     """Load a single registry JSON file from cluster. Returns dict (empty if not found)."""
     try:
         result = await session.execute(f"""
-import json, builtins
+import json, builtins, os, time
+_p = '{registry_path}'
 try:
-    with builtins.open('{registry_path}') as f:
-        print(json.dumps(json.load(f)))
+    with builtins.open(_p) as f:
+        _data = json.load(f)
+    print(json.dumps(_data))
 except FileNotFoundError:
     print('{{}}')
-except Exception as e:
-    print('{{}}')
+except Exception as _e:
+    # Corrupt/partial JSON (e.g. interrupted save). DON'T return {{}} silently —
+    # that would disable skip-migrated AND let save_registry overwrite the file
+    # with a smaller dict, losing entries. Quarantine the corrupt file so it's
+    # preserved and the original path is free for a clean rewrite.
+    _q = _p + '.corrupt.' + str(int(time.time()))
+    try:
+        os.rename(_p, _q)
+        print(json.dumps({{"__registry_corrupt__": _q, "error": str(_e)[:200]}}))
+    except Exception as _e2:
+        print(json.dumps({{"__registry_corrupt__": _p, "error": str(_e2)[:200]}}))
 """, timeout=30)
         raw = format_outputs(result.get("outputs", []))
         from context_tools import _unwrap_aidp_text
         raw = _unwrap_aidp_text(raw)
-        return json.loads(raw)
-    except Exception:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "__registry_corrupt__" in parsed:
+            tprint(f"  [registry] ERROR: corrupt registry quarantined -> "
+                   f"{parsed['__registry_corrupt__']} ({parsed.get('error')}). "
+                   f"Starting fresh; skip-migrated disabled this run, no data overwritten.")
+            return {}
+        return parsed
+    except Exception as e:
+        tprint(f"  [registry] WARNING: failed to read registry {registry_path}: {e!r}")
         return {}
 
 
@@ -8059,9 +8096,17 @@ else:
             return check_path
         elif "CORRUPT" in check_output or "EMPTY" in check_output:
             tprint(f"{indent}[dep] Found CORRUPT migration, will re-migrate: {check_path}")
-            await session.execute(f"import os; os.remove('{check_path}')", timeout=10)
-    except:
-        pass
+            # Own try: a failed remove (perm / FUSE) must be surfaced, otherwise
+            # the stale file persists and the next iteration loops on it.
+            try:
+                await session.execute(f"import os; os.remove('{check_path}')", timeout=10)
+            except Exception as _rm_e:
+                tprint(f"{indent}[dep] WARNING: could not remove corrupt migration "
+                       f"{check_path}: {_rm_e!r} — may re-loop until cleared manually")
+    except Exception as _chk_e:
+        # Narrowed from a bare `except: pass` — log instead of swallowing.
+        tprint(f"{indent}[dep] WARNING: existence/corruption check failed for "
+               f"{check_path}: {_chk_e!r}")
     # Lock released here - Opus API calls below run WITHOUT holding the lock
 
     tprint(f"{indent}[dep] Migrating dependency: {normalized}")

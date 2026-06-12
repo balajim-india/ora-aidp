@@ -2334,12 +2334,10 @@ The code field must contain ONLY valid executable Python."""
         resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, max_tool_rounds=25, log_fn=log_fn)
         # Safety check: if tool rounds exhausted, Opus may return prose instead of code.
         # Detect PROSE explicitly (language-agnostic) rather than whitelisting Python
-        # prefixes. The old Python-only whitelist silently reverted VALID %scala/%sql
-        # fixes — code starting with "%scala", "val ", "object ", "SELECT ", etc. is
-        # not Python, failed the whitelist, and got thrown away in favor of the
-        # original. That's why scala Any->concrete-type and sqlContext->spark fixes
-        # never took effect (they came back as "%scala\n..." / "val ... = spark...").
-        # Now: trust the response as code UNLESS it clearly opens like English prose
+        # prefixes. A Python-only whitelist drops valid non-Python fixes — code
+        # starting with "%scala", "val ", "object ", "SELECT ", etc. is not Python
+        # and must not be discarded just because it isn't.
+        # Rule: trust the response as code UNLESS it clearly opens like English prose
         # or is wrapped in a markdown fence (then extract the fenced code).
         stripped_resp = resp.strip() if resp else ""
         _PROSE_OPENERS = (
@@ -2349,10 +2347,21 @@ The code field must contain ONLY valid executable Python."""
             "note:", "note that", "unfortunately", "apologies", "sorry", "first,",
             "the fix", "the root", "the failure", "okay", "ok,", "certainly",
         )
+        # Positive code signal: an unambiguous code/magic opener can never be
+        # English prose, so don't let a prose-opener match (e.g. a fix that
+        # legitimately starts with "select"/"with") send valid code through the
+        # extract-from-prose path. (Markdown-fenced responses still go through
+        # extraction below.)
+        _CODE_OPENERS = (
+            "%scala", "%sql", "%python", "%pip", "%sh", "val ", "var ", "def ",
+            "object ", "class ", "import ", "from ", "package ", "@", "select ",
+            "with ", "create ", "insert ", "spark.", "print(",
+        )
+        _has_code_signal = stripped_resp.lower().startswith(_CODE_OPENERS)
         _looks_like_prose = (
             not stripped_resp
-            or stripped_resp.lower().startswith(_PROSE_OPENERS)
             or stripped_resp.startswith("```")
+            or (stripped_resp.lower().startswith(_PROSE_OPENERS) and not _has_code_signal)
         )
         if _looks_like_prose:
             # Looks like prose (or markdown-fenced) — try extracting code from it

@@ -636,13 +636,15 @@ print(json.dumps(results))
     output = unwrap_outputs(result.get("outputs", []))
     try:
         classified = parse_cluster_json(output)
-    except Exception:
-        print(f"WARNING: Classification failed, treating all as read: {output[:300]}")
-        # Fallback — treat everything as read
-        for nb_path in refs:
-            refs[nb_path]["paths"] = [{"path": p, "usage": "read"} for p in refs[nb_path].get("paths", [])]
-            refs[nb_path]["tables"] = [{"table": t, "usage": "read"} for t in refs[nb_path].get("tables", [])]
-        return refs
+    except Exception as e:
+        # Do NOT default to "read". A write misclassified as read slips past the
+        # write-guard that redirects customer-data writes to the tmp bucket —
+        # too dangerous to swallow. Fail loud so the operator can rerun.
+        raise RuntimeError(
+            "Read/write classification parse failed; refusing to default to 'read' "
+            "(would risk treating a customer-data write as a read). "
+            f"Raw cluster output (first 500): {output[:500]}"
+        ) from e
 
     # Merge classification into refs
     for nb_path, data in classified.items():

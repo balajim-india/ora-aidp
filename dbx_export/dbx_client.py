@@ -175,7 +175,11 @@ class DbxClient:
         if r.status_code == 404:
             return None
         if r.status_code != 200:
-            return None  # Non-fatal — libraries are an enrichment
+            # Non-fatal — libraries are an enrichment — but don't go silent:
+            # a 401/403/429/500 here makes "libraries omitted" a debugging mystery.
+            print(f"[dbx_export] WARN: get_cluster_libraries({cluster_id}) "
+                  f"HTTP {r.status_code}: {r.text[:200]} — libraries will be omitted")
+            return None
         return r.json()
 
     # ─── Workspace notebook export ────────────────────────────────────
@@ -303,17 +307,19 @@ class DbxClient:
 
         Databricks always prepends one of these as the very first non-blank
         line of a notebook stored in SOURCE format:
-            # Databricks notebook source
-            // Databricks notebook source
+            # Databricks notebook source   (python / R)
+            // Databricks notebook source  (scala)
+            -- Databricks notebook source  (sql)
 
-        Plain Python / Scala utility files never have that header.
+        Plain Python / Scala / SQL utility files never have that header.
         """
         head = content[:1024].decode("utf-8", errors="replace")
         for line in head.split("\n"):
             if line.strip():
                 s = line.strip()
                 return s.startswith("# Databricks notebook source") or \
-                       s.startswith("// Databricks notebook source")
+                       s.startswith("// Databricks notebook source") or \
+                       s.startswith("-- Databricks notebook source")
         return False
 
     @staticmethod
@@ -563,10 +569,16 @@ class DbxClient:
         except requests.exceptions.RequestException as e:
             raise DbxExportError("github_list_failed", f"{e}", 0)
         if r.status_code != 200:
+            # Don't go silent: a 401/403/429/500 here turns "path not in repo"
+            # into a debugging mystery downstream.
+            print(f"[dbx_export] WARN: list_github_dir({key}) HTTP {r.status_code}: "
+                  f"{r.text[:200]} — treating dir as empty (path lookups may miss)")
             cache[key] = {}
             return {}
         entries = r.json()
         if not isinstance(entries, list):
+            print(f"[dbx_export] WARN: list_github_dir({key}) returned non-list body "
+                  f"— treating dir as empty")
             cache[key] = {}
             return {}
         lookup: Dict[str, str] = {}

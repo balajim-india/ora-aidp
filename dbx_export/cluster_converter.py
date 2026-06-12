@@ -129,6 +129,9 @@ _DROP_ENV_KEYS = {
 # (not the user) sets these, but a DBX cluster spec often carries them. Matched
 # by exact key (case-insensitive) and dropped. AIDP reports reserved props one
 # at a time, so extend this set if the create rejects another one.
+# NOTE: keys are stored LOWERCASED so membership tests can use `k.lower()`.
+# (Canonical Spark casing is e.g. `spark.submit.deployMode`; lowercase here is
+# intentional for matching, not the real property name.)
 _RESERVED_CONF_KEYS = {
     "spark.master",
     "spark.submit.deploymode",

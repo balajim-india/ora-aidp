@@ -227,7 +227,11 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
             _ext_cache[migrated] = entry
             return entry
 
-        # Mark in-progress (cycle detection)
+        # Mark in-progress (cycle detection). `requested_key` is the key the
+        # marker is stored under; if a name-variant resolve below reassigns
+        # `migrated`, we must also overwrite this key with the real entry, or it
+        # leaks a stale "circular dependency" marker that future lookups hit.
+        requested_key = migrated
         _ext_cache[migrated] = {"original_path": original, "path": migrated,
                                 "location": "external", "exists": None,
                                 "nested_deps": [], "note": "circular dependency"}
@@ -272,6 +276,11 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
         entry = {"original_path": original, "path": migrated,
                  "location": "external", "exists": exists, "nested_deps": nested}
         _ext_cache[migrated] = entry
+        # If a variant resolve reassigned `migrated`, replace the stale
+        # in-progress "circular dependency" marker under the original key with
+        # the resolved entry so future lookups by that key don't get a ghost.
+        if requested_key != migrated:
+            _ext_cache[requested_key] = entry
         return entry
 
     run_deps = {}

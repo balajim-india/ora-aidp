@@ -313,6 +313,9 @@ def phase2_upload_notebooks(
             # The notebook uploaded but didn't round-trip cleanly. Leave the
             # (possibly-corrupted) upload on AIDP and record the failure — no
             # placeholder. Workflow task still references the path.
+            # NOTE (intentional): a task fingerprint-mismatch ALWAYS counts as a
+            # failed task — deliberately NOT gated on --no-placeholder, so a
+            # silently-corrupted task notebook surfaces regardless of that flag.
             if node.role == "task":
                 failed_task.append(dbx_path)
             report.notebooks.append(NotebookResult(
