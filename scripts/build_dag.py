@@ -32,7 +32,7 @@ from aidp_executor import AIDPSession
 from context_tools import _unwrap_aidp_text
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+DEFAULT_CLUSTER = None  # generic — required via --cluster (no hardcoded default)
 
 MAX_RECURSION_DEPTH = 10
 
@@ -509,15 +509,15 @@ async def main():
     parser.add_argument("--root", required=True, help="Workspace root path (e.g. Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime)")
     parser.add_argument("--entry", help="Entry point notebook(s), comma-separated. If omitted, includes all.")
     parser.add_argument("--job-name", help="Job name for manifest entry")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID (default: %(default)s)")
+    parser.add_argument("--cluster", default=DEFAULT_CLUSTER, required=DEFAULT_CLUSTER is None,
+                        help="AIDP cluster ID (required)")
     parser.add_argument("--graph-only", action="store_true", help="Just print the dependency graph")
     parser.add_argument("--output", help="Output file for manifest entry (default: stdout)")
     # AIDP environment — override these for non-Navi deployments
-    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
-                        help="AIDP data lake OCID (default: %(default)s)")
-    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID,
-                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None,
+                        help="AIDP data lake OCID (required)")
+    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID, required=DEFAULT_WORKSPACE_ID is None,
+                        help="AIDP workspace UUID (required)")
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
                         help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     args = parser.parse_args()

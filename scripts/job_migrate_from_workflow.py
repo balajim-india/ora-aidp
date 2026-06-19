@@ -74,11 +74,14 @@ from aidp_executor import AIDPSession
 # ─── Defaults ───────────────────────────────────────────────────────
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_OCI_PROFILE = "NAVI"
-DEFAULT_OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
+# Generic — no hardcoded customer/AIDP-instance config. lake/workspace/output
+# are required CLI args (no default); AIDP_BASE is derived from the lake-OCID
+# region; OCI profile defaults to "DEFAULT".
+AIDP_BASE = None
+DEFAULT_LAKE_OCID = None
+DEFAULT_WORKSPACE_ID = None
+DEFAULT_OCI_PROFILE = "DEFAULT"
+DEFAULT_OUTPUT_BASE = None
 
 
 def derive_export_base(manifest):
@@ -123,10 +126,14 @@ async def main():
                         help="Override parameter key=value (repeatable)")
 
     # Output
-    parser.add_argument("--output-base", default=DEFAULT_OUTPUT_BASE,
-                        help="Workspace path for migrated notebooks (default: %(default)s)")
+    parser.add_argument("--output-base", default=DEFAULT_OUTPUT_BASE, required=DEFAULT_OUTPUT_BASE is None,
+                        help="Workspace path for migrated notebooks (required)")
     parser.add_argument("--save-manifest",
                         help="Save generated manifest to file (optional)")
+    parser.add_argument("--catalog-manifest", default="",
+                        help="Path to the catalog-migration manifest (from migrate_catalog). "
+                             "Used to deterministically remap source-catalog string literals "
+                             "(e.g. \"main.schema\" -> \"default.schema\") in the saved notebooks.")
 
     # Execution control
     parser.add_argument("--validate-only", action="store_true",
@@ -145,9 +152,11 @@ async def main():
                              "Example: --only-tasks '11_2_hyperopt_GPU,11_3_gs'")
 
     # AIDP environment
-    parser.add_argument("--aidp-base", default=AIDP_BASE)
-    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID)
-    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID)
+    parser.add_argument("--aidp-base", default=None,
+                        help="AIDP REST base URL. Default: derived from --lake-ocid region "
+                             "(so end users don't need to pass it).")
+    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None)
+    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID, required=DEFAULT_WORKSPACE_ID is None)
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE)
     parser.add_argument("--bucket-mapping", default=None,
                         help="(Deprecated/ignored) OCI namespace mapping now comes from "
@@ -155,6 +164,22 @@ async def main():
                              "s3_to_oci_bucket_mapping.csv no longer exists.")
 
     args = parser.parse_args()
+
+    # Strip trailing slash(es) from --output-base so downstream f-strings like
+    # f"{output_base}/{job_name}/..." don't produce a doubled slash (//). This
+    # cleans both jm.OUTPUT_BASE and the direct args.output_base uses below.
+    if args.output_base:
+        args.output_base = args.output_base.rstrip("/")
+
+    # Derive the AIDP base URL from the lake OCID region when not given, so the
+    # end-user command doesn't need --aidp-base (the region is encoded in the
+    # lake OCID: ocid1.aidataplatform.oc1.<region>.…). Mirrors build_dag_from_workflow.
+    if not args.aidp_base:
+        from aidp_executor import REGION_MAP
+        _parts = args.lake_ocid.split(".")
+        _region = REGION_MAP.get(_parts[3], _parts[3]) if len(_parts) > 3 else "ap-mumbai-1"
+        args.aidp_base = f"https://aidp.{_region}.oci.oraclecloud.com/20240831"
+        tprint(f"Derived AIDP base from lake region: {args.aidp_base}")
 
     if not args.manifest and not args.job_key:
         parser.error("Either --job-key or --manifest is required")
@@ -261,6 +286,21 @@ async def main():
         _cl.WORKSPACE_ID = args.workspace_id
         _cl.OCI_PROFILE = args.oci_profile
         _cl._SIGNER = None  # reset cached signer after profile change
+
+        # Preflight prerequisite: the aidp_compat wheel must be uploaded to the
+        # deps folder on this workspace before migrating. Fail fast here (also
+        # runs under --validate-only) with a clear, actionable message so the
+        # user can upload it BEFORE the long migration starts — rather than
+        # aborting mid-run with a LibraryTaskException.
+        _whl = _cl.resolve_aidp_compat_whl()
+        if not _whl:
+            print(f"ERROR: PREREQUISITE NOT MET — no aidp_compat-*.whl found in "
+                  f"{_cl.AIDP_COMPAT_DEPS_DIR} on this workspace.")
+            print(f"       Upload the wheel (from aidp_compat/dist/) to "
+                  f"{_cl.AIDP_COMPAT_DEPS_DIR}, then retry.")
+            sys.exit(1)
+        tprint(f"Prerequisite OK: aidp_compat wheel present ({_whl})")
+
         await ensure_cluster_running(_val_cluster)
 
         tprint(f"\nConnecting to cluster {_val_cluster[:12]}... for validation...")
@@ -343,6 +383,21 @@ async def main():
     jm.WORKSPACE_ID = args.workspace_id
     jm.OCI_PROFILE = args.oci_profile
     jm.OUTPUT_BASE = args.output_base
+
+    # Load source-catalog → default name remap from the catalog manifest so
+    # string-literal catalog refs (e.g. SCHEMA = "main.ceal_fde_team") are
+    # deterministically rewritten in the saved notebooks (not left to the LLM).
+    if args.catalog_manifest:
+        jm.register_catalog_remap(args.catalog_manifest)
+
+    # The cell-execution session (cluster_session → AIDPSession) is created with
+    # only cluster_id and otherwise falls back to aidp_executor's module defaults.
+    # Override those to the run's target so execution hits the right lake/
+    # workspace/profile (the session endpoint auto-derives from the lake region).
+    import aidp_executor as _ae
+    _ae.DEFAULT_LAKE_OCID = args.lake_ocid
+    _ae.DEFAULT_WORKSPACE_ID = args.workspace_id
+    _ae.DEFAULT_OCI_PROFILE = args.oci_profile
     # Export base: source all notebooks (tasks + transitive %run/notebook.run deps)
     # from under the exported tree and strip it from migrated output paths. Empty
     # for non-export jobs (behaviour unchanged).
@@ -367,6 +422,13 @@ async def main():
         f"{jm.AIDP_BASE}/dataLakes/{jm.DATALAKE_OCID}"
         f"/workspaces/{jm.WORKSPACE_ID}/objects")
     am.SIGNER = None
+
+    # context_tools (catalog search, Spark-log fetch, bucket mapping) — same target.
+    import context_tools as _ct
+    _ct.AIDP_BASE = jm.AIDP_BASE
+    _ct.DATALAKE_OCID = jm.DATALAKE_OCID
+    _ct.WORKSPACE_ID = jm.WORKSPACE_ID
+    _ct.OCI_PROFILE = jm.OCI_PROFILE
 
     # ── Step 6: Load bucket mapping ──
     try:

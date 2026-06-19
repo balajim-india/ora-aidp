@@ -94,7 +94,7 @@ FUSE_PATTERNS = [
 
 # Databricks patterns to translate
 DATABRICKS_PATTERNS = [
-    {"pattern": r"%sql\b", "action": "Convert to sql('''...''')"},
+    {"pattern": r"%sql\b", "action": "Preserve as-is — AIDP supports %sql natively; do NOT convert to spark.sql()"},
     {"pattern": r"%run\b", "action": "Will be inlined by migration engine"},
     {"pattern": r"%pip\b", "action": "Convert to subprocess.check_call"},
     {"pattern": r"%sh\b", "action": "Convert to subprocess.run"},

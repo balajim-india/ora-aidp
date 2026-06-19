@@ -92,6 +92,20 @@ A running AIDP compute cluster with:
 
 See [CONFIGURATION.md](CONFIGURATION.md) for full cluster setup instructions.
 
+### 4. `aidp_compat` wheel uploaded to the target workspace
+
+Before the **first migration on a workspace**, upload the `aidp_compat` wheel to the
+migration-dependencies folder so the migrator can install it as a cluster library:
+
+```
+<workspace>/Workspace/migration-dependencies/aidp_compat-<version>-py3-none-any.whl
+```
+
+The wheel is built in `aidp_compat/dist/`. The migrator resolves it
+**version-agnostically** (any `aidp_compat-*.whl` in that folder), so you don't need to
+match a specific version. If it's missing, the migration **fails fast at preflight** (also
+under `--validate-only`) with an actionable message rather than aborting mid-run.
+
 ### 4. Python Environment
 
 ```bash

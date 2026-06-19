@@ -68,25 +68,33 @@ HMS_INTERNAL_PROP_KEYS = {
     "clusteringColumns",
 }
 
-# Property prefixes — everything starting with these is dropped wholesale.
-#
-# Rule for `delta.` (per code review 2026-06-05): a non-Delta target table can
-# only HARM from inheriting any Delta-runtime property. delta.columnMapping.mode
-# in particular silently corrupts column resolution on parquet. Therefore: drop
-# ANY `delta.` property. The individually-named delta.* entries below are kept
-# for readability (and to localize edge-case removal) but the broad `delta.`
-# catch-all is the actual contract.
-DROPPED_PROP_PREFIXES = (
+# Property prefixes that are never meaningful on AIDP regardless of target
+# format (engine-config bleed, delta-sharing view internals, UC/DLT markers).
+_NON_FORMAT_DROP_PREFIXES = (
     "spark.sql.",
-    "delta.",                  # catch-all: NO delta.* property is safe on a non-Delta target
     "view.query.",             # delta-sharing internal view query keys
     "unity.",                  # UC-internal markers
     "pipelines.",              # DLT/streaming-table metadata
 )
 
+# When the target is NOT Delta, every `delta.*` property must also be dropped:
+# a non-Delta table can only be harmed by inheriting Delta-runtime properties
+# (delta.columnMapping.mode in particular silently corrupts column resolution
+# on parquet). Per code review 2026-06-05.
+DROPPED_PROP_PREFIXES = _NON_FORMAT_DROP_PREFIXES + ("delta.",)
 
 def is_dropped_property(key: str) -> bool:
-    """Return True if a TBLPROPERTIES key should be dropped during rewrite."""
+    """Return True if a TBLPROPERTIES key should be dropped during rewrite.
+
+    ALL `delta.*` properties are dropped regardless of target format. On a fresh
+    (empty) table they are unnecessary: protocol/feature/runtime-metadata keys
+    (delta.feature.*, delta.minReaderVersion, delta.lastCommitTimestamp, …) are
+    Delta-managed and are rejected as CREATE-time TBLPROPERTIES with
+    [DELTA_UNKNOWN_CONFIGURATION] (verified on AIDP us-phoenix-1); the rest are
+    re-settable tuning the target Delta re-derives via its own defaults. A
+    Delta target still gets `USING delta` — just a clean property set.
+    Non-Delta custom properties (e.g. business tags) are preserved.
+    """
     if key in HMS_INTERNAL_PROP_KEYS:
         return True
     for prefix in DROPPED_PROP_PREFIXES:
@@ -100,28 +108,39 @@ def is_dropped_property(key: str) -> bool:
 def rewrite_full_name(
     dbx_full_name: str,
     catalog_map: dict[str, str],
-    flatten_strategy: str = "schema-prefix",
+    flatten_strategy: str = "catalog-remap",
+    default_catalog: str = "default",
 ) -> str:
-    """3-part Databricks name -> 2-part AIDP name.
+    """Map a Databricks UC/HMS name to an AIDP name.
 
-    catalog_map: { 'samples': 'samples', 'main': 'main' } — override target
-        catalog/schema names.
+    catalog_map: { 'main': 'default', ... } — per-catalog target overrides.
+    default_catalog: AIDP catalog used for any source catalog not in catalog_map
+        (and for 2-part HMS names, which resolve in the default catalog on AIDP).
     flatten_strategy:
+      - "catalog-remap" (default): AIDP supports 3-level naming, so preserve the
+        schema + table names and only remap the catalog →
+        `main.ceal_fde_team.t` -> `default.ceal_fde_team.t`. Keeps notebook
+        references stable (no schema renaming).
       - "schema-prefix": `samples.tpch.customer` -> `samples_tpch.customer`
-        (recommended — preserves origin catalog in schema name, avoids collisions)
+        (2-level flatten — preserves origin catalog in the schema name).
       - "schema-only":   `samples.tpch.customer` -> `tpch.customer`
-        (lossy — collisions across catalogs)
-
-    Two-part names (HMS) pass through unchanged.
+        (lossy — collisions across catalogs).
     """
     parts = dbx_full_name.split(".")
     if len(parts) == 2:
-        # HMS-style db.table — pass through (already 2-part)
+        # HMS-style db.table — no source catalog. On AIDP a 2-level name resolves
+        # in the default catalog; qualify it explicitly for catalog-remap.
+        db, tbl = parts
+        if flatten_strategy == "catalog-remap":
+            return f"{default_catalog}.{db}.{tbl}"
         return dbx_full_name
     if len(parts) != 3:
         raise ValueError(f"Expected 2- or 3-part name, got: {dbx_full_name!r}")
 
     cat, sch, tbl = parts
+    if flatten_strategy == "catalog-remap":
+        cat_mapped = catalog_map.get(cat, default_catalog)
+        return f"{cat_mapped}.{sch}.{tbl}"
     cat_mapped = catalog_map.get(cat, cat)
     if flatten_strategy == "schema-prefix":
         return f"{cat_mapped}_{sch}.{tbl}"
@@ -209,9 +228,10 @@ def rewrite_table_ddl(
     catalog_map: dict[str, str],
     bucket_map: dict[str, tuple[str, str]],
     aidp_target_catalog: Optional[str] = None,
-    target_using: str = "parquet",
-    flatten_strategy: str = "schema-prefix",
-    location_strategy: str = "drop",
+    target_using: Optional[str] = None,
+    flatten_strategy: str = "catalog-remap",
+    location_strategy: str = "auto",
+    default_catalog: str = "default",
 ) -> RewriteResult:
     """Build an AIDP CREATE TABLE statement from a Databricks UC/HMS table dict.
 
@@ -220,14 +240,18 @@ def rewrite_table_ddl(
     catalog_map: source-catalog -> target-catalog name mapping.
     bucket_map: source-S3-bucket -> (oci-bucket, oci-namespace).
     aidp_target_catalog: name of the AIDP catalog (or None).
-    target_using: AIDP storage format (default 'parquet'; 'iceberg' if opted in).
-    flatten_strategy: see rewrite_full_name().
+    target_using: explicit AIDP storage format OVERRIDE. Default None = preserve
+        the source format (Delta stays Delta — AIDP supports Delta). Set e.g.
+        'parquet'/'iceberg' only to deliberately convert.
+    flatten_strategy: see rewrite_full_name() (default 'catalog-remap').
+    default_catalog: AIDP catalog for unmapped source catalogs / 2-part names.
     location_strategy:
-      - "drop":     omit LOCATION clause — let AIDP put the table in default location.
-        Recommended for MANAGED tables that came from cross-account Delta Sharing
-        (we can't read from their S3 anyway without credentials).
-      - "preserve": include the rewritten LOCATION (only viable for EXTERNAL tables
-        whose data we've physically moved into OCI Object Storage).
+      - "auto" (default): table-type-aware. EXTERNAL tables preserve + rewrite
+        their LOCATION (S3->OCI via bucket_map) so they stay external; MANAGED
+        tables omit LOCATION so they stay managed. This is the faithful default.
+      - "drop":     force-omit LOCATION for all tables (e.g. cross-account
+        Delta-Sharing managed tables whose S3 we can't read).
+      - "preserve": force-include the rewritten LOCATION for all tables.
 
     Raises UnsupportedDDL for table types AIDP can't replay safely
     (materialized views, streaming tables, share-based virtual tables).
@@ -251,7 +275,7 @@ def rewrite_table_ddl(
         raise UnsupportedDDL("R15_VIEW_DEFERRED", f"VIEW migration not yet implemented: {full_name}")
 
     # ── R01 rewrite name ──
-    aidp_full = rewrite_full_name(full_name, catalog_map, flatten_strategy)
+    aidp_full = rewrite_full_name(full_name, catalog_map, flatten_strategy, default_catalog)
     applied.append(RuleApplication(
         rule_id="R01_NAME_FLATTEN",
         object_name=full_name,
@@ -280,22 +304,33 @@ def rewrite_table_ddl(
     _partition_cols.sort(key=lambda c: c["partition_index"])
     partition_cols = [c["name"] for c in _partition_cols]
 
-    # ── R09 USING ──
-    if fmt == "DELTA":
+    # ── R09 USING — preserve source format unless an explicit override is given ──
+    src_fmt = fmt.lower()
+    if target_using and target_using.lower() != src_fmt:
         using_clause = f"USING {target_using}"
         applied.append(RuleApplication(
-            rule_id="R09_USING_DELTA",
+            rule_id="R09_USING_OVERRIDE",
             object_name=full_name,
-            before=f"USING DELTA",
+            before=f"USING {src_fmt}",
             after=using_clause,
         ))
+        effective_fmt = target_using.lower()
     else:
-        using_clause = f"USING {fmt.lower()}"
+        using_clause = f"USING {src_fmt}"
+        effective_fmt = src_fmt
+    target_is_delta = effective_fmt == "delta"
 
-    # ── R02/R03 LOCATION ──
+    # ── R02/R03 LOCATION (table-type-aware by default) ──
+    # "auto": EXTERNAL tables keep their (rewritten) LOCATION so they stay
+    # external; MANAGED tables omit LOCATION so they stay managed. An explicit
+    # "preserve"/"drop" overrides this per-run.
     location_clause = ""
     raw_loc = dbx_table.get("storage_location")
-    if location_strategy == "preserve" and raw_loc:
+    if location_strategy == "auto":
+        effective_loc_strategy = "preserve" if table_type == "EXTERNAL" else "drop"
+    else:
+        effective_loc_strategy = location_strategy
+    if effective_loc_strategy == "preserve" and raw_loc:
         rewritten = rewrite_location(raw_loc, bucket_map, aidp_target_catalog)
         if rewritten and rewritten != raw_loc:
             applied.append(RuleApplication(
@@ -315,7 +350,7 @@ def rewrite_table_ddl(
             ))
         if rewritten:
             location_clause = f"LOCATION '{rewritten}'"
-    elif location_strategy == "drop":
+    elif effective_loc_strategy == "drop":
         if raw_loc:
             applied.append(RuleApplication(
                 rule_id="R02_LOCATION_DROPPED",
@@ -327,12 +362,21 @@ def rewrite_table_ddl(
 
     # ── R10/R11/R13/R14 TBLPROPERTIES ──
     raw_props = dbx_table.get("properties") or {}
+    # ── TBLPROPERTIES ──
+    # Delta target → emit NO properties at all. A fresh Delta table needs none,
+    # and carrying any source property over risks failures on later fresh-data
+    # creation / data sync (several are also Delta-managed and non-settable —
+    # see is_dropped_property). Non-Delta target → keep custom properties and
+    # drop only delta.*/engine/HMS-internal junk.
     kept_props: dict[str, str] = {}
-    for k, v in raw_props.items():
-        if is_dropped_property(k):
-            dropped_props.append(k)
-        else:
-            kept_props[k] = str(v)
+    if target_is_delta:
+        dropped_props.extend(sorted(raw_props.keys()))
+    else:
+        for k, v in raw_props.items():
+            if is_dropped_property(k):
+                dropped_props.append(k)
+            else:
+                kept_props[k] = str(v)
 
     tbl_props_clause = ""
     if kept_props:
@@ -358,7 +402,8 @@ def rewrite_table_ddl(
         comment_clause = f"COMMENT '{tbl_comment.replace(chr(39), chr(39) * 2)}'"
 
     # ── assemble ──
-    # Use 2-part name for the CREATE statement
+    # aidp_full is the rewritten name (3-level catalog.schema.table under the
+    # default catalog-remap strategy, or 2-level for schema-prefix/-only).
     sql_parts = [f"CREATE TABLE IF NOT EXISTS {aidp_full} (\n{col_lines}\n)"]
     sql_parts.append(using_clause)
     if part_clause:
@@ -389,5 +434,10 @@ def schema_create_sql(aidp_schema_name: str, comment: str = "") -> str:
     the call returns status=ok). Workaround: never emit COMMENT on CREATE
     SCHEMA. Comment can be added post-create via ALTER SCHEMA SET PROPERTIES
     (`'comment' = '...'`) if needed.
+
+    aidp_schema_name may be catalog-qualified ("catalog.schema") under the
+    catalog-remap strategy or bare ("schema"). Each dotted part is quoted
+    independently so the dot is a namespace separator, not part of one name.
     """
-    return f"CREATE SCHEMA IF NOT EXISTS `{aidp_schema_name}`"
+    quoted = ".".join(f"`{p}`" for p in aidp_schema_name.split("."))
+    return f"CREATE SCHEMA IF NOT EXISTS {quoted}"

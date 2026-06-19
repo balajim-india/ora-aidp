@@ -473,6 +473,7 @@ def phase2_upload_files(
 
 def phase3_create_clusters_and_workflows(
     aidp: AidpClient,
+    dbx: DbxClient,
     graph: Graph,
     nb_target_paths: Dict[str, str],
     uri_to_aidp: Dict[str, str],
@@ -579,6 +580,71 @@ def phase3_create_clusters_and_workflows(
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
                 cluster_status_msgs.append(f"{jc_key} → FAILED ({e})")
 
+        # Step A2: existing_cluster_id references. DBX tasks can directly point
+        # at a standalone (non-job-scoped) DBX cluster by ID. For each unique
+        # one referenced by any task, fetch its spec from DBX, convert it, and
+        # create / reuse on AIDP — then map the DBX ID to the AIDP cluster key
+        # so convert_dbx_task can resolve them.
+        dbx_existing_to_aidp_key: Dict[str, str] = {}
+        existing_ids = sorted({
+            t.get("existing_cluster_id")
+            for t in settings.get("tasks", [])
+            if t.get("existing_cluster_id")
+        })
+        for existing_id in existing_ids:
+            if cluster_override_key:
+                dbx_existing_to_aidp_key[existing_id] = cluster_override_key
+                cluster_status_msgs.append(f"existing_cluster_id {existing_id} → REUSED override {cluster_override_key}")
+                continue
+            try:
+                dbx_cluster = dbx.get_cluster(existing_id)
+            except DbxExportError as e:
+                tprint(f"    [WARN] could not fetch DBX cluster {existing_id}: {e.reason}")
+                cluster_status_msgs.append(f"existing_cluster_id {existing_id} → FETCH_FAILED ({e.reason})")
+                continue
+            if not dbx_cluster:
+                tprint(f"    [WARN] DBX cluster {existing_id} returned None")
+                cluster_status_msgs.append(f"existing_cluster_id {existing_id} → NOT_FOUND")
+                continue
+            cluster_display = dbx_cluster.get("cluster_name") or f"existing_{existing_id}"
+            target_cluster_name = sanitize_cluster_name(cluster_display, prefix)
+            already_on_aidp = aidp.find_cluster_by_name(target_cluster_name)
+            if already_on_aidp:
+                dbx_existing_to_aidp_key[existing_id] = already_on_aidp.get("key")
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → REUSED {target_cluster_name} "
+                    f"({already_on_aidp.get('key')})"
+                )
+                continue
+            # The full clusters/get response has the same shape that convert_dbx_cluster
+            # already understands (autoscale, num_workers, spark_conf, init_scripts, etc.)
+            conv = convert_dbx_cluster(
+                new_cluster=dbx_cluster,
+                cluster_display_name=cluster_display,
+                prefix=prefix,
+            )
+            for k, v, why in conv.dropped_env + conv.dropped_conf:
+                tprint(f"    [drop] {k}={v}  ({why})")
+            attach_init_scripts(conv, uri_to_aidp)
+            try:
+                created = aidp.create_cluster(conv.aidp_payload)
+                aidp_key = created.get("key")
+                dbx_existing_to_aidp_key[existing_id] = aidp_key
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → CREATED {target_cluster_name} ({aidp_key})"
+                )
+                items = build_library_install_items(conv.library_refs, uri_to_aidp)
+                if items and aidp_key:
+                    try:
+                        aidp.install_cluster_libraries(aidp_key, items)
+                        tprint(f"    libraries installed on {aidp_key}: {len(items)} items")
+                    except AidpApiError as e:
+                        tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
+                        report.errors.append(f"library-install: {aidp_key}: {e}")
+            except AidpApiError as e:
+                tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
+                cluster_status_msgs.append(f"existing_cluster_id {existing_id} → FAILED ({e})")
+
         # Step B: workflow.
         existing_wf = aidp.find_workflow_by_name(aidp_workflow_name)
         if existing_wf and not overwrite_workflow:
@@ -592,25 +658,77 @@ def phase3_create_clusters_and_workflows(
             ))
             continue
 
-        if cluster_create_failed and not cluster_override_key:
-            tprint(f"  [FAIL] workflow creation blocked — cluster failed for {aidp_workflow_name}")
+        default_cluster_key = cluster_override_key or (
+            next(iter(dbx_key_to_aidp_key.values()), None)
+            or next(iter(dbx_existing_to_aidp_key.values()), None)
+        )
+
+        # Last-resort fallback: AIDP rejects workflow create when any task has
+        # cluster=null. If neither the override path nor the DBX-side cluster
+        # resolution produced anything (e.g. DBX clusters/get is not reachable
+        # from this PAT), scan AIDP for any existing cluster whose displayName
+        # starts with our prefix and reuse it. Keeps the isolation guarantee
+        # (prefix-only) and lets the workflow get created — user can swap in a
+        # different cluster manually after the fact if needed.
+        if not default_cluster_key:
+            prefix_match_key = None
+            prefix_match_name = None
+            try:
+                for c in aidp.list_clusters():
+                    dn = c.get("displayName") or ""
+                    if dn.startswith(f"{prefix}_"):
+                        prefix_match_key = c.get("key")
+                        prefix_match_name = dn
+                        break
+            except AidpApiError as e:
+                tprint(f"    [WARN] list_clusters failed during fallback lookup: {e}")
+            if prefix_match_key:
+                default_cluster_key = prefix_match_key
+                tprint(
+                    f"  [WARN] no DBX cluster could be resolved — falling back to existing "
+                    f"AIDP cluster '{prefix_match_name}' ({prefix_match_key}). "
+                    f"Override with --cluster-key to pick a different one."
+                )
+                cluster_status_msgs.append(
+                    f"fallback → REUSED {prefix_match_name} ({prefix_match_key})"
+                )
+                # Also fill in dbx_existing_to_aidp_key so per-task resolution
+                # in convert_dbx_task uses the same fallback consistently.
+                for _eid in existing_ids:
+                    dbx_existing_to_aidp_key.setdefault(_eid, prefix_match_key)
+
+        if not default_cluster_key:
+            tprint(
+                f"  [FAIL] no AIDP cluster available for {aidp_workflow_name} "
+                f"and no existing '{prefix}_*' cluster to fall back on — "
+                f"pass --cluster-key <existing-aidp-cluster-key> to override"
+            )
             report.jobs.append(JobResult(
                 dbx_job_id=job_id, dbx_job_name=dbx_name,
                 aidp_workflow_name=aidp_workflow_name,
                 status="FAILED",
-                failure_reason="cluster_create_failed",
+                failure_reason="no_cluster_available",
                 cluster_status="; ".join(cluster_status_msgs),
             ))
             continue
-
-        default_cluster_key = cluster_override_key or (
-            next(iter(dbx_key_to_aidp_key.values()), None)
-        )
+        # A job_cluster failed to create but another cluster resolved
+        # (default_cluster_key is truthy): convert_dbx_job will rebind tasks
+        # bound to the failed cluster onto the default cluster. That rebinding
+        # is otherwise silent, so warn loudly (the failure is also captured in
+        # cluster_status). Not a hard-fail — tasks not using the failed cluster
+        # are unaffected — but the operator must review before running.
+        if cluster_create_failed and not cluster_override_key:
+            tprint(f"  [WARN] one or more job_clusters failed to create for "
+                   f"{aidp_workflow_name}; tasks bound to them will be rebound to "
+                   f"the default cluster '{default_cluster_key}'. Review cluster_status.")
+            report.errors.append(
+                f"cluster-create-failed: {aidp_workflow_name}: tasks rebound to {default_cluster_key}")
         payload = convert_dbx_job(
             job_data=job_node.job_def,
             target_base=target_base,
             prefix=prefix,
             dbx_cluster_key_to_aidp_key=dbx_key_to_aidp_key,
+            dbx_existing_cluster_id_to_aidp_key=dbx_existing_to_aidp_key,
             aidp_default_cluster_key=default_cluster_key,
             force_pause_schedule=force_pause_schedule,
         )
@@ -943,7 +1061,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # ─── Phase 3: clusters + workflows ────────────────────────────
     tprint("Phase 3: creating clusters and workflows…")
     phase3_create_clusters_and_workflows(
-        aidp=aidp, graph=graph,
+        aidp=aidp, dbx=dbx, graph=graph,
         nb_target_paths=nb_target_paths, uri_to_aidp=uri_to_aidp,
         target_base=target_base, prefix=args.prefix,
         overwrite_workflow=args.overwrite,

@@ -35,10 +35,15 @@ import websocket  # websocket-client (sync)
 
 # ─── Configuration ───────────────────────────────────────────────────
 
-DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_CLUSTER_ID = "86120cc7-e5b0-4608-a377-92ae23e66549"
-DEFAULT_OCI_PROFILE = "NAVI"
+# No hardcoded customer config — this is generic code. The lake/workspace/
+# cluster identifiers have NO default and must be provided by the caller (passed
+# explicitly to AIDPSession, or set on these module globals at runtime, e.g. by
+# job_migrate_from_workflow). Only the OCI profile defaults — to "DEFAULT", the
+# standard ~/.oci/config profile name.
+DEFAULT_LAKE_OCID = None
+DEFAULT_WORKSPACE_ID = None
+DEFAULT_CLUSTER_ID = None
+DEFAULT_OCI_PROFILE = "DEFAULT"
 
 REGION_MAP = {
     "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
@@ -346,18 +351,30 @@ def make_kernel_info_request(msg_id: str, session_id: str) -> bytes:
 class AIDPSession:
     """Manages a WebSocket connection to an AIDP PySpark kernel."""
 
-    def __init__(self, lake_ocid: str = DEFAULT_LAKE_OCID,
-                 workspace_id: str = DEFAULT_WORKSPACE_ID,
-                 cluster_id: str = DEFAULT_CLUSTER_ID,
-                 oci_profile: str = DEFAULT_OCI_PROFILE,
+    def __init__(self, lake_ocid: str = None,
+                 workspace_id: str = None,
+                 cluster_id: str = None,
+                 oci_profile: str = None,
                  session_name: str = "aidp_executor_session"):
-        self.lake_ocid = lake_ocid
-        self.workspace_id = workspace_id
-        self.cluster_id = cluster_id
-        self.oci_profile = oci_profile
+        # Resolve from the live module globals at CALL time (not import time) so
+        # a runtime override of DEFAULT_* takes effect. lake/workspace/cluster
+        # have no hardcoded default and must be provided; only profile defaults.
+        self.lake_ocid = lake_ocid if lake_ocid is not None else DEFAULT_LAKE_OCID
+        self.workspace_id = workspace_id if workspace_id is not None else DEFAULT_WORKSPACE_ID
+        self.cluster_id = cluster_id if cluster_id is not None else DEFAULT_CLUSTER_ID
+        self.oci_profile = oci_profile if oci_profile is not None else DEFAULT_OCI_PROFILE
         self._session_name = session_name
 
-        self.region = get_region_from_ocid(lake_ocid)
+        _missing = [n for n, v in (("lake_ocid", self.lake_ocid),
+                                   ("workspace_id", self.workspace_id),
+                                   ("cluster_id", self.cluster_id)) if not v]
+        if _missing:
+            raise ValueError(
+                f"AIDPSession requires {', '.join(_missing)} — pass explicitly or set "
+                f"aidp_executor.DEFAULT_* before constructing. This is generic code with "
+                f"no hardcoded environment config.")
+
+        self.region = get_region_from_ocid(self.lake_ocid)
         self.aidp_endpoint = f"https://aidp.{self.region}.oci.oraclecloud.com"
         self.ws_host = f"c1.ws.aidp.{self.region}.oci.oraclecloud.com"
 

@@ -218,7 +218,7 @@ def clone_workflow(job_data, registry):
     resolved = []
     unresolved = []
 
-    # Deep-copy tasks, swap notebookPath
+    # Deep-copy tasks, swap notebookPath to the migrated location.
     cloned_tasks = []
     for task in job_data.get("tasks", []):
         if task.get("type") != "NOTEBOOK_TASK":
@@ -227,8 +227,12 @@ def clone_workflow(job_data, registry):
 
         original_path = task.get("notebookPath", "")
         migrated = resolve_migrated_path(original_path, registry)
-
         if migrated:
+            # Collapse accidental // (an OUTPUT_BASE trailing-slash artifact,
+            # e.g. /Workspace/ai_dbx_migrated//ai_tool_...): AIDP parses the path
+            # into nodes and rejects the empty segment as "empty node name @27"
+            # (27 = the character position of the second slash).
+            migrated = re.sub(r"(?<!:)/{2,}", "/", migrated)
             resolved.append((task["taskKey"], original_path, migrated))
         else:
             unresolved.append((task["taskKey"], original_path))

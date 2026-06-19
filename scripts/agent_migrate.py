@@ -49,13 +49,16 @@ from aidp_executor import AIDPSession, format_outputs, get_oci_signer
 
 # ─── Configuration ────────────────────────────────────────────────────
 
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/actions/downloadFileMeta"
-UPLOAD_FOLDER_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/objects"
-OCI_PROFILE = "NAVI"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+# Generic — no hardcoded customer/AIDP-instance config. Set at runtime
+# (job_migrate_from_workflow overrides these and recomputes the URLs). Profile
+# defaults to "DEFAULT"; lake/workspace/cluster are required (no default).
+AIDP_BASE = None
+DATALAKE_OCID = None
+WORKSPACE_ID = None
+DOWNLOAD_META_URL = None  # recomputed once DATALAKE_OCID/WORKSPACE_ID are set
+UPLOAD_FOLDER_URL = None
+OCI_PROFILE = "DEFAULT"
+DEFAULT_CLUSTER = None
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_FOLDER = "agent-migrated"
 
@@ -597,6 +600,39 @@ cannot be resolved with these substitutions, call make_note() with the specific 
 return the cell as-is.
 
 
+TRINO / ATHENA (pyathena) → AIDP SPARK CATALOG:
+AWS Athena and Trino/Presto are external query engines NOT available on AIDP. Do NOT
+install or connect to them (pyathena = AWS-only; trino needs an unreachable endpoint).
+The same tables they query are registered in the AIDP Spark catalog — read via Spark.
+Apply these substitutions (preserve %scala if present; default is Python):
+  - REMOVE/comment the client imports: `from pyathena import connect`,
+    `from pyathena.pandas.util import as_pandas`, `import trino` (+ any
+    try/except `!pip install pyathena|trino` bootstrap — pip in cell code is forbidden).
+  - REMOVE the connection object:
+      pyathena: conn = connect(s3_staging_dir=..., region_name=...)
+      trino:    conn = trino.dbapi.connect(host=..., port=..., catalog=..., schema=...)
+  - REWRITE the query execution onto Spark, KEEPING the SQL text:
+      pd.read_sql(QUERY, conn)            → spark.sql(QUERY).toPandas()   # keep pandas shape
+      cur=conn.cursor(); cur.execute(QUERY); cur.fetchall()
+                                          → spark.sql(QUERY).collect()
+      as_pandas(cursor)                   → spark.sql(QUERY).toPandas()
+  - TABLE NAMES in QUERY: keep `schema.table` (it resolves in the AIDP catalog). For
+    trino `catalog.schema.table`, DROP the leading trino catalog → `schema.table`.
+    (This is a TABLE READ — the "table reads stay as table reads" rule applies; never
+    convert to a path read.)
+  - SQL DIALECT: the QUERY is Presto/Trino/Athena SQL. Most ANSI SQL runs unchanged in
+    Spark SQL. For engine-specific functions that error, translate to the Spark equivalent
+    (e.g. approx_distinct→approx_count_distinct, cardinality→size, cast/date_format diffs).
+    `great_circle_distance(...)` has NO Spark builtin — reimplement via Haversine. If a
+    function cannot be translated, call make_note() with the specific function.
+  - VALIDATE first: confirm the referenced table exists (describe_table / search_catalog)
+    before rewriting; if NOT found, make_note() and leave the cell as-is (do not invent a path).
+  - DORMANT IMPORTS: if pyathena/trino are imported but never used to query (dead import),
+    just comment the import line + make_note(); do NOT install, do NOT add a connection.
+After applying, the cell must have ZERO references to: pyathena, trino, connect(,
+s3_staging_dir, as_pandas. If it can't be resolved, make_note() and return the cell as-is.
+
+
 CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
 The fix you write here is PERSISTED to the saved notebook forever. Apply ONLY the
 documented migration substitutions (dbutils.* → oidlUtils.*/aidp_compat.*, s3://→OCI,
@@ -991,7 +1027,10 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Replace spark_catalog.x.y with x.y throughout the cell
 - Table not found / AnalysisException on table lookup:
   AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
-  If a table name is 2-part (schema.table), try default.schema.table — that is the ONLY fix.
+  If a table name is 2-part (schema.table), try default.schema.table.
+  If a table name is 3-part with catalog `main` (or any source catalog that does not exist on
+  AIDP), replace ONLY the catalog with `default`, keeping schema and table unchanged
+  (e.g. main.ceal_fde_team.t -> default.ceal_fde_team.t). These are the ONLY fixes.
   Do NOT explore, search, or guess alternative table names. Tables match exactly or they don't exist.
   If the 3-part name also fails, use make_note to record the missing table and keep original code.
 - ModuleNotFoundError / No module named:
@@ -1554,26 +1593,17 @@ def _download_notebook_source(path: str):
 
     Returns the notebook dict on success, or None if not found.
     Raises on network/auth errors.
+
+    Uses the module-level DOWNLOAD_META_URL + signer() — both configured at
+    runtime for the active deployment (job_migrate_from_workflow overrides them).
+    No hardcoded environment, so this targets whatever lake/workspace/profile
+    the run is using (previously it always hit a fixed Navi/Mumbai workspace).
     """
     import requests as _requests
-    import oci as _oci
-
-    config = _oci.config.from_file(profile_name="NAVI")
-    _signer = _oci.signer.Signer(
-        tenancy=config["tenancy"], user=config["user"],
-        fingerprint=config["fingerprint"],
-        private_key_file_location=config["key_file"],
-    )
-    DATALAKE = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-    WS = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-    url = (
-        f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831/dataLakes/{DATALAKE}"
-        f"/workspaces/{WS}/actions/downloadFileMeta"
-    )
 
     for try_path in [path, path + ".ipynb" if not path.endswith(".ipynb") else path]:
         headers = {"Content-Type": "application/json", "path": try_path, "type": "NOTEBOOK"}
-        resp = _requests.post(url, auth=_signer, headers=headers, data="")
+        resp = _requests.post(DOWNLOAD_META_URL, auth=signer(), headers=headers, data="")
         if resp.status_code == 200:
             par_url = resp.json().get("parUrl")
             if par_url:
@@ -2030,48 +2060,68 @@ def _extract_output(result: dict) -> str:
 
 
 async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
-                                          max_retries: int = 5):
-    """Run an Anthropic messages.create call with retries on 529 Overloaded.
+                                          max_retries: int = 5,
+                                          grammar_max_retries: int = 3):
+    """Run an Anthropic messages.create call with retries on transient errors.
 
     create_fn: a no-arg callable that synchronously invokes claude().messages.create(...)
                and returns the response object.
     log_fn:    optional callback(msg: str) for retry-progress logging.
-    max_retries: number of retry ATTEMPTS after the initial call (default 5,
+    max_retries: 529-Overloaded retry ATTEMPTS after the initial call (default 5,
                 so up to 6 total tries with backoff ~1s, 2s, 4s, 8s, 16s).
+    grammar_max_retries: retry ATTEMPTS for "Grammar compilation timed out" (default 3).
 
     Behavior:
     - On success, returns the response.
     - On Anthropic 529 ("Overloaded"), waits with exponential backoff + jitter and retries.
-    - On any other error (e.g. "prompt is too long", invalid_request_error, etc.),
+    - On "Grammar compilation timed out" (a 400 invalid_request_error): the API timed out
+      SERVER-SIDE compiling the tool-schema grammar — transient (the same schemas compile
+      fine on a retry; verified: sibling tasks using the identical tool set succeed). Without
+      a retry, ONE such timeout aborts an entire notebook task (0 cells migrated). Retry with
+      backoff up to grammar_max_retries before giving up.
+    - On any other error (e.g. "prompt is too long", other invalid_request_error, etc.),
       re-raises immediately so the caller's existing error-handling logic still runs.
-    - If 529 persists after max_retries, raises RuntimeError chained from the last 529.
+    - If a retried error persists past its budget, raises RuntimeError chained from the last one.
     """
     import asyncio
     import random
-    last_exc = None
-    for attempt in range(max_retries + 1):
+    attempt_529 = 0
+    attempt_grammar = 0
+    while True:
         try:
             return await loop.run_in_executor(None, create_fn)
         except Exception as exc:
             exc_str = str(exc)
-            # Only retry transient overload errors. Match Anthropic's specific
-            # error markers (avoid matching incidental "529" substrings in user
-            # error messages). Everything else propagates so the caller
-            # (e.g. context-overflow handler) can react appropriately.
+            # Match Anthropic's specific error markers (avoid matching incidental
+            # substrings in user error messages). Anything not matched propagates so
+            # the caller (e.g. context-overflow handler) can react appropriately.
             is_529 = ("Error code: 529" in exc_str) or ("overloaded_error" in exc_str)
-            if not is_529:
-                raise
-            last_exc = exc
-            if attempt >= max_retries:
-                raise RuntimeError(
-                    f"Anthropic 529 Overloaded persisted after {max_retries} retries. "
-                    f"Last error: {exc}"
-                ) from exc
-            wait = (2 ** attempt) + random.random()
-            if log_fn:
-                log_fn(f"Anthropic 529 Overloaded — retry {attempt + 1}/{max_retries} in {wait:.1f}s")
+            is_grammar = "Grammar compilation timed out" in exc_str
+            if is_529:
+                if attempt_529 >= max_retries:
+                    raise RuntimeError(
+                        f"Anthropic 529 Overloaded persisted after {max_retries} retries. "
+                        f"Last error: {exc}"
+                    ) from exc
+                wait = (2 ** attempt_529) + random.random()
+                label = f"Anthropic 529 Overloaded — retry {attempt_529 + 1}/{max_retries} in {wait:.1f}s"
+                attempt_529 += 1
+            elif is_grammar:
+                if attempt_grammar >= grammar_max_retries:
+                    raise RuntimeError(
+                        f"Anthropic 'Grammar compilation timed out' persisted after "
+                        f"{grammar_max_retries} retries. Last error: {exc}"
+                    ) from exc
+                wait = (2 ** attempt_grammar) + random.random()
+                label = (f"Anthropic Grammar compilation timed out (transient) — "
+                         f"retry {attempt_grammar + 1}/{grammar_max_retries} in {wait:.1f}s")
+                attempt_grammar += 1
             else:
-                print(f"  [tools] Anthropic 529 Overloaded — retry {attempt + 1}/{max_retries} in {wait:.1f}s")
+                raise
+            if log_fn:
+                log_fn(label)
+            else:
+                print(f"  [tools] {label}")
             await asyncio.sleep(wait)
 
 

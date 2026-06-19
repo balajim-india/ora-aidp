@@ -67,27 +67,41 @@ def convert_dbx_task(
     dbx_task: Dict[str, Any],
     target_base: str,
     dbx_cluster_key_to_aidp_key: Dict[str, str],
+    dbx_existing_cluster_id_to_aidp_key: Optional[Dict[str, str]] = None,
     force_no_retries: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Convert a single DBX task. Returns None if unsupported task type."""
+    """Convert a single DBX task. Returns None if unsupported task type.
+
+    Cluster resolution checks BOTH registries in this order:
+      1. task.job_cluster_key → dbx_cluster_key_to_aidp_key (inline job_clusters[])
+      2. task.existing_cluster_id → dbx_existing_cluster_id_to_aidp_key
+         (standalone DBX clusters referenced by ID — phase 3 fetches their
+         spec and creates AIDP equivalents)
+    """
     task_key = sanitize_task_key(dbx_task.get("task_key", ""))
     depends = _convert_depends_on(dbx_task.get("depends_on", []))
 
     # Map cluster.
-    job_cluster_key = dbx_task.get("job_cluster_key")
     cluster = None
+    job_cluster_key = dbx_task.get("job_cluster_key")
+    existing_cluster_id = dbx_task.get("existing_cluster_id")
     if job_cluster_key and job_cluster_key in dbx_cluster_key_to_aidp_key:
         cluster = {"clusterKey": dbx_cluster_key_to_aidp_key[job_cluster_key]}
+    elif existing_cluster_id and dbx_existing_cluster_id_to_aidp_key \
+            and existing_cluster_id in dbx_existing_cluster_id_to_aidp_key:
+        cluster = {"clusterKey": dbx_existing_cluster_id_to_aidp_key[existing_cluster_id]}
 
     run_if = dbx_task.get("run_if") or "ALL_SUCCESS"
     # Reference cell 88: ALL_DONE with no deps → ALL_SUCCESS
     if run_if == "ALL_DONE" and not depends:
         run_if = "ALL_SUCCESS"
 
-    # Respect DBX's task-level timing/retry settings. Default to 10 hours
-    # when DBX has no timeout (workflows commonly omit it). AIDP rejects 0
-    # here, so any falsy value becomes the default.
-    timeout = dbx_task.get("timeout_seconds") or 36000
+    # Respect DBX's task-level timing/retry settings, but clamp the timeout
+    # to a 10-hour floor: a freshly-exported workflow on AIDP often needs
+    # more time than the DBX original, and a short DBX timeout would just
+    # cause spurious task failures. Larger DBX timeouts pass through unchanged.
+    # AIDP rejects 0 here too, so any falsy value becomes the floor.
+    timeout = max(dbx_task.get("timeout_seconds") or 0, 36000)
     if force_no_retries:
         # A freshly-exported workflow is not yet known to run cleanly on AIDP;
         # retries would just re-run failing tasks and waste compute (same
@@ -181,6 +195,7 @@ def convert_dbx_job(
     target_base: str,
     prefix: str,
     dbx_cluster_key_to_aidp_key: Dict[str, str],
+    dbx_existing_cluster_id_to_aidp_key: Optional[Dict[str, str]] = None,
     aidp_default_cluster_key: Optional[str] = None,
     force_pause_schedule: bool = True,
 ) -> Dict[str, Any]:
@@ -201,9 +216,14 @@ def convert_dbx_job(
 
     tasks = []
     for t in settings.get("tasks", []):
-        converted = convert_dbx_task(t, target_base, dbx_cluster_key_to_aidp_key)
+        converted = convert_dbx_task(
+            t, target_base,
+            dbx_cluster_key_to_aidp_key,
+            dbx_existing_cluster_id_to_aidp_key=dbx_existing_cluster_id_to_aidp_key,
+        )
         if converted:
-            # Default cluster fallback if task had no job_cluster_key.
+            # Default cluster fallback if task had no job_cluster_key
+            # AND no existing_cluster_id we could map.
             if not converted.get("cluster") and aidp_default_cluster_key:
                 converted["cluster"] = {"clusterKey": aidp_default_cluster_key}
             tasks.append(converted)
@@ -218,8 +238,10 @@ def convert_dbx_job(
         "jobClusters": job_clusters,
         "tasks": tasks,
         "parameters": job_params,
-        # Respect DBX job-level timeout. Default to 10 hours when missing.
-        "timeoutSeconds": settings.get("timeout_seconds") or 36000,
+        # Clamp job-level timeout to a 10-hour floor (same rationale as task
+        # timeouts above — freshly-exported workflows on AIDP often need more
+        # headroom). Larger DBX values pass through.
+        "timeoutSeconds": max(settings.get("timeout_seconds") or 0, 36000),
     }
     sched = _convert_schedule(settings.get("schedule"), force_pause=force_pause_schedule)
     if sched:

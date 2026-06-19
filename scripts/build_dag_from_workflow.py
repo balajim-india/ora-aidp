@@ -59,11 +59,14 @@ from build_dag import (
 
 # ─── AIDP Environment Defaults ──────────────────────────────────────
 
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_OCI_PROFILE = "NAVI"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+# Generic — no hardcoded customer/AIDP-instance config. AIDP_BASE is derived
+# from the lake-OCID region (see _get_region); lake/workspace/cluster are
+# required (no default); OCI profile defaults to "DEFAULT".
+AIDP_BASE = None
+DEFAULT_LAKE_OCID = None
+DEFAULT_WORKSPACE_ID = None
+DEFAULT_OCI_PROFILE = "DEFAULT"
+DEFAULT_CLUSTER = None
 
 
 # ─── AIDP Job API ───────────────────────────────────────────────────
@@ -458,10 +461,10 @@ async def main():
                              "deps are re-rooted and validated under <target-base>/notebooks "
                              "(default: %(default)s)")
     # AIDP environment
-    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,
-                        help="AIDP data lake OCID (default: %(default)s)")
-    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID,
-                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None,
+                        help="AIDP data lake OCID (required)")
+    parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID, required=DEFAULT_WORKSPACE_ID is None,
+                        help="AIDP workspace UUID (required)")
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
                         help="OCI config profile (default: %(default)s)")
     args = parser.parse_args()

@@ -77,18 +77,54 @@ def _parse_catalog_map(s: str | None) -> dict[str, str]:
 
 
 def _ensure_aidp_schemas(pack: dict, catalog_map: dict[str, str],
-                        flatten_strategy: str) -> list[str]:
-    """Compute the unique AIDP schema names we need to create."""
+                        flatten_strategy: str, default_catalog: str = "default") -> list[str]:
+    """Compute the unique AIDP schema names we need to create.
+
+    For catalog-remap these are catalog-qualified ("catalog.schema"); for the
+    flatten strategies they are bare schema names.
+    """
     out: set[str] = set()
     for sch in pack.get("schemas", []):
         cat = sch["catalog_name"]
         s = sch["name"]
-        if flatten_strategy == "schema-prefix":
+        if flatten_strategy == "catalog-remap":
+            cat_mapped = catalog_map.get(cat, default_catalog)
+            out.add(f"{cat_mapped}.{s}")
+        elif flatten_strategy == "schema-prefix":
             cat_mapped = catalog_map.get(cat, cat)
             out.add(f"{cat_mapped}_{s}")
         else:
             out.add(s)
     return sorted(out)
+
+
+def _extract_results(outs) -> list | None:
+    """Pull our [["OK"|"ERR", ...], ...] results list out of AIDP cell outputs.
+
+    Unwraps the AIDP output wrapper ([{"type":"TEXT_PLAIN","value":"..."}]) and
+    scans for the printed JSON results line, validating its shape so the wrapper
+    itself (a list of dicts) is never mistaken for results — that mismatch was
+    the source of the `KeyError: 0` during table creation.
+    """
+    from context_tools import _unwrap_aidp_text
+    for o in outs:
+        if not (isinstance(o, dict) and o.get("text")):
+            continue
+        text = _unwrap_aidp_text(o["text"]).strip()
+        for line in reversed(text.split("\n")):
+            line = line.strip()
+            if not line.startswith("["):
+                continue
+            try:
+                cand = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(cand, list) and (
+                not cand
+                or (isinstance(cand[0], list) and cand[0] and cand[0][0] in ("OK", "ERR"))
+            ):
+                return cand
+    return None
 
 
 async def replay(pack_path: str, args) -> dict:
@@ -146,7 +182,7 @@ async def replay(pack_path: str, args) -> dict:
     # to be discarded on session teardown. Single-batch keeps the entire DDL
     # series in one execution context that commits atomically. Verified
     # 2026-06-04: per-statement loop fails to persist, single-batch persists.
-    schemas_to_create = _ensure_aidp_schemas(pack, catalog_map, args.flatten_strategy)
+    schemas_to_create = _ensure_aidp_schemas(pack, catalog_map, args.flatten_strategy, args.default_catalog)
     print(f"[migrate] creating {len(schemas_to_create)} schemas (batched): {schemas_to_create}")
     if not args.dry_run and schemas_to_create:
         batch_py = "import json\n_results = []\n"
@@ -162,19 +198,15 @@ async def replay(pack_path: str, args) -> dict:
         try:
             exec_result = await session.execute(batch_py, timeout=300)
             outs = exec_result.get("outputs", [])
-            for o in outs:
-                if isinstance(o, dict) and o.get("text"):
-                    try:
-                        parsed = json.loads(o["text"].strip().split("\n")[-1])
-                        for r in parsed:
-                            if r[0] == "OK":
-                                manifest["schemas_created"].append(r[1])
-                                manifest["stats"]["schemas_created"] += 1
-                                print(f"[migrate] schema OK: {r[1]}")
-                            else:
-                                manifest["errors"].append({"stage": "schema", "schema": r[1], "error": r[2]})
-                    except (json.JSONDecodeError, IndexError):
-                        pass
+            parsed = _extract_results(outs)
+            for r in (parsed or []):
+                if r[0] == "OK":
+                    manifest["schemas_created"].append(r[1])
+                    manifest["stats"]["schemas_created"] += 1
+                    print(f"[migrate] schema OK: {r[1]}")
+                else:
+                    manifest["errors"].append({"stage": "schema", "schema": r[1],
+                                               "error": r[2] if len(r) > 2 else ""})
         except Exception as e:
             manifest["errors"].append({"stage": "schema_batch", "error": f"{type(e).__name__}: {e}"})
     elif args.dry_run:
@@ -208,6 +240,7 @@ async def replay(pack_path: str, args) -> dict:
                 target_using=args.target_using,
                 flatten_strategy=args.flatten_strategy,
                 location_strategy=args.location_strategy,
+                default_catalog=args.default_catalog,
             )
         except UnsupportedDDL as e:
             manifest["skipped"].append({"table": full, "reason": str(e), "rule_id": e.rule_id})
@@ -255,19 +288,7 @@ async def replay(pack_path: str, args) -> dict:
             try:
                 exec_result = await session.execute(batch_py, timeout=600)
                 outs = exec_result.get("outputs", [])
-                parsed = None
-                for o in outs:
-                    if isinstance(o, dict) and o.get("text"):
-                        text = o["text"].strip()
-                        for line in text.split("\n"):
-                            if line.startswith("[[") or line.startswith("["):
-                                try:
-                                    parsed = json.loads(line)
-                                    break
-                                except json.JSONDecodeError:
-                                    continue
-                        if parsed:
-                            break
+                parsed = _extract_results(outs)
                 if parsed is None:
                     print(f"[migrate] chunk {chunk_idx//CHUNK_SIZE + 1}: WARN no JSON output")
                 else:
@@ -353,12 +374,24 @@ def main():
     ap.add_argument("--aidp-profile", default="AIDP_API")
     ap.add_argument("--out-manifest", required=True)
     ap.add_argument("--out-report", required=True)
-    ap.add_argument("--catalog-map", default="", help="src=tgt,src2=tgt2")
+    ap.add_argument("--catalog-map", default="",
+                    help="Per-catalog override: src=tgt,src2=tgt2 (e.g. main=default). "
+                         "Unmapped source catalogs fall back to --default-catalog.")
+    ap.add_argument("--default-catalog", default="default",
+                    help="AIDP catalog for source catalogs not in --catalog-map "
+                         "(and for 2-part HMS names). Default: default")
     ap.add_argument("--bucket-map", default="", help="Path to S3->OCI CSV")
-    ap.add_argument("--flatten-strategy", default="schema-prefix",
-                    choices=["schema-prefix", "schema-only"])
-    ap.add_argument("--location-strategy", default="drop", choices=["drop", "preserve"])
-    ap.add_argument("--target-using", default="parquet")
+    ap.add_argument("--flatten-strategy", default="catalog-remap",
+                    choices=["catalog-remap", "schema-prefix", "schema-only"],
+                    help="catalog-remap (default): keep schema+table, remap catalog "
+                         "(3-level, AIDP supports it). schema-prefix/-only: 2-level flatten.")
+    ap.add_argument("--location-strategy", default="auto",
+                    choices=["auto", "drop", "preserve"],
+                    help="auto (default): EXTERNAL keeps rewritten LOCATION, MANAGED omits it. "
+                         "drop/preserve force one behavior for all tables.")
+    ap.add_argument("--target-using", default=None,
+                    help="Format OVERRIDE (e.g. parquet). Default: preserve source format "
+                         "(Delta stays Delta).")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 

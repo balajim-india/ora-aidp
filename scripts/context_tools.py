@@ -80,11 +80,12 @@ def _unwrap_aidp_text(raw_text: str) -> str:
 
     return raw_text
 
-# AIDP config for log fetching
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-OCI_PROFILE = "NAVI"
+# AIDP config for log fetching — generic, no hardcoded customer/instance values.
+# Set at runtime (job_migrate_from_workflow overrides these). Profile defaults to "DEFAULT".
+AIDP_BASE = None
+DATALAKE_OCID = None
+WORKSPACE_ID = None
+OCI_PROFILE = "DEFAULT"
 
 
 # ─── Catalog Context ─────────────────────────────────────────────────

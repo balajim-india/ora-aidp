@@ -90,14 +90,17 @@ def _compact_output_for_llm(text: str, max_chars: int = 6000) -> str:
 # ─── Config ───────────────────────────────────────────────────────────
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DOWNLOAD_META_URL = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/actions/downloadFileMeta"
-OCI_PROFILE = "NAVI"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
+# Generic tool — no hardcoded customer/AIDP-instance config. These are provided
+# at runtime via CLI args (required) or derived; main() applies them before use.
+# AIDP_BASE is derived from the datalake OCID region; OCI profile defaults to "DEFAULT".
+AIDP_BASE = None
+DATALAKE_OCID = None
+WORKSPACE_ID = None
+DOWNLOAD_META_URL = None  # recomputed in main() once DATALAKE_OCID/WORKSPACE_ID are set
+OCI_PROFILE = "DEFAULT"
+DEFAULT_CLUSTER = None
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-OUTPUT_BASE = "/Workspace/sid-rao-oracle/aidp-migration-tool-output"
+OUTPUT_BASE = None
 
 
 def build_oidlutils_bridge_snippet(output_base: str, job_name: str) -> str:
@@ -823,6 +826,21 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   They are not needed in AIDP — workflow parameters come through oidlUtils.parameters.
 - oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
   No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
+- TRINO / ATHENA (pyathena) → AIDP SPARK CATALOG: AWS Athena and Trino/Presto are external
+  query engines NOT available on AIDP. Do NOT install or connect to them (pyathena = AWS-only;
+  trino needs an unreachable endpoint). The same tables are registered in the AIDP Spark catalog
+  — read via Spark, KEEPING the SQL text:
+    from pyathena import connect / import trino / as_pandas / try-except !pip install  → comment out
+    conn = connect(...) / trino.dbapi.connect(...)                                      → remove
+    pd.read_sql(QUERY, conn)         → spark.sql(QUERY).toPandas()   # keep pandas shape
+    cur.execute(QUERY); cur.fetchall() → spark.sql(QUERY).collect()
+    as_pandas(cursor)                → spark.sql(QUERY).toPandas()
+  Table names in QUERY: keep schema.table (resolves in catalog); for trino catalog.schema.table
+  DROP the leading trino catalog → schema.table. This is a TABLE READ (never a path read). The
+  QUERY is Presto/Trino SQL — most ANSI SQL runs as-is in Spark SQL; translate engine-specific
+  functions (approx_distinct→approx_count_distinct, cardinality→size; great_circle_distance has
+  no Spark builtin → reimplement via Haversine) or make_note. If pyathena/trino are imported but
+  never used to query (dead import), just comment the import + make_note — do NOT install/connect.
 - COMMENTED-OUT CODE: Leave ALL commented-out code as-is. Do NOT uncomment, migrate, translate,
   or call tools (suggest_oci_path, explore_path, etc.) on code inside comments:
   Python: # line comments, triple-quoted strings (\"\"\"...\"\"\", '''...''')
@@ -1444,7 +1462,10 @@ CODE FIXES (direct replacements, no data loss):
 - datetime.now() / timedelta without import: Add from datetime import datetime, timedelta, date at cell top
 - spark_catalog.schema.table: Replace with schema.table (spark_catalog catalog does not exist on AIDP)
 - Table references: AIDP uses 3-part names (catalog.schema.table) with "default" as the catalog.
-  If a table name is 2-part (schema.table), try default.schema.table — that is the ONLY fix.
+  If a table name is 2-part (schema.table), try default.schema.table.
+  If a table name is 3-part with catalog `main` (or any source catalog that does not exist on
+  AIDP), replace ONLY the catalog with `default`, keeping schema and table unchanged
+  (e.g. main.ceal_fde_team.t -> default.ceal_fde_team.t). These are the ONLY fixes.
   Tables match exactly or they don't exist — do NOT explore, search variations, or guess names.
   If a table appears in VERIFIED TABLES as EXISTS, trust it — do NOT re-check.
   If a table does NOT exist after the 3-part name fix, use make_note to record it and keep
@@ -1719,6 +1740,67 @@ def _redirect_target_for_table(canonical: Tuple[str, str, str]) -> str:
     uses 'default' uniformly."""
     _, db, tbl = canonical
     return f"{_REDIRECT_TABLE_PREFIX}.{db}_{tbl}"
+
+
+# Clusters on which the write-redirect schema has been created + verified.
+# Per-CLUSTER, not per-process: each task may run on a different cluster, and
+# the sandbox schema must exist on whichever cluster a task executes on.
+_redirect_schema_ensured_clusters: set = set()
+
+async def _ensure_redirect_schema(session) -> None:
+    """Create the execution-time write-redirect sandbox schema if it is missing,
+    on the CURRENTLY CONNECTED cluster.
+
+    Redirected writes (see _REDIRECT_TABLE_PREFIX) land in this schema during
+    migration execution so source/production data is never touched. The schema
+    must exist before the first redirected write. MUST be called on a live
+    connection (session.cluster_id set) — it executes CREATE SCHEMA on the
+    cluster. Runs once per cluster (tracked in _redirect_schema_ensured_clusters);
+    each task may run on a different cluster, so this is invoked per task after
+    that task's connect. Each dotted part is backtick-quoted so the dot is a
+    namespace separator, not part of one identifier.
+    """
+    cluster_id = getattr(session, "cluster_id", None)
+    if cluster_id is None:
+        # No live connection — cannot create the schema on the cluster. Skip
+        # silently; the per-task caller invokes this again after connecting.
+        return
+    if cluster_id in _redirect_schema_ensured_clusters:
+        return
+    schema_name = _REDIRECT_TABLE_PREFIX.split(".")[-1]
+    quoted = ".".join(f"`{p}`" for p in _REDIRECT_TABLE_PREFIX.split("."))
+    # VERIFY, don't assume. A `CREATE SCHEMA IF NOT EXISTS` can return without
+    # raising yet leave the schema absent (observed on AIDP — the call silently
+    # no-ops, but the old code logged "ensured" regardless). So we check
+    # databaseExists after each create attempt instead of trusting the absence
+    # of an exception. Try the catalog-qualified form first, then a plain-name
+    # fallback; if the schema STILL doesn't exist, raise — a missing redirect
+    # target would let every redirected write fall through to the real table
+    # (data-safety hole) and fail %sql/spark writes with "no database ...".
+    attempts = (
+        (f'spark.sql("CREATE SCHEMA IF NOT EXISTS {quoted}")', "qualified"),
+        (f'spark.sql("CREATE SCHEMA IF NOT EXISTS `{schema_name}`")', "plain"),
+    )
+    for create_stmt, label in attempts:
+        probe = (
+            create_stmt + "\n"
+            f'print("REDIRECT_SCHEMA_EXISTS=" + str(spark.catalog.databaseExists("{schema_name}")))'
+        )
+        try:
+            result = await session.execute(probe, timeout=60)
+            out = format_outputs(result.get("outputs", [])) or ""
+        except Exception as e:
+            tprint(f"[redirect] WARN schema create ({label}) raised: {str(e)[:120]}")
+            continue
+        if "REDIRECT_SCHEMA_EXISTS=True" in out:
+            _redirect_schema_ensured_clusters.add(cluster_id)
+            tprint(f"[redirect] verified write-redirect schema exists: {_REDIRECT_TABLE_PREFIX} on cluster {cluster_id[:12]}... (via {label})")
+            return
+        tprint(f"[redirect] WARN schema {schema_name!r} not present after {label} create")
+    raise RuntimeError(
+        f"[redirect] write-redirect schema {_REDIRECT_TABLE_PREFIX!r} could not be created/verified "
+        f"on cluster {cluster_id}. Aborting: without it, redirected writes would fall through to real tables."
+    )
 
 
 # Match oci://bucket@namespace/suffix. Bucket and namespace are captured
@@ -3345,6 +3427,200 @@ def _detect_path_returning_to_identifier_regression(original: str, migrated: str
     return migrated
 
 
+# ── Deterministic rename-only Databricks → oidlUtils API rewrites ─────
+#
+# These are pure API renames (no semantic shift) that parent cells get via
+# CELL_MIGRATE_PROMPT but child cells (execute-first) would otherwise miss.
+# Applied to BOTH parent and child source so behaviour is consistent and does
+# NOT depend on a runtime crash to trigger an Opus rewrite. Unknown/exotic call
+# shapes are left UNCHANGED (they still resolve via the aidp_compat shim within
+# a session) rather than risk emitting wrong code.
+#
+# Covered:
+#   dbutils.notebook.exit(...)        -> oidlUtils.notebook.exit(...)
+#   dbutils.jobs.taskValues.set(k,v)  -> oidlUtils.parameters.setTaskValue(k, v)
+#   dbutils.jobs.taskValues.get(...)  -> oidlUtils.parameters.getParameter(key, default)
+#
+# taskValues matters for correctness, not just tidiness: at real workflow
+# runtime parent and child run as SEPARATE tasks/sessions, so the aidp_compat
+# /tmp shim does NOT propagate values across them — only oidlUtils.parameters
+# (AIDP-native) does. A child left on dbutils.jobs.taskValues silently breaks
+# the inter-task hand-off.
+
+# Left-boundary `(?<![\w.])` so a longer identifier ending in 'dbutils'
+# (e.g. `mydbutils`, `self.dbutils`) is NOT matched and mangled.
+_TV_SET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.set\s*\(')
+_TV_GET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.get\s*\(')
+
+
+def _match_close_paren(src: str, open_idx: int) -> int:
+    """Index of the ')' matching the '(' at open_idx (string-aware), or -1."""
+    depth = 0
+    instr = None
+    j = open_idx
+    while j < len(src):
+        c = src[j]
+        if instr:
+            if c == instr and src[j - 1] != "\\":
+                instr = None
+        elif c in ('"', "'"):
+            instr = c
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
+def _pos_is_commented(src: str, idx: int) -> bool:
+    """True if idx sits after an unquoted '#' on its own line (comment)."""
+    ls = src.rfind("\n", 0, idx) + 1
+    seg = src[ls:idx]
+    instr = None
+    for k, c in enumerate(seg):
+        if instr:
+            if c == instr and seg[k - 1] != "\\":
+                instr = None
+        elif c in ('"', "'"):
+            instr = c
+        elif c == '#':
+            return True
+    return False
+
+
+def _split_top_level_args(arg_str: str) -> list:
+    """Split a call's inner argument string on top-level commas, respecting
+    nested ()/[]/{} and string literals. Returns stripped arg strings."""
+    args = []
+    depth = 0
+    instr = None
+    cur = []
+    for k, c in enumerate(arg_str):
+        if instr:
+            cur.append(c)
+            if c == instr and arg_str[k - 1] != "\\":
+                instr = None
+        elif c in ('"', "'"):
+            instr = c
+            cur.append(c)
+        elif c in '([{':
+            depth += 1
+            cur.append(c)
+        elif c in ')]}':
+            depth -= 1
+            cur.append(c)
+        elif c == ',' and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+    if "".join(cur).strip():
+        args.append("".join(cur).strip())
+    return args
+
+
+def _classify_args(args: list, kw_names: set):
+    """Split args into (positionals, {kwarg: value}). Returns None if any
+    unknown kwarg is present (caller should leave the call unchanged)."""
+    positionals = []
+    kwargs = {}
+    for a in args:
+        m = re.match(r'^([A-Za-z_]\w*)\s*=\s*(.*)$', a, re.DOTALL)
+        # A leading "name=" is a kwarg only if name is a known parameter — this
+        # avoids misreading a positional expression like "a == b" or "x or y".
+        if m and m.group(1) in kw_names:
+            kwargs[m.group(1)] = m.group(2).strip()
+        elif m and m.group(1) in ("key", "value", "taskKey", "default", "debugValue"):
+            # known taskValues kw that doesn't belong to THIS method's set
+            return None
+        else:
+            positionals.append(a)
+    return positionals, kwargs
+
+
+def _reshape_taskvalues_set(args: list):
+    """dbutils.jobs.taskValues.set(key, value) → 'key, value' arg string, or None."""
+    classified = _classify_args(args, {"key", "value"})
+    if classified is None:
+        return None
+    pos, kw = classified
+    key = kw.get("key")
+    value = kw.get("value")
+    if key is None and pos:
+        key = pos.pop(0)
+    if value is None and pos:
+        value = pos.pop(0)
+    if pos or key is None or value is None:
+        return None
+    return f"{key}, {value}"
+
+
+def _reshape_taskvalues_get(args: list):
+    """dbutils.jobs.taskValues.get(taskKey, key, default, debugValue) →
+    'key' or 'key, default' arg string for getParameter, or None."""
+    classified = _classify_args(args, {"taskKey", "key", "default", "debugValue"})
+    if classified is None:
+        return None
+    pos, kw = classified
+    order = ["taskKey", "key", "default", "debugValue"]
+    vals = {n: kw.get(n) for n in order}
+    pi = 0
+    for n in order:
+        if vals[n] is None and pi < len(pos):
+            vals[n] = pos[pi]
+            pi += 1
+    if pi < len(pos) or vals["key"] is None:
+        return None
+    # taskKey is dropped (the AIDP bridge / native getParameter is flat, keyed
+    # by name only — consistent with CELL_MIGRATE_PROMPT's .get→getParameter rule).
+    default = vals["default"] if vals["default"] is not None else vals["debugValue"]
+    return vals["key"] if default is None else f'{vals["key"]}, {default}'
+
+
+def _rewrite_dbutils_api_renames(source: str) -> str:
+    """Deterministically rename the rename-only Databricks APIs to oidlUtils.
+    Idempotent (already-oidlUtils calls don't match) and comment-safe."""
+    for regex, target, reshaper in (
+        (_TV_SET_RE, "oidlUtils.parameters.setTaskValue", _reshape_taskvalues_set),
+        (_TV_GET_RE, "oidlUtils.parameters.getParameter", _reshape_taskvalues_get),
+    ):
+        search_from = 0
+        while True:
+            m = regex.search(source, search_from)
+            if not m:
+                break
+            if _pos_is_commented(source, m.start()):
+                search_from = m.end()
+                continue
+            open_idx = m.end() - 1
+            close_idx = _match_close_paren(source, open_idx)
+            if close_idx == -1:
+                search_from = m.end()
+                continue
+            new_args = reshaper(_split_top_level_args(source[open_idx + 1:close_idx]))
+            if new_args is None:
+                search_from = m.end()  # exotic shape — leave unchanged
+                continue
+            replacement = f"{target}({new_args})"
+            source = source[:m.start()] + replacement + source[close_idx + 1:]
+            search_from = m.start() + len(replacement)
+
+    # notebook.exit — pure rename (skip commented-out originals). Use a
+    # left-boundary regex (not str.replace) so `self.dbutils.notebook.exit(` /
+    # `mydbutils.notebook.exit(` are not mangled into `...oidlUtils...`.
+    _exit_re = re.compile(r'(?<![\w.])dbutils\.notebook\.exit\(')
+    out_lines = []
+    for line in source.split("\n"):
+        if line.lstrip().startswith("#"):
+            out_lines.append(line)
+        else:
+            out_lines.append(_exit_re.sub("oidlUtils.notebook.exit(", line))
+    return "\n".join(out_lines)
+
+
 # ── Internal Notebook Path Rewriting ─────────────────────────────────
 
 # Old staging base paths that must be replaced with the per-job MIGRATED_BASE.
@@ -3618,6 +3894,16 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     # migrated call (Scala native or Python) doesn't fail with
     # "timeoutSeconds is null or empty". Idempotent + safe to apply repeatedly.
     source = _fix_notebook_run_timeout(source)
+
+    # Rename-only API rewrites (taskValues, notebook.exit). Idempotent — safe to
+    # apply here even though parent cells also get these via CELL_MIGRATE_PROMPT.
+    source = _rewrite_dbutils_api_renames(source)
+
+    # Deterministic source-catalog → default remap in string literals (e.g.
+    # SCHEMA = "main.ceal_fde_team"). _to_three_part only catches call idents;
+    # this fixes literals in the SAVED notebook so they don't fail at runtime.
+    # No-op unless register_catalog_remap() was called (needs catalog manifest).
+    source = _apply_catalog_remap(source)
 
     return source
 
@@ -3958,7 +4244,20 @@ def _to_three_part(ident: str) -> tuple:
         return ident, False
     parts = clean.split(".")
     if len(parts) == 3:
-        return ident, False
+        # 3-part name. AIDP uses 'default' as the sole catalog, so remap a
+        # non-default source catalog (main, spark_catalog, hive_metastore, …)
+        # to 'default', keeping schema + table unchanged. This applies the same
+        # main→default rule the prompts use, but deterministically — so native
+        # %sql / spark.sql() / table-API paths get it too (not just Python the
+        # LLM rewrites). Already-'default' is a no-op.
+        if parts[0].lower() == "default":
+            return ident, False
+        if parts[-1].lower() in {"dual", "values", "lateral"}:
+            return ident, False
+        new = f"default.{parts[1]}.{parts[2]}"
+        if has_backticks:
+            new = ".".join(f"`{p}`" for p in new.split("."))
+        return new, True
     if parts[-1].lower() in {"dual", "values", "lateral"}:
         return ident, False
     if len(parts) == 2:
@@ -3968,6 +4267,55 @@ def _to_three_part(ident: str) -> tuple:
     if has_backticks:
         new = ".".join(f"`{p}`" for p in new.split("."))
     return new, True
+
+
+# ── Catalog-name remap in STRING LITERALS (source catalog → default) ──
+# _to_three_part only rewrites table-API/SQL *call* identifiers it can see in
+# the source. It cannot touch a string-literal assignment like
+#   SCHEMA = "main.ceal_fde_team"
+# that is later used to build a table name via an f-string. At exec time the
+# write-redirect masks this (so migration passes), but the SAVED notebook keeps
+# `main.` and FAILS at real runtime (no `main` catalog on AIDP). We fix the
+# SAVED code with an EXACT replacement driven by the catalog-migration manifest
+# (known source names only → zero over-match; generic, not a hardcoded catalog).
+_CATALOG_REMAP: Dict[str, str] = {}   # "main.ceal_fde_team" -> "default.ceal_fde_team"
+
+
+def register_catalog_remap(manifest_path: str, default_catalog: str = "default") -> None:
+    """Populate _CATALOG_REMAP from a catalog-migration manifest's schema_map /
+    table_map keys (source `cat.schema[.table]` names). Each source whose first
+    segment isn't already the default catalog maps to `<default>.<rest>`. No-op
+    if the manifest is missing/unreadable."""
+    global _CATALOG_REMAP
+    try:
+        with open(manifest_path) as f:
+            man = json.load(f)
+    except (OSError, ValueError) as e:
+        tprint(f"[catalog-remap] WARN could not load manifest {manifest_path}: {e}")
+        return
+    names = set()
+    names.update((man.get("schema_map") or {}).keys())
+    names.update((man.get("table_map") or {}).keys())
+    remap = {}
+    for src in names:
+        parts = src.split(".")
+        if len(parts) >= 2 and parts[0].lower() != default_catalog.lower():
+            remap[src] = default_catalog + "." + ".".join(parts[1:])
+    _CATALOG_REMAP = remap
+    if remap:
+        tprint(f"[catalog-remap] loaded {len(remap)} source→{default_catalog} name remap(s)")
+
+
+def _apply_catalog_remap(source: str) -> str:
+    """Exact-replace known source catalog.schema[.table] names with their
+    default-catalog form. Longest names first so 3-part names are handled before
+    the 2-part schema they contain. No-op until register_catalog_remap() runs."""
+    if not _CATALOG_REMAP or not source:
+        return source
+    for src in sorted(_CATALOG_REMAP, key=len, reverse=True):
+        if src in source:
+            source = source.replace(src, _CATALOG_REMAP[src])
+    return source
 
 
 _SQL_KEYWORDS_RE = re.compile(
@@ -4640,15 +4988,33 @@ def _ensure_dbutils_import(cells: list) -> list:
     if already:
         return cells
 
+    # Never inject the Python import into a line-magic cell. A %run cell must
+    # contain ONLY the %run line (AIDP parses it as a magic, not Python), and
+    # %scala runs in a different kernel; %sql/%sh/%pip are likewise not Python.
+    # Land the import in the first plain Python code cell instead.
+    _MAGIC_PREFIXES = ("%run", "%scala", "%sql", "%sh", "%pip", "%fs", "%md", "%%")
     for c in cells:
         if c.get("cell_type") == "code":
             src = "".join(c.get("source", []))
-            # Never inject Python imports into Scala cells — %scala cells run in a different kernel
-            if src.lstrip().startswith("%scala"):
+            if src.lstrip().startswith(_MAGIC_PREFIXES):
                 continue
             c["source"] = [_AIDP_IMPORT_LINE + src]
-            tprint("  [dbutils_import] injected aidp_compat import into first code cell")
+            tprint("  [dbutils_import] injected aidp_compat import into first Python code cell")
             return cells
+
+    # All code cells are magic cells — insert a dedicated import cell at the top.
+    import_cell = {
+        "cell_type": "code",
+        "metadata": {},
+        "execution_count": None,
+        "outputs": [],
+        "source": [_AIDP_IMPORT_LINE],
+    }
+    insert_at = next(
+        (i for i, c in enumerate(cells) if c.get("cell_type") == "code"), 0
+    )
+    cells.insert(insert_at, import_cell)
+    tprint("  [dbutils_import] inserted dedicated aidp_compat import cell (all code cells were magic cells)")
     return cells
 
 
@@ -5091,6 +5457,14 @@ except Exception as e:
             child_cell_outputs.append([])
             cells_ok += 1
             continue
+
+        # Deterministically rename the rename-only Databricks APIs (taskValues,
+        # notebook.exit) to their AIDP-native oidlUtils equivalents BEFORE
+        # execution. Parent cells get this via CELL_MIGRATE_PROMPT; child cells
+        # are execute-first, so without this they keep dbutils.jobs.taskValues —
+        # which only resolves via the in-session aidp_compat shim and does NOT
+        # propagate across separate workflow tasks at real runtime.
+        child_source = _rewrite_dbutils_api_renames(child_source)
 
         # The child cell is already pass-1 migrated (code-only).
         # Execute it directly. If it fails, THEN call Opus to fix.
@@ -8549,6 +8923,12 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
     tprint(f"Notebooks: {MIGRATED_BASE}/")
     tprint(f"{'='*60}")
 
+    # NOTE: the write-redirect sandbox schema is ensured PER TASK, right after
+    # that task's cluster connect (see the connect block below) — not here.
+    # Each task may run on a different cluster, and this point has no live
+    # connection in the per-task-connect (no --cluster) path, so a create here
+    # would silently no-op. _ensure_redirect_schema is idempotent per cluster.
+
     task_results = {}
     consecutive_nb_failures = 0
     task_counter = 0  # for numbered directory prefixes
@@ -8640,6 +9020,13 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                 await session.switch_cluster(task_cluster,
                                              session_name=f"aidp_mig_{job_name}_{task_key}")
                 tprint(f"  Cluster {task_cluster[:12]}... ready.")
+
+            # Ensure the write-redirect sandbox schema on THIS task's (now live)
+            # cluster before any redirected write runs. Idempotent per cluster —
+            # runs once per distinct cluster the job touches. Must be here (live
+            # connection), not job-level, since each task may use a different
+            # cluster and the no-cluster path has no connection until now.
+            await _ensure_redirect_schema(session)
 
             nb_path = task.get("resolved_path", task.get("notebook_path", ""))
             if task.get("resolution_status") == "NOT_FOUND":
@@ -9022,10 +9409,10 @@ async def main():
     # AIDP environment — override these for non-Navi deployments
     parser.add_argument("--aidp-base", default=AIDP_BASE,
                         help="AIDP REST endpoint base URL (default: %(default)s)")
-    parser.add_argument("--datalake-ocid", default=DATALAKE_OCID,
-                        help="AIDP data lake OCID (default: %(default)s)")
-    parser.add_argument("--workspace-id", default=WORKSPACE_ID,
-                        help="AIDP workspace UUID (default: %(default)s)")
+    parser.add_argument("--datalake-ocid", default=DATALAKE_OCID, required=DATALAKE_OCID is None,
+                        help="AIDP data lake OCID (required)")
+    parser.add_argument("--workspace-id", default=WORKSPACE_ID, required=WORKSPACE_ID is None,
+                        help="AIDP workspace UUID (required)")
     parser.add_argument("--oci-profile", default=OCI_PROFILE,
                         help="OCI config profile name in ~/.oci/config (default: %(default)s)")
     parser.add_argument("--output-base", default=OUTPUT_BASE,
@@ -9072,7 +9459,21 @@ async def main():
         AIDP_BASE = f"https://aidp.{_region}.oci.oraclecloud.com/20240831"
     WORKSPACE_ID    = args.workspace_id
     OCI_PROFILE     = args.oci_profile
-    OUTPUT_BASE     = args.output_base
+    # Strip trailing slash(es) so downstream f-strings like
+    # f"{OUTPUT_BASE}/{job_name}/..." don't produce a doubled slash (//), which
+    # leaks into migrated paths, the registry, task_values.json, and %run rewrites.
+    # Guard None: --output-base is not required here (defaults to None).
+    OUTPUT_BASE     = args.output_base.rstrip("/") if args.output_base else args.output_base
+
+    # The cell-execution session (cluster_session → AIDPSession) is created with
+    # only cluster_id and otherwise falls back to aidp_executor's module defaults.
+    # Override them to this run's target so execution hits the right lake/
+    # workspace/profile (session endpoint auto-derives from the lake region).
+    import aidp_executor as _ae
+    _ae.DEFAULT_LAKE_OCID = DATALAKE_OCID
+    _ae.DEFAULT_WORKSPACE_ID = WORKSPACE_ID
+    _ae.DEFAULT_OCI_PROFILE = OCI_PROFILE
+
     DOWNLOAD_META_URL = (f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}"
                          f"/actions/downloadFileMeta")
     _SIGNER = None  # reset so signer() picks up new OCI_PROFILE

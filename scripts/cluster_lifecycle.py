@@ -25,16 +25,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ─── AIDP Environment (same as other scripts) ──────────────────────────
 
-AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
-DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
-WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-OCI_PROFILE = "NAVI"
+# Generic — no hardcoded customer/AIDP-instance config; set at runtime
+# (job_migrate_from_workflow overrides these). Profile defaults to "DEFAULT".
+AIDP_BASE = None
+DATALAKE_OCID = None
+WORKSPACE_ID = None
+OCI_PROFILE = "DEFAULT"
 
-# aidp_compat wheel: install path (used when nothing is installed yet) and a
-# match prefix (used to recognize any already-installed aidp_compat version
-# so we don't trigger a reinstall when the user has manually upgraded).
-AIDP_COMPAT_WHL = "/Workspace/migration-dependencies/aidp_compat-0.5.0-py3-none-any.whl"
-AIDP_COMPAT_PREFIX = "/Workspace/migration-dependencies/aidp_compat-"
+# aidp_compat wheel. The actual file is resolved version-agnostically from
+# AIDP_COMPAT_DEPS_DIR at install time (resolve_aidp_compat_whl) so the toolkit
+# works with whatever aidp_compat-*.whl the user uploaded — no hardcoded version pin.
+AIDP_COMPAT_DEPS_DIR = "/Workspace/migration-dependencies"
+AIDP_COMPAT_PREFIX = f"{AIDP_COMPAT_DEPS_DIR}/aidp_compat-"
 
 
 def _is_aidp_compat_lib(path: str) -> bool:
@@ -56,6 +58,30 @@ def _get_signer():
             private_key_file_location=config["key_file"],
         )
     return _SIGNER
+
+
+def _list_workspace_objects(path: str) -> list:
+    """List items under a workspace folder (read-only). Returns [] on any error."""
+    url = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/objects"
+    try:
+        r = http_requests.get(url, params={"path": path}, auth=_get_signer(), timeout=30)
+        if r.status_code == 200:
+            return r.json().get("items", []) or []
+    except Exception:
+        pass
+    return []
+
+
+def resolve_aidp_compat_whl():
+    """Resolve the uploaded aidp_compat-*.whl in AIDP_COMPAT_DEPS_DIR
+    (version-agnostic). Returns the workspace path, or None if none present.
+    Used both for the preflight prerequisite check and at install time, so the
+    toolkit installs whatever version the user uploaded — no hardcoded pin."""
+    for it in _list_workspace_objects(AIDP_COMPAT_DEPS_DIR):
+        p = it.get("path", "")
+        if _is_aidp_compat_lib(p):
+            return p
+    return None
 
 
 def _cluster_url(cluster_id: str) -> str:
@@ -209,15 +235,25 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
     if healthy is not None:
         print(f"[cluster-lifecycle] aidp_compat already installed ({healthy.get('path','')}) on {cluster_id[:12]}...", flush=True)
         return
-    elif pending is not None:
+
+    # An install (or re-install) is needed — resolve the uploaded wheel
+    # version-agnostically. If it isn't there, this is a missing PREREQUISITE.
+    whl = resolve_aidp_compat_whl()
+    if whl is None:
+        raise RuntimeError(
+            f"PREREQUISITE NOT MET: no aidp_compat-*.whl found in {AIDP_COMPAT_DEPS_DIR} "
+            f"on this workspace. Upload the wheel (from aidp_compat/dist/) to "
+            f"{AIDP_COMPAT_DEPS_DIR} before migrating, then retry.")
+
+    if pending is not None:
         # PENDING / INSTALLING — let the poll loop wait for it
         print(f"[cluster-lifecycle] aidp_compat ({pending.get('path','')}) status is {pending.get('status','')}, waiting...", flush=True)
     elif failed is not None:
-        print(f"[cluster-lifecycle] aidp_compat ({failed.get('path','')}) status is {failed.get('status','')}, re-installing from {AIDP_COMPAT_WHL}...", flush=True)
-        install_library(cluster_id, AIDP_COMPAT_WHL)
+        print(f"[cluster-lifecycle] aidp_compat ({failed.get('path','')}) status is {failed.get('status','')}, re-installing from {whl}...", flush=True)
+        install_library(cluster_id, whl)
     else:
-        print(f"[cluster-lifecycle] aidp_compat not found on {cluster_id[:12]}..., installing from {AIDP_COMPAT_WHL}...", flush=True)
-        install_library(cluster_id, AIDP_COMPAT_WHL)
+        print(f"[cluster-lifecycle] aidp_compat not found on {cluster_id[:12]}..., installing from {whl}...", flush=True)
+        install_library(cluster_id, whl)
 
     # Poll until installed
     poll_interval = 15
@@ -242,8 +278,8 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
                 f"aidp_compat install FAILED on cluster {cluster_id} ({failed.get('path','')}): {msg}")
         else:
             # Library disappeared from list — re-install
-            print(f"[cluster-lifecycle] aidp_compat disappeared, re-installing from {AIDP_COMPAT_WHL}...", flush=True)
-            install_library(cluster_id, AIDP_COMPAT_WHL)
+            print(f"[cluster-lifecycle] aidp_compat disappeared, re-installing from {whl}...", flush=True)
+            install_library(cluster_id, whl)
 
     print(f"[cluster-lifecycle] WARNING: aidp_compat install did not confirm "
           f"within {timeout}s. Proceeding anyway — bootstrap import will verify.", flush=True)

@@ -94,11 +94,12 @@ for root, dirs, files in os.walk(base):
                 # Spark SQL table references (schema.table format only)
                 for m in re.findall(r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\\s+(\\w+\\.\\w+)', src, re.IGNORECASE):
                     # Filter out Python module refs
-                    if m.split(".")[0] not in ("os", "sys", "json", "re", "spark", "dbutils", "optuna", "np", "pd", "plt", "self"):
+                    if m.split(".")[0] not in ("os", "sys", "json", "re", "spark", "dbutils", "optuna", "np", "pd", "plt", "self", "pyspark"):
                         all_tables.add(m)
                         table_sources.setdefault(m, []).append(rel)
-                for m in re.findall(r"spark\\.(?:sql|table|read\\.table)\\s*\\(\\s*['\"]([\\w]+\\.[\\w]+)", src):
-                    if m.split(".")[0] not in ("os", "sys", "json", "re", "optuna", "np", "pd"):
+                _q = "['" + chr(34) + "]"  # char class matching ' or " without quote-collision
+                for m in re.findall(r'spark\\.(?:sql|table|read\\.table)\\s*\\(\\s*' + _q + r'([\\w]+\\.[\\w]+)', src):
+                    if m.split(".")[0] not in ("os", "sys", "json", "re", "optuna", "np", "pd", "pyspark"):
                         all_tables.add(m)
                         table_sources.setdefault(m, []).append(rel)
         except:
@@ -222,6 +223,8 @@ async def main():
 
     print(f"Found {len(paths)} storage paths, {len(tables)} table references\n")
 
+    total_missing = 0  # accumulated across paths + tables (avoids UnboundLocalError when empty)
+
     # Check paths
     if paths:
         print(f"{'='*60}")
@@ -252,6 +255,7 @@ async def main():
                     print(f"                   Suggestions: {suggestions[0]}")
                 missing += 1
         print(f"\n  Summary: {ok} exist, {missing} missing, {len(paths)-ok-missing} errors")
+        total_missing += missing
 
     # Check tables
     if tables:
@@ -275,9 +279,10 @@ async def main():
                 print(f"  MISSING {table}{src_str}")
                 missing += 1
         print(f"\n  Summary: {ok} exist, {missing} missing")
+        total_missing += missing
 
     # Overall assessment
-    total_issues = missing
+    total_issues = total_missing
     print(f"\n{'='*60}")
     if total_issues == 0:
         print("RESULT: ALL DATA AVAILABLE - ready to migrate")

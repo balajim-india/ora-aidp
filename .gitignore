@@ -69,3 +69,5 @@ AGENTS.md
 .windsurfrules
 .github/copilot-instructions.md
 .env_dbx
+config/oci_bucket_tenancy_mapping.json
+config/navi_bucket_map.csv
