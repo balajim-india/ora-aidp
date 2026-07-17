@@ -3,10 +3,8 @@
 notebooks/
 migrated/
 
-# Customer data and reports
-reports/deep_analysis/
-reports/*.json
-reports/*.csv
+# Customer data and reports (runtime artifacts, incl. subdirs)
+reports/
 
 # Python
 __pycache__/

@@ -908,6 +908,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="BFS depth cap for child-job recursion.")
     p.add_argument("--dry-run", action="store_true",
                    help="Phase 1 + pre-flight only; no AIDP writes.")
+    p.add_argument("--notebook-only", action="store_true",
+                   help="Upload the notebook tree (task + %%run dependency notebooks/scripts) "
+                        "only, then stop. Skips file/jar/init-script/wheel uploads AND Phase 3 "
+                        "(cluster creation + workflow creation). Nothing cluster-related is touched.")
     p.add_argument("--preserve-schedule-status", action="store_true",
                    help="Carry over the DBX schedule pause_status as-is. By default every "
                         "exported workflow's schedule is forced to PAUSED so AIDP does not "
@@ -1046,6 +1050,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                f"(runtime failure, not export failure).")
         for p in failed_task_paths:
             tprint(f"        - {p}")
+
+    if args.notebook_only:
+        # Notebooks (and %run utility scripts) are uploaded. Stop here: skip
+        # file/jar/init/wheel uploads and Phase 3 (clusters + workflow). Nothing
+        # cluster-related is created or touched.
+        path = report.write(args.report_dir)
+        print("")
+        print("=== --notebook-only: notebooks uploaded; skipped files, clusters, and workflow (Phase 3) ===")
+        s = report.summary()
+        print("=== SUMMARY ===")
+        for k, v in s.items():
+            print(f"  {k}: {v}")
+        print(f"Report: {path}")
+        # (--strict + failed task notebooks already aborted with rc=8 above.)
+        return 0
 
     tprint("Phase 2: uploading files (jars / init scripts / wheels)…")
     uri_to_aidp, cluster_file_upload_failed = phase2_upload_files(

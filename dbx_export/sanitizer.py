@@ -49,7 +49,17 @@ def sanitize_segment(s: str) -> str:
         return s
     out = s.translate(str.maketrans({" ": "_", "-": "_", "(": "_", ")": "_"}))
     out = re.sub(r"_+", "_", out)
-    return out.strip("_")
+    out = out.strip("_")
+    # AIDP reserves the workspace-root name: a MID-PATH folder segment named
+    # exactly "Workspace" (capital W) cannot hold sub-folders — notebook saves
+    # under it fail with a misleading HTTP 409 "Directory already exists".
+    # Deps mirror the original /Workspace/... source path, producing
+    # .../deps/Workspace/Users/... which trips this. Rename the reserved
+    # segment so it no longer collides. Applied uniformly via dbx_to_aidp_path,
+    # so upload targets and rewritten %run/notebook.run references stay in sync.
+    if out == "Workspace":
+        out = "Workspace_"
+    return out
 
 
 def sanitize_path(p: str) -> str:

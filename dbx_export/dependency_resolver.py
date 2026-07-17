@@ -175,6 +175,35 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
     """
     parent_dir = posixpath.dirname(notebook_dbx_path)
     out: List[str] = []
+
+    # Pre-pass: constant propagation. Collect variable -> string-literal
+    # assignments across ALL code cells so a path stored in a variable and then
+    # passed to notebook.run() can be resolved statically. Handles the common
+    # pattern where the path is chosen in an if/else and each branch assigns a
+    # string literal, e.g.:
+    #     if x: path = '/Workspace/.../A.ipynb'
+    #     else: path = '/Workspace/.../B.ipynb'
+    #     oidlUtils.notebook.run(path, 10000, {...})
+    # We collect ALL literal values assigned to a name (both branches) and
+    # enqueue every path-like candidate. Only path-like literals (containing
+    # '/') are propagated so ordinary string vars aren't mistaken for paths.
+    var_literals: Dict[str, List[str]] = {}
+    for cell in nb_dict.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
+        active = _active_source(src)
+        try:
+            tree = ast.parse(active)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) \
+                    and isinstance(node.value.value, str) and "/" in node.value.value:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        var_literals.setdefault(tgt.id, []).append(node.value.value)
+
     for cell in nb_dict.get("cells", []):
         if cell.get("cell_type") != "code":
             continue
@@ -195,21 +224,22 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
             if t:
                 out.append(t)
 
-        # Warn on a non-literal first arg (e.g. notebook.run(path_var, ...)) —
-        # static analysis can't resolve it, so the dep may be missed.
-        if log is not None:
-            for m in _NOTEBOOK_RUN_CALL_RE.finditer(active):
-                if m.group(1) not in ('"', "'"):
-                    log(f"  [warn] {notebook_dbx_path}: notebook.run() with a "
-                        f"non-literal path argument — cannot resolve statically; "
-                        f"this dependency may be missed.")
-
-        # dbutils.notebook.run + oidlUtils.notebook.run — AST for hard-coded
-        # string-literal first args (Python precision; the regex above already
-        # covers the common case and every non-Python language).
+        # dbutils.notebook.run + oidlUtils.notebook.run — AST pass (Python).
+        # Resolves: (a) hard-coded string-literal first args, and (b) a first
+        # arg that is a variable name assigned string literal(s) elsewhere
+        # (constant propagation). Warns only when the arg is genuinely
+        # unresolvable (f-string, function call, computed path, etc.).
         try:
             tree = ast.parse(active)
         except SyntaxError:
+            # Non-Python cell: can't AST. Warn on a non-literal first arg via
+            # regex so a possibly-missed dep is still surfaced.
+            if log is not None:
+                for m in _NOTEBOOK_RUN_CALL_RE.finditer(active):
+                    if m.group(1) not in ('"', "'"):
+                        log(f"  [warn] {notebook_dbx_path}: notebook.run() with a "
+                            f"non-literal path argument — cannot resolve statically; "
+                            f"this dependency may be missed.")
             continue
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -228,6 +258,21 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
             arg0 = node.args[0]
             if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
                 out.append(_resolve_run_target(arg0.value, parent_dir))
+            elif isinstance(arg0, ast.Name) and arg0.id in var_literals:
+                lits = var_literals[arg0.id]
+                for lit in lits:
+                    t = _resolve_run_target(lit, parent_dir)
+                    if t:
+                        out.append(t)
+                if log is not None:
+                    log(f"  [info] {notebook_dbx_path}: notebook.run({arg0.id}) — "
+                        f"path is a variable; resolved via constant propagation to "
+                        f"{len(lits)} literal path(s): {', '.join(lits)}")
+            else:
+                if log is not None:
+                    log(f"  [warn] {notebook_dbx_path}: notebook.run() with a "
+                        f"non-literal path argument — cannot resolve statically; "
+                        f"this dependency may be missed.")
 
     # Dedup, preserve order.
     seen = set()
