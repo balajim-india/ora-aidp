@@ -85,9 +85,18 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE):
     Detects auth type from the OCI config profile:
       security_token_file present → SecurityTokenSigner (oci session authenticate)
       otherwise                   → API key Signer (fingerprint + key_file)
+
+    Config file lookup precedence (matches dbx_export/auth.py):
+      1. $OCI_CONFIG_FILE env var — set this when running on AIDP where
+         there is no ~/.oci/config (e.g. /Workspace/<team>/oci/config)
+      2. ~/.oci/config (laptop default; oci.config.from_file's own fallback)
     """
     import os
-    config = oci.config.from_file(profile_name=profile)
+    cfg_env = os.environ.get("OCI_CONFIG_FILE")
+    if cfg_env:
+        config = oci.config.from_file(file_location=os.path.expanduser(cfg_env), profile_name=profile)
+    else:
+        config = oci.config.from_file(profile_name=profile)
 
     if config.get("security_token_file"):
         from oci.auth.signers import SecurityTokenSigner

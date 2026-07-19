@@ -8433,15 +8433,25 @@ async def ensure_migrated(
         tprint(f"{indent}[dep] Already migrated: {normalized}")
         return _migration_cache[normalized]
 
-    # Check migration registry (cross-job) — only when skipping already-migrated.
+    # Check migration registry — only when skipping already-migrated.
     # With --no-skip-migrated we FORCE re-migration, so ignore prior results
     # (the in-memory _migration_cache above still dedups within this run).
+    #
+    # ONLY accept in-job hits (path under THIS job's MIGRATED_BASE). Cross-job
+    # hits (a copy under another job's tree) are rejected: reusing them
+    # (a) leaks a peer job's namespace into this job's %run cells, and
+    # (b) is fragile because AIDP's FUSE mount serves cold cross-tree lookups
+    # unreliably — a "VALID" answer from _load_all_registries can still turn
+    # into `os.path.exists() -> False` at inline-time, causing CHILD FAILED.
+    # Falling through migrates a fresh copy under this job's namespace.
     if SKIP_MIGRATED:
         registry_hit = await registry_lookup(session, notebook_path)
-        if registry_hit:
-            tprint(f"{indent}[dep] Found in migration registry: {normalized} -> {registry_hit}")
+        if registry_hit and registry_hit.startswith(MIGRATED_BASE.rstrip("/") + "/"):
+            tprint(f"{indent}[dep] Found in migration registry (in-job): {normalized} -> {registry_hit}")
             _migration_cache[normalized] = registry_hit
             return registry_hit
+        elif registry_hit:
+            tprint(f"{indent}[dep] Cross-job registry hit ignored ({registry_hit}) — will migrate fresh under {MIGRATED_BASE}")
 
     # Check if already migrated on workspace (brief lock for cluster I/O only)
     check_path = migrated_path
@@ -9092,16 +9102,23 @@ else:
                 except Exception:
                     pass  # fall through to registry check
 
-                # Registry check: was it migrated by another job?
+                # Registry check: was it migrated in THIS job on a prior run?
+                # Only accept in-job hits (path under this job's MIGRATED_BASE).
+                # Cross-job hits are rejected — reusing a peer job's copy leaks
+                # its namespace into this job's clone workflow (bronze/weekly
+                # both %run 00_setup_params.ipynb; if we skipped weekly's
+                # migration because bronze already migrated it, weekly's clone
+                # ended up pointing at bronze's notebook tree and failed at
+                # runtime with FileNotFound when the two jobs ran concurrently).
                 registry_hit = await registry_lookup(session, nb_path)
-                if registry_hit:
-                    tprint(f"  [{task_key}] SKIP: already migrated by another job (registry) -> {registry_hit}")
+                if registry_hit and registry_hit.startswith(MIGRATED_BASE.rstrip("/") + "/"):
+                    tprint(f"  [{task_key}] SKIP: already migrated in this job (registry) -> {registry_hit}")
                     task_results[task_key] = {"path": nb_path, "task": task_key,
                                               "status": "ALREADY_MIGRATED",
                                               "migrated_path": registry_hit}
-                    # Ensure cross-job hits are recorded in this job's registry too
-                    await registry_update(session, nb_path, registry_hit, job_name, "PASS")
                     continue
+                elif registry_hit:
+                    tprint(f"  [{task_key}] Cross-job registry hit ignored ({registry_hit}) — will migrate fresh under {MIGRATED_BASE}")
 
             # Step 1: Scan and migrate deps (depth-first, serial)
             tprint(f"  [{task_key}] Scanning for %run dependencies...")
