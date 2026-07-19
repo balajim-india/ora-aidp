@@ -20,7 +20,6 @@ import requests
 AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
 DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
 WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 OCI_PROFILE = "NAVI"
 
 
@@ -33,7 +32,7 @@ def get_signer():
     )
 
 
-def fetch_logs(cluster_id: str = DEFAULT_CLUSTER,
+def fetch_logs(cluster_id: str,
                minutes_back: int = 60,
                log_level: str = "error",
                subject: str = "spark-driver",
@@ -83,7 +82,8 @@ def extract_python_errors(logs: dict) -> list:
 
 def main():
     parser = argparse.ArgumentParser(description="Fetch AIDP Spark logs")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--last", type=int, default=60, help="Minutes to look back")
     parser.add_argument("--level", default="error", choices=["error", "warn", "info"])
     parser.add_argument("--raw", action="store_true", help="Show raw JSON")

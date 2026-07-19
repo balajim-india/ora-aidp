@@ -18,8 +18,6 @@ import argparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession, format_outputs
 
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
-
 # Each test: (name, code, what_success_looks_like)
 TESTS = [
     # ─── Hudi ────────────────────────────────────────────────────
@@ -220,7 +218,8 @@ for keyword in expected:
 
 async def main():
     parser = argparse.ArgumentParser(description="Test JAR functionality on AIDP")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--profile", default="NAVI")
     args = parser.parse_args()
 

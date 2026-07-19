@@ -1132,7 +1132,7 @@ async def main():
     parser.add_argument("--repl", action="store_true", help="Start interactive REPL")
     parser.add_argument("--lake", default=DEFAULT_LAKE_OCID, help="AIDP Lake OCID")
     parser.add_argument("--workspace", default=DEFAULT_WORKSPACE_ID, help="Workspace ID")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER_ID, help="Cluster ID")
+    parser.add_argument("--cluster", required=True, help="Cluster ID (required — no default)")
     parser.add_argument("--profile", default=DEFAULT_OCI_PROFILE, help="OCI config profile")
     parser.add_argument("--stop-on-error", action="store_true", default=True,
                         help="Stop notebook execution on first error")

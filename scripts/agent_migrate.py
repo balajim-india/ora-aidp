@@ -3135,8 +3135,8 @@ async def main():
     global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, DOWNLOAD_META_URL, UPLOAD_FOLDER_URL, SIGNER
     parser = argparse.ArgumentParser(description="Agent Migration Pipeline")
     parser.add_argument("--parallel", type=int, default=20)
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID (default: %(default)s)")
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--end", type=int, default=None)
     parser.add_argument("--notebook", help="Single notebook path")

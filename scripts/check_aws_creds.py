@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Search AIDP workspace for AWS credentials."""
-import sys, asyncio, json
-sys.path.insert(0, "/Users/sid.rao/oci-aidp-databricks-validator/scripts")
+"""Search AIDP workspace for AWS credentials.
+
+Usage:
+    python3 scripts/check_aws_creds.py --cluster <CLUSTER-ID>
+"""
+import sys, asyncio, json, argparse, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession
 
 def unwrap(outputs):
@@ -23,8 +27,8 @@ def unwrap(outputs):
             text += "ERROR: " + o.get("evalue", "") + "\n"
     return text
 
-async def main():
-    session = AIDPSession(cluster_id="2ff36c98-8ff5-47ae-8191-9b401b341d89")
+async def main(cluster_id: str):
+    session = AIDPSession(cluster_id=cluster_id)
     await session.connect()
 
     cells = [
@@ -60,4 +64,9 @@ async def main():
 
     await session.close()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
+    args = parser.parse_args()
+    asyncio.run(main(args.cluster))

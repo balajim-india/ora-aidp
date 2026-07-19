@@ -21,7 +21,6 @@ import requests
 AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
 DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
 WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 OCI_PROFILE = "NAVI"
 
 # JARs to install (paths on the workspace)
@@ -71,7 +70,8 @@ def install_libraries(signer, cluster_id, items):
 
 def main():
     parser = argparse.ArgumentParser(description="Install libraries on AIDP cluster")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--profile", default=OCI_PROFILE)
     parser.add_argument("--status", action="store_true", help="Just check status")
     parser.add_argument("--jars-only", action="store_true")
