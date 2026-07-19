@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from datetime import datetime
 
 import requests as http_requests
@@ -309,20 +310,47 @@ def main():
         print(json.dumps(payload, indent=2))
         return
 
-    # Step 5: POST to create job shell
-    shell = {
-        "name": payload["name"],
-        "path": payload["path"],
-        "description": payload.get("description", ""),
-        "maxConcurrentRuns": payload.get("maxConcurrentRuns", 1),
-    }
-    tprint(f"Creating job shell: {shell['name']}")
-    created = create_job(args.workspace_id, shell, args.lake_ocid, args.oci_profile)
-    new_key = created.get("key")
-    tprint(f"Job shell created: key={new_key}")
+    # Step 5: Create OR update. If a workflow with this name already exists
+    # (from a prior run of this script), PUT the new payload onto the existing
+    # key rather than POSTing a fresh one — POST would 409 on the duplicate
+    # name (AIDP enforces name uniqueness within a workspace).
+    _, _signer = get_oci_signer(args.oci_profile)
+    _base = _api_base(args.lake_ocid)
+    _list_url = f"{_base}/workspaces/{args.workspace_id}/jobs"
+    _existing_key = None
+    _next = None
+    while True:
+        _u = _list_url if not _next else f"{_list_url}?page={urllib.parse.quote(_next)}"
+        _r = http_requests.get(_u, auth=_signer)
+        if _r.status_code != 200:
+            break
+        for _j in (_r.json().get("items") or []):
+            if (_j.get("name") or "") == payload["name"]:
+                _existing_key = _j.get("key")
+                break
+        if _existing_key:
+            break
+        _next = _r.headers.get("opc-next-page")
+        if not _next:
+            break
 
-    # Step 6: PUT to add tasks
-    tprint(f"Adding {len(payload['tasks'])} tasks to {new_key}")
+    if _existing_key:
+        tprint(f"Workflow '{payload['name']}' already exists (key={_existing_key}) — updating in place")
+        new_key = _existing_key
+    else:
+        shell = {
+            "name": payload["name"],
+            "path": payload["path"],
+            "description": payload.get("description", ""),
+            "maxConcurrentRuns": payload.get("maxConcurrentRuns", 1),
+        }
+        tprint(f"Creating job shell: {shell['name']}")
+        created = create_job(args.workspace_id, shell, args.lake_ocid, args.oci_profile)
+        new_key = created.get("key")
+        tprint(f"Job shell created: key={new_key}")
+
+    # Step 6: PUT to add/replace tasks
+    tprint(f"{'Updating' if _existing_key else 'Adding'} {len(payload['tasks'])} tasks to {new_key}")
     update_job(args.workspace_id, new_key, payload, args.lake_ocid, args.oci_profile)
 
     tprint(f"\n{'='*60}")
