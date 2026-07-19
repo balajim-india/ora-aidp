@@ -23,7 +23,6 @@ from aidp_executor import AIDPSession
 from context_tools import load_bucket_mapping, suggest_oci_path
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 
 
 def unwrap(outputs):
@@ -194,8 +193,8 @@ async def main():
     from aidp_executor import DEFAULT_LAKE_OCID, DEFAULT_WORKSPACE_ID, DEFAULT_OCI_PROFILE
     parser = argparse.ArgumentParser(description="Check data availability for notebooks")
     parser.add_argument("--root", required=True, help="Workspace root path")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID (default: %(default)s)")
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--bucket-mapping", default=None)  # CSV removed; mapping comes from config/oci_bucket_tenancy_mapping.json
     # AIDP environment — override these for non-Navi deployments
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID,

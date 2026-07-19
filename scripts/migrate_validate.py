@@ -41,7 +41,6 @@ NOTEBOOKS_DIR = os.path.join(PROJECT_DIR, "notebooks")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "migrated")
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 
 MIGRATE_AND_CLASSIFY_PROMPT = """You are an expert Spark/Databricks migration engineer. You are given a Jupyter notebook that needs to be migrated from Databricks to OCI AIDP (Spark 3.5.0, Python 3.11).
 
@@ -575,7 +574,8 @@ async def main():
     parser = argparse.ArgumentParser(description="Unified migrate-validate-fix pipeline")
     parser.add_argument("notebook", nargs="?", help="Single notebook relative path")
     parser.add_argument("--batch", help="JSON list of notebooks")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--parallel", type=int, default=5, help="Parallel AIDP sessions")
     parser.add_argument("--max-retries", type=int, default=5)
     parser.add_argument("--profile", default="NAVI")

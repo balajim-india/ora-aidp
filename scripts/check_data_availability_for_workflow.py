@@ -12,17 +12,17 @@ proceed with migration.
 Usage:
     # Check data for a workflow job
     python3 check_data_availability_for_workflow.py \\
-        --job-key 0089e19a-dc56-46f3-932f-5e0580df456e \\
-        --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
+        --job-key <JOB-KEY> \\
+        --cluster <CLUSTER-ID>
 
     # From a pre-built manifest
     python3 check_data_availability_for_workflow.py \\
         --manifest reports/behavioral_workflow_manifest_1.json \\
-        --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
+        --cluster <CLUSTER-ID>
 
     # Check only specific tasks
     python3 check_data_availability_for_workflow.py \\
-        --job-key <uuid> --cluster <uuid> \\
+        --job-key <JOB-KEY> --cluster <CLUSTER-ID> \\
         --only-tasks "02_BaseData_UPI,05_UPI_Feature"
 """
 
@@ -48,7 +48,6 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_LAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
 DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 DEFAULT_OCI_PROFILE = "NAVI"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 
 # ─── Bucket → Namespace Mapping ────────────────────────────────────
 
@@ -1151,8 +1150,8 @@ async def main():
                         help="AIDP job key (UUID) from the workflow")
     parser.add_argument("--manifest",
                         help="Pre-built manifest JSON (skips API fetch)")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID (default: %(default)s)")
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--only-tasks", default="",
                         help="Comma-separated task_key substrings to check")
     parser.add_argument("--output",

@@ -450,8 +450,8 @@ async def main():
                         help="AIDP job key (UUID) from the workflow")
     parser.add_argument("--job-name",
                         help="Job name for manifest (default: from workflow)")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER,
-                        help="AIDP cluster ID for scanning notebooks (default: %(default)s)")
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID for scanning notebooks (required — no default)")
     parser.add_argument("--output",
                         help="Output file for manifest (default: stdout)")
     parser.add_argument("--validate-only", action="store_true",

@@ -266,7 +266,11 @@ def convert_dbx_cluster(
             "minWorkerCount": int(min_workers),
             "maxWorkerCount": int(max_workers),
         },
-        "autoTerminationMinutes": new_cluster.get("autotermination_minutes", 60),
+        # Default auto-termination to 30 min when DBX cluster has none — a
+        # freshly-created AIDP cluster from an export sits idle by default
+        # (the migrated workflow hasn't been triggered yet); a shorter idle
+        # window avoids leaving compute running unattended.
+        "autoTerminationMinutes": new_cluster.get("autotermination_minutes", 30),
         "clusterRuntimeConfig": {
             "type": "SPARK",
             "sparkVersion": AIDP_SPARK_VERSION,

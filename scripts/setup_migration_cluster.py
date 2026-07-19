@@ -24,8 +24,6 @@ from aidp_executor import AIDPSession, format_outputs
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# New migration testing cluster
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 
 REQUIREMENTS_TXT = """pandas>=2.3.0
 numpy>=2.4.0
@@ -99,7 +97,8 @@ async def run_step(session, description, code, timeout=300):
 
 async def main():
     parser = argparse.ArgumentParser(description="Setup migration cluster")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default)")
     parser.add_argument("--profile", default="NAVI")
     parser.add_argument("--skip-jars", action="store_true", help="Skip JAR copy step")
     parser.add_argument("--skip-pip", action="store_true", help="Skip pip install step")

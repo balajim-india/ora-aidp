@@ -13,7 +13,7 @@ Usage:
     python3 build_dag.py --root "Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime" \
         --entry "4_Budget_Calculation_Automated.ipynb" \
         --job-name "Sigmoid_Optimizer_Realtime" \
-        --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
+        --cluster <CLUSTER-ID>
 
     # Just print the dependency graph
     python3 build_dag.py --root "Users/gaurav.jain@navi.com/UPI/Sigmoid_Optimizer_Realtime" --graph-only

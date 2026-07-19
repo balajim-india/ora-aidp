@@ -5,7 +5,7 @@ Build and deploy aidp_compat wheel to AIDP cluster.
 Builds the wheel, uploads via cluster libraries API, and triggers restart.
 
 Usage:
-    python3 scripts/deploy_aidp_compat.py --cluster 2ff36c98-8ff5-47ae-8191-9b401b341d89
+    python3 scripts/deploy_aidp_compat.py --cluster <CLUSTER-ID>
 """
 
 import argparse
@@ -22,7 +22,6 @@ AIDP_BASE = "https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
 DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq"
 WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 OCI_PROFILE = "NAVI"
-DEFAULT_CLUSTER = "2ff36c98-8ff5-47ae-8191-9b401b341d89"
 
 
 def build_wheel():
@@ -165,7 +164,8 @@ print(f"{{size}} bytes, valid={{valid}}")
 
 def main():
     parser = argparse.ArgumentParser(description="Build and deploy aidp_compat")
-    parser.add_argument("--cluster", default=DEFAULT_CLUSTER)
+    parser.add_argument("--cluster", required=True,
+                        help="AIDP cluster ID (required — no default; must be provided explicitly)")
     parser.add_argument("--build-only", action="store_true", help="Only build, don't deploy")
     args = parser.parse_args()
 

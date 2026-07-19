@@ -14,7 +14,7 @@ Usage:
     python3 job_migrate_from_workflow.py \\
         --job-key 0089e19a-dc56-46f3-932f-5e0580df456e \\
         --job-name "behavioral_workflow" \\
-        --cluster d899d6c4-d53a-447f-8e68-24949eaa2a9e \\
+        --cluster <CLUSTER-ID> \\
         --output-base /Workspace/user/output
 
     # With parameter overrides
