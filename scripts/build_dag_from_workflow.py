@@ -36,6 +36,11 @@ import requests as http_requests
 
 _scripts_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _scripts_dir)
+# Also add project root so we can import dbx_export.sanitizer (single source
+# of truth for path sanitization — must match what dbx_export applied at
+# upload time, else lookups fail with false-positive "not found").
+sys.path.insert(0, os.path.dirname(_scripts_dir))
+from dbx_export.sanitizer import sanitize_path as _sanitize_path
 
 # Only evict build_dag from the kernel cache — it was the one missing 'unwrap'.
 # Do NOT evict context_tools / aidp_executor / cluster_session etc.: the kernel
@@ -200,7 +205,13 @@ def _to_export_paths(norm_path, base_prefix):
     else:
         canonical = norm_path if norm_path.startswith("/") else "/" + norm_path
     original = "/Workspace" + canonical
-    migrated = (base_prefix + canonical) if base_prefix else original
+    # Migrated form must apply the same sanitizer dbx_export uses at upload
+    # time: spaces in segments → '_', mid-path segment named exactly
+    # 'Workspace' → 'Workspace_' (reserved-name workaround). Otherwise raw
+    # DBX paths with spaces or Workspace subfolders produce dead lookups here
+    # while the file lives at its sanitized location on AIDP.
+    canonical_sanitized = _sanitize_path(canonical) if base_prefix else canonical
+    migrated = (base_prefix + canonical_sanitized) if base_prefix else original
     return original, migrated
 
 

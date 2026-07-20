@@ -2061,7 +2061,8 @@ def _extract_output(result: dict) -> str:
 
 async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                                           max_retries: int = 5,
-                                          grammar_max_retries: int = 3):
+                                          grammar_max_retries: int = 3,
+                                          rate_limit_max_retries: int = 5):
     """Run an Anthropic messages.create call with retries on transient errors.
 
     create_fn: a no-arg callable that synchronously invokes claude().messages.create(...)
@@ -2070,10 +2071,18 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
     max_retries: 529-Overloaded retry ATTEMPTS after the initial call (default 5,
                 so up to 6 total tries with backoff ~1s, 2s, 4s, 8s, 16s).
     grammar_max_retries: retry ATTEMPTS for "Grammar compilation timed out" (default 3).
+    rate_limit_max_retries: retry ATTEMPTS for 429 rate_limit_error (default 5).
+                Rate limits are minute-windowed so waits start at 30s not 1s.
 
     Behavior:
     - On success, returns the response.
     - On Anthropic 529 ("Overloaded"), waits with exponential backoff + jitter and retries.
+    - On Anthropic 429 ("rate_limit_error", org input-token/minute cap): honors the
+      response's `retry-after` header when present; else waits 30s * 2^attempt (30/60/120/240/480s).
+      Without this handler, an org-cap 429 in the tool-loop was silently caught by the
+      task-level except and the migration would move to the next task with no RESULT line
+      — task looked completed but was actually abandoned mid-way. Retrying honors
+      Anthropic's guidance and lets the migration recover instead of skipping cells.
     - On "Grammar compilation timed out" (a 400 invalid_request_error): the API timed out
       SERVER-SIDE compiling the tool-schema grammar — transient (the same schemas compile
       fine on a retry; verified: sibling tasks using the identical tool set succeed). Without
@@ -2087,6 +2096,7 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
     import random
     attempt_529 = 0
     attempt_grammar = 0
+    attempt_429 = 0
     while True:
         try:
             return await loop.run_in_executor(None, create_fn)
@@ -2096,6 +2106,7 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
             # substrings in user error messages). Anything not matched propagates so
             # the caller (e.g. context-overflow handler) can react appropriately.
             is_529 = ("Error code: 529" in exc_str) or ("overloaded_error" in exc_str)
+            is_429 = ("Error code: 429" in exc_str) or ("rate_limit_error" in exc_str)
             is_grammar = "Grammar compilation timed out" in exc_str
             if is_529:
                 if attempt_529 >= max_retries:
@@ -2106,6 +2117,29 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                 wait = (2 ** attempt_529) + random.random()
                 label = f"Anthropic 529 Overloaded — retry {attempt_529 + 1}/{max_retries} in {wait:.1f}s"
                 attempt_529 += 1
+            elif is_429:
+                if attempt_429 >= rate_limit_max_retries:
+                    raise RuntimeError(
+                        f"Anthropic 429 rate_limit_error persisted after "
+                        f"{rate_limit_max_retries} retries. Last error: {exc}"
+                    ) from exc
+                # Prefer server-provided retry-after when SDK surfaced it.
+                retry_after = None
+                try:
+                    hdrs = getattr(getattr(exc, "response", None), "headers", None)
+                    if hdrs is not None:
+                        raw = hdrs.get("retry-after") or hdrs.get("Retry-After")
+                        if raw is not None:
+                            retry_after = float(raw)
+                except Exception:
+                    retry_after = None
+                if retry_after and retry_after > 0:
+                    wait = retry_after + random.random()
+                else:
+                    wait = 30.0 * (2 ** attempt_429) + random.random()
+                label = (f"Anthropic 429 rate_limit_error — "
+                         f"retry {attempt_429 + 1}/{rate_limit_max_retries} in {wait:.1f}s")
+                attempt_429 += 1
             elif is_grammar:
                 if attempt_grammar >= grammar_max_retries:
                     raise RuntimeError(

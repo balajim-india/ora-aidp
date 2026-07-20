@@ -53,6 +53,13 @@ from datetime import datetime
 
 _scripts_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _scripts_dir)
+# ─── BEGIN: recommended-spark-config pre-flight (import path) ─────────────
+# Introduced 2026-07-20. Adds project root to sys.path so we can import
+# RECOMMENDED_SPARK_CONFIG from dbx_export.cluster_converter (single source
+# of truth). Revert by removing this insert + the pre-flight import/call
+# further below (search matching END markers).
+sys.path.insert(0, os.path.dirname(_scripts_dir))
+# ─── END: recommended-spark-config pre-flight (import path) ───────────────
 
 # Only evict build_dag from the kernel cache — it was the one missing 'unwrap'.
 # Do NOT evict context_tools / cell_analyzer / cluster_session / agent_migrate
@@ -147,6 +154,19 @@ async def main():
                         help="Resume from this task_key (substring match)")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI migration, execute cells as-is")
+    # ─── BEGIN: skip-cells-on-connection-died (opt-in flag) ────────────────
+    # Introduced 2026-07-20. When set, verify-fail with ConnectionDied ename
+    # doesn't burn the 5-attempt retry budget — the cell is marked
+    # MIGRATED_NOT_VALIDATED, code is saved, and the task switches to code-only
+    # for remaining cells. See scripts/job_migrate.py "SKIP_ON_CONNECTION_DIED".
+    # To revert: delete this add_argument + the corresponding jm.SKIP_ON_...
+    # assignment further below (search for the matching END marker).
+    parser.add_argument("--skip-cells-on-connection-died", action="store_true",
+                        default=False,
+                        help="On WS ConnectionDied, skip cell + switch task to "
+                             "code-only mode instead of retrying 5 times "
+                             "(useful for jobs with long silent cells)")
+    # ─── END: skip-cells-on-connection-died ────────────────────────────────
     parser.add_argument("--only-tasks", default="",
                         help="Comma-separated task_key substrings — run ONLY matching tasks. "
                              "Example: --only-tasks '11_2_hyperopt_GPU,11_3_gs'")
@@ -412,6 +432,11 @@ async def main():
     jm.ONLY_TASKS = [t.strip() for t in args.only_tasks.split(",") if t.strip()] if args.only_tasks else []
     jm.SKIP_MIGRATED = args.skip_migrated
     jm.DIRECT_EXECUTE = args.direct_execute
+    # ─── BEGIN: skip-cells-on-connection-died (feature-flag wiring) ────────
+    # Introduced 2026-07-20. To revert: delete this single line + the
+    # matching --skip-cells-on-connection-died argparse block above.
+    jm.SKIP_ON_CONNECTION_DIED = getattr(args, "skip_cells_on_connection_died", False)
+    # ─── END: skip-cells-on-connection-died ────────────────────────────────
 
     am.AIDP_BASE = jm.AIDP_BASE
     am.DATALAKE_OCID = jm.DATALAKE_OCID
@@ -521,10 +546,57 @@ async def main():
         jm.build_oidlutils_bridge_snippet(args.output_base, job_name),
     ]
 
+    # ─── BEGIN: recommended-spark-config pre-flight (relocated 2026-07-20) ──
+    # Runs once per unique cluster_id in _connect_and_bootstrap so it fires
+    # in BOTH --cluster explicit mode and per-task-from-manifest mode.
+    # (Previously lived in the --cluster explicit branch only and was silently
+    # skipped in per-task mode.)
+    # Revert: remove _preflight_checked set + the call inside
+    # _connect_and_bootstrap below (search matching END marker).
+    _preflight_checked: set = set()
+
+    async def _check_recommended_spark_config(cluster_id: str):
+        """WARN-only check: is the target cluster missing recommended Spark configs?"""
+        if cluster_id in _preflight_checked:
+            return
+        _preflight_checked.add(cluster_id)
+        try:
+            from dbx_export.cluster_converter import RECOMMENDED_SPARK_CONFIG as _REC_CFG
+            import requests as _req
+            _spec_url = (f"{args.aidp_base}/dataLakes/{args.lake_ocid}"
+                         f"/workspaces/{args.workspace_id}/clusters/{cluster_id}")
+            _, _s = get_oci_signer(args.oci_profile)
+            _r = _req.get(_spec_url, auth=_s, timeout=30)
+            if _r.status_code == 200:
+                _current_conf = ((_r.json().get("clusterRuntimeConfig") or {})
+                                 .get("sparkAdvancedConfigurations") or {})
+                _missing = [k for k, v in _REC_CFG.items()
+                            if _current_conf.get(k) != v]
+                if _missing:
+                    tprint("")
+                    tprint(f"⚠️  RECOMMENDED SPARK CONFIG PRE-FLIGHT — cluster {cluster_id[:12]}… "
+                           f"is missing {len(_missing)} of {len(_REC_CFG)} recommended entries:")
+                    for _k in _missing:
+                        _cur = _current_conf.get(_k, "<unset>")
+                        tprint(f"    {_k} = {_REC_CFG[_k]!r}  (currently: {_cur!r})")
+                    tprint(f"    Migration will proceed; performance may suffer for OCI reads or .toPandas().")
+                    tprint(f"    To fix: add these to the cluster's sparkAdvancedConfigurations and restart the cluster.")
+                    tprint("")
+                else:
+                    tprint(f"Recommended Spark config: all {len(_REC_CFG)} entries present on cluster {cluster_id[:12]}...")
+            else:
+                tprint(f"  [warn] recommended-spark-config pre-flight: could not fetch cluster spec "
+                       f"for {cluster_id[:12]}... (HTTP {_r.status_code}); skipping check")
+        except Exception as _e:
+            # Non-fatal — pre-flight check errors shouldn't block migration.
+            tprint(f"  [warn] recommended-spark-config pre-flight failed for {cluster_id[:12]}...: {_e!r}; skipping check")
+    # ─── END: recommended-spark-config pre-flight ──────────────────────────
+
     async def _connect_and_bootstrap(cluster_id: str):
         """Connect to a cluster and run all bootstrap snippets."""
         from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
         tprint(f"Connecting to cluster {cluster_id[:12]}...")
+        await _check_recommended_spark_config(cluster_id)
         await ensure_cluster_running(cluster_id)
         await ensure_aidp_compat_installed(cluster_id)
         await cluster.connect(cluster_id=cluster_id, session_name=f"aidp_mig_{job_name}")
