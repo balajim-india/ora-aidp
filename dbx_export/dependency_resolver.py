@@ -274,6 +274,59 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
                         f"non-literal path argument — cannot resolve statically; "
                         f"this dependency may be missed.")
 
+        # ─── BEGIN: loose path-literal scan (Sigmoid pattern) ─────────────
+        # Introduced 2026-07-20 for Navi migration.
+        #
+        # The strict passes above resolve string literals ONLY when they appear
+        # DIRECTLY as notebook.run(...) arg or as `var = "path"` (with var later
+        # passed to notebook.run). But real jobs build work-lists like:
+        #     _work_items = [(nm, "./NB1", "./NB2") for nm in models] + ...
+        #     def _run_child(a, rand, norm):
+        #         path = rand if condition else norm
+        #         dbutils.notebook.run(path, 0, {...})
+        # The path is 3+ levels of indirection from the literal — full trace
+        # requires control-flow analysis we don't have.
+        #
+        # Fallback: walk ALL string Constants in this cell's AST and pick
+        # up those with a notebook-path shape (starts with ./, ../,
+        # /Workspace/, /Users/, /Repos/, /GIT/). Downstream (dbx_export)
+        # already SKIPs 404s gracefully (see __main__.py "[SKIP] export failed"),
+        # so over-matched candidates are non-fatal.
+        #
+        # Filter tightly to reduce noise:
+        #   - starts with a path prefix
+        #   - not a URL (contains "://")
+        #   - not a known non-notebook file extension
+        #   - not trailing "/" (directory)
+        #   - length > 3 (skip incidental short strings)
+        #
+        # To disable: comment out this block (search matching END marker).
+        for _node in ast.walk(tree):
+            if not (isinstance(_node, ast.Constant) and isinstance(_node.value, str)):
+                continue
+            _v = _node.value.strip()
+            if len(_v) <= 3:
+                continue
+            if not _v.startswith(("./", "../", "/Workspace/", "/Users/",
+                                  "/Repos/", "/GIT/")):
+                continue
+            if "://" in _v or _v.endswith("/"):
+                continue
+            _vlower = _v.lower()
+            if any(_vlower.endswith(ext) for ext in (
+                    ".py", ".jar", ".whl", ".csv", ".json", ".pkl",
+                    ".parquet", ".txt", ".yaml", ".yml", ".sh", ".sql",
+                    ".zip", ".tar.gz", ".html", ".md", ".xml")):
+                continue
+            _t = _resolve_run_target(_v, parent_dir)
+            if _t:
+                out.append(_t)
+                if log is not None:
+                    log(f"  [info] {notebook_dbx_path}: loose-scan discovered "
+                        f"path-like literal '{_v}' → {_t} "
+                        f"(inferred notebook.run target; will be verified at export time)")
+        # ─── END: loose path-literal scan ─────────────────────────────────
+
     # Dedup, preserve order.
     seen = set()
     uniq = []
