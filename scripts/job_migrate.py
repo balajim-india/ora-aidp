@@ -184,6 +184,20 @@ ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); s
 SKIP_MIGRATED = True  # skip notebooks already migrated (checked via migration registry)
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
+# ─── BEGIN: skip-cells-on-connection-died (opt-in, feature-flagged) ─────────
+# Introduced 2026-07-20 for Navi migration long-cell tolerance.
+# When True and a cell's verify fails with ConnectionDied (server closed WS
+# after ~15 min idle-data-channel), don't burn the 5-attempt retry budget:
+# mark the cell MIGRATED_NOT_VALIDATED and switch the task to code-only mode.
+# The migrated code is still saved; runtime workflow execution on AIDP's
+# task engine (not our WS) will run the cell for real.
+#
+# Toggle via CLI: --skip-cells-on-connection-died  (default False).
+# To revert this feature: remove this constant + the corresponding block
+# in the verify-fail handler (search for the matching END marker).
+SKIP_ON_CONNECTION_DIED = False
+# ─── END: skip-cells-on-connection-died ─────────────────────────────────────
+
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
 CONSECUTIVE_FAIL_THRESHOLD = 3  # trigger monitor within a notebook
 CONSECUTIVE_NB_FAIL_THRESHOLD = 2  # stop entire job
@@ -7323,6 +7337,63 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     for line in (output or "").split("\n")[:20]:
                         if line.strip():
                             log.log(f"  OUTPUT: {line[:200]}")
+
+                # ─── BEGIN: skip-cells-on-connection-died (opt-in) ────────────────
+                # Introduced 2026-07-20 for Navi long-cell tolerance.
+                #
+                # When SKIP_ON_CONNECTION_DIED is set and the current cell's failure
+                # is a WebSocket ConnectionDied (server closed the WS after ~15 min
+                # of no data on the wire — see reference_aidp_ws_long_shuffle memory):
+                #
+                #   1. Retries won't help — the cell will hit the same server-side
+                #      idle timeout on every attempt (~15-30 min wasted per attempt).
+                #   2. The migrated code is ALREADY SAVED (Opus rewrote it before
+                #      execution) → cloned workflow gets the correct code.
+                #   3. At production runtime, AIDP's workflow-task engine executes
+                #      the cell — no WS involved at that layer, no idle timeout.
+                #
+                # So we mark this cell MIGRATED_NOT_VALIDATED (like data-unavailable
+                # handling below) and set task_validation_stop → remaining cells
+                # are code-only migrated. The whole notebook still gets migrated;
+                # only validation-time execution is skipped for the affected cells.
+                #
+                # To revert this feature entirely:
+                #   1. Remove this block (BEGIN ... END).
+                #   2. Remove SKIP_ON_CONNECTION_DIED constant near line ~186.
+                #   3. Remove --skip-cells-on-connection-died from
+                #      scripts/job_migrate_from_workflow.py (search matching markers).
+                _is_connection_died = (
+                    "ConnectionDied" in (output or "")
+                    or "WebSocket connection died" in issue_summary
+                    or "ConnectionDied" in issue_summary
+                )
+                if SKIP_ON_CONNECTION_DIED and _is_connection_died:
+                    log.log(f"Cell {i}/{total_cells}: CONNECTION_DIED_SKIP — WS died mid-execution; "
+                            f"marking cell MIGRATED_NOT_VALIDATED, task switching to code-only mode")
+                    cell_results.append({
+                        "cell": i, "status": "MIGRATED_NOT_VALIDATED",
+                        "code": current_code[:1000],
+                        "note": "WS ConnectionDied — skipped per --skip-cells-on-connection-died",
+                    })
+                    cells_not_validated += 1
+                    task_validation_stop = True
+                    migration_notes.append(
+                        f"Cell {i}: skipped due to WS ConnectionDied (--skip-cells-on-connection-died). "
+                        f"Migrated code is saved; runtime workflow will execute normally."
+                    )
+                    _cell_history.append({
+                        "index":          len(_cell_history),
+                        "notebook_path":  notebook_path,
+                        "cell_idx":       i,
+                        "summary":        "SKIPPED: WS ConnectionDied — code-only migration",
+                        "final_code":     current_code[:3000],
+                        "output_preview": "",
+                        "status":         "migrated_not_validated",
+                        "is_child":       False,
+                        "last_note":      "",
+                    })
+                    break  # exit retry loop; outer per-cell loop moves on
+                # ─── END: skip-cells-on-connection-died ───────────────────────────
 
                 # Circuit breaker for systemic issues
                 if consecutive_failures >= CONSECUTIVE_FAIL_THRESHOLD and attempt == 0:

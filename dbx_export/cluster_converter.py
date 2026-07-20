@@ -17,6 +17,53 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
 
+# ─── BEGIN: recommended-spark-config (baked into every AIDP cluster we create) ─
+# Introduced 2026-07-20 for Navi migration.
+#
+# These Spark configs are known-good defaults for AIDP-side Spark performance
+# and PyArrow-based .toPandas() on OCI object storage. Without them, migrated
+# notebooks that use .toPandas() (or read heavy OCI parquet) run 10-100x slower
+# and hit WS idle-timeout during long silent cells.
+#
+# Merge policy: DBX-provided spark_conf values from the source cluster spec
+# take precedence over these defaults — we only fill missing keys. Reference
+# below matches the working "performance_arm_Sigmoid_Monitoring_cluster" tuning.
+#
+# Consumers:
+#   - convert_dbx_cluster() (below) — bakes into every new-cluster payload.
+#   - scripts/job_migrate_from_workflow.py pre-flight — warns if any missing
+#     from the target execution cluster (opt-out warning only, no PATCH).
+#
+# To revert this feature entirely:
+#   1. Delete this constant + the "merge recommended defaults" block in
+#      convert_dbx_cluster() (search for the matching END marker).
+#   2. Remove the pre-flight import + call in job_migrate_from_workflow.py
+#      (search for matching markers there).
+RECOMMENDED_SPARK_CONFIG: Dict[str, str] = {
+    "spark.sql.execution.arrow.pyspark.enabled":               "true",
+    "spark.sql.execution.arrow.pyspark.fallback.enabled":      "true",
+    "spark.sql.execution.arrow.maxRecordsPerBatch":            "50000",
+    "spark.executor.memoryOverheadFactor":                     "0.2",
+    "spark.driver.memoryOverheadFactor":                       "0.2",
+    "spark.kryoserializer.buffer.max":                         "512m",
+    "spark.serializer":                                        "org.apache.spark.serializer.KryoSerializer",
+    "spark.sql.shuffle.partitions":                            "2048",
+    "spark.sql.files.maxPartitionBytes":                       "512m",
+    "spark.sql.adaptive.advisoryPartitionSizeInBytes":         "64m",
+    "spark.sql.adaptive.coalescePartitions.minPartitionSize":  "8m",
+    "spark.sql.autoBroadcastJoinThreshold":                    "200m",
+    "spark.sql.parquet.enableVectorizedReader":                "true",
+    "spark.sql.manifest.file.commit.protocol.enabled":         "true",
+    "spark.hadoop.fs.oci.io.read.ahead":                       "true",
+    "spark.hadoop.fs.oci.io.read.ahead.blocksize":             "33554432",
+    "spark.hadoop.fs.oci.io.read.ahead.blockcount":            "16",
+    "spark.hadoop.fs.oci.io.read.ahead.numthreads":            "48",
+    "spark.hadoop.fs.oci.client.jersey.default.connector.enabled": "true",
+    "spark.hadoop.fs.oci.caching.object.parquet.enabled":      "true",
+    "spark.hadoop.fs.oci.caching.object.metadata.enabled":     "true",
+}
+# ─── END: recommended-spark-config ────────────────────────────────────────────
+
 # DBX runtime paths that don't exist on AIDP. Init script lines that reference
 # these get commented out — the JAR/file install becomes the AIDP libraries
 # API's job; /dbfs/* operations have no AIDP equivalent and must be reviewed
@@ -250,6 +297,15 @@ def convert_dbx_cluster(
 
     spark_conf, dropped_conf = _filter_spark_dict(new_cluster.get("spark_conf"), is_env=False)
     spark_env, dropped_env = _filter_spark_dict(new_cluster.get("spark_env_vars"), is_env=True)
+
+    # ─── BEGIN: recommended-spark-config (merge missing defaults) ─────────
+    # Add PyArrow / OCI / KryoSerializer defaults for AIDP-side performance.
+    # DBX-provided values take precedence (setdefault only fills missing keys).
+    # See RECOMMENDED_SPARK_CONFIG constant at top of module for full rationale
+    # and revert instructions.
+    for _k, _v in RECOMMENDED_SPARK_CONFIG.items():
+        spark_conf.setdefault(_k, _v)
+    # ─── END: recommended-spark-config ────────────────────────────────────
 
     aidp_payload: Dict[str, Any] = {
         "displayName": name,
