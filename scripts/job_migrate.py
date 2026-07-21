@@ -184,18 +184,24 @@ ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); s
 SKIP_MIGRATED = True  # skip notebooks already migrated (checked via migration registry)
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
-# ─── BEGIN: skip-cells-on-connection-died (opt-in, feature-flagged) ─────────
-# Introduced 2026-07-20 for Navi migration long-cell tolerance.
+# ─── BEGIN: skip-cells-on-connection-died (opt-out, feature-flagged) ────────
+# Introduced 2026-07-20 for Navi migration long-cell tolerance;
+# default flipped True 2026-07-20 after validating on Sigmoid_Txn_Budget.
 # When True and a cell's verify fails with ConnectionDied (server closed WS
 # after ~15 min idle-data-channel), don't burn the 5-attempt retry budget:
 # mark the cell MIGRATED_NOT_VALIDATED and switch the task to code-only mode.
 # The migrated code is still saved; runtime workflow execution on AIDP's
 # task engine (not our WS) will run the cell for real.
 #
-# Toggle via CLI: --skip-cells-on-connection-died  (default False).
-# To revert this feature: remove this constant + the corresponding block
-# in the verify-fail handler (search for the matching END marker).
-SKIP_ON_CONNECTION_DIED = False
+# Rationale for default-True: retries can't help — each retry hits the same
+# server-side idle timeout (~15–30 min), wasting 1–2.5 hours per stuck cell
+# before the cell is marked FAILED. Skip-and-mark preserves the migrated code,
+# validates what's validatable, and lets the run continue.
+#
+# Toggle via CLI: --no-skip-cells-on-connection-died to opt out (default True).
+# To revert entirely: remove this constant + the corresponding block in the
+# verify-fail handler (search for the matching END marker).
+SKIP_ON_CONNECTION_DIED = True
 # ─── END: skip-cells-on-connection-died ─────────────────────────────────────
 
 MAX_FIX_RETRIES = 5  # Sonnet for 1-2, Opus for 3+
@@ -833,13 +839,67 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   unreachable, causing cascading failures that are expensive to debug. ALWAYS translate it.
 - dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
 - dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
-- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
-  Comment out the original dbutils.widgets.get line and add the oidlUtils replacement below it.
-  This works in both PySpark and Scala (oidlUtils is a JVM object exposed via Py4J).
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))
+  Comment out the original dbutils.widgets.get line and add the compound
+  replacement below it. This works in both PySpark and Scala (oidlUtils is
+  a JVM object exposed via Py4J).
+  RATIONALE — AIDP has TWO separate parameter APIs populated in different
+  execution contexts:
+    (a) oidlUtils.notebook.get_parameters().get(K) — populated ONLY when the
+        notebook was invoked via oidlUtils.notebook.run(child, ..., {"K":V});
+        returns the runtime dict from the caller.
+    (b) oidlUtils.parameters.getParameter(K) — populated ONLY when the
+        notebook was launched as a workflow task with base_parameters
+        containing {"K": V}.
+  A notebook that can be invoked EITHER WAY must read from both. Emit the
+  compound `(A or B)` form so a non-empty value from either wins. When both
+  are empty, the variable is None and downstream code crashes visibly —
+  which is the CORRECT behavior; do NOT hardcode a default value.
+  DO NOT invent a hardcoded default value (e.g. `"" ` empty string, `"M14"`,
+  or any placeholder). Hardcoded defaults ship silent-wrong behavior to
+  production (observed 2026-07-21: an empty-string default on the wrong API
+  masked a "wrong API" bug — child ran successfully with experiment_name=""
+  then KeyError-crashed downstream). If a param is truly missing at
+  migration validation, emit `make_note` and mark the cell DATA_UNAVAIL.
 - dbutils.widgets.text/dropdown/combobox/multiselect: Comment out these widget registration calls.
   They are not needed in AIDP — workflow parameters come through oidlUtils.parameters.
 - oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
   No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
+
+- SPARK TABLE COLUMNS ARE LOWERCASE ON AIDP (Hive metastore behavior). Any Spark-catalog
+  read — spark.table(...).toPandas(), spark.sql("SELECT ...").toPandas(), spark.read.table(...)
+  — returns DataFrames with LOWERCASE column names. Databricks preserved mixed/camel/Title case;
+  AIDP does not. Downstream pandas/pyspark code that references columns by original case
+  (e.g. df["Run Timestamp"], df["Sigmoid Budget"], df.RunTimestamp) will KeyError.
+  This applies to `spark.read.table(...).select("Mixed Case Col", ...)` too — Spark itself
+  KeyErrors before you even get to pandas.
+  CANONICAL MITIGATION — apply to EVERY Spark-catalog read (not just the columns shown here):
+    df = spark_df.toPandas()
+    # Step 1: Normalize columns to lowercase (also strip whitespace) — ALWAYS APPLY
+    df.columns = [c.strip().lower() for c in df.columns]
+    # Step 2: Rebuild case for downstream — scan the ENTIRE cell/notebook for every
+    #        mixed-case reference (df['SomeName'], df.SomeName, .select('X Y'), etc.)
+    #        and include ONE ENTRY PER unique mixed-case name. Do NOT skip any.
+    df = df.rename(columns={
+        'lowercase_actual_name': 'ExactCaseUsedDownstream',
+        # …one entry PER downstream reference, covering ALL of them
+    })
+  The column names below are EXAMPLES ONLY — actual notebooks will have different names.
+  Discover the real set by scanning the notebook: any `df[...]`, `df.<attr>`, `.select(...)`,
+  `.filter(col('...'))`, `.orderBy('...')`, `.groupBy('...')` reference on a Spark-catalog-
+  sourced DataFrame that uses mixed/camel/TitleCase must have a matching rename entry.
+    # Example — DO NOT COPY VERBATIM; derive your own map from the actual notebook:
+    #     'run timestamp': 'Run Timestamp',
+    #     'target last 24hour budget': 'Target Last 24hour Budget',
+  Apply Step 1 immediately after every `.toPandas()` on a Spark-catalog-sourced DataFrame,
+  and Step 2 with a rename map derived from the ACTUAL mixed-case names used later.
+  For Spark-side selects (`spark_df.select("Mixed Col", ...)`) that must stay in Spark,
+  wrap the read with `.toDF(*[c.lower() for c in spark_df.columns])` then lowercase the
+  select args, OR do the toPandas() → normalize + rename dance before selecting.
+  Rule of thumb: any newly-read Spark DataFrame is lowercase; DataFrames built from
+  Python literals/dicts keep their original case; joins between the two must align on
+  the AIDP (lowercase) side. This fix is EXEC-SAFE on both Databricks and AIDP.
+
 - TRINO / ATHENA (pyathena) → AIDP SPARK CATALOG: AWS Athena and Trino/Presto are external
   query engines NOT available on AIDP. Do NOT install or connect to them (pyathena = AWS-only;
   trino needs an unreachable endpoint). The same tables are registered in the AIDP Spark catalog
@@ -1201,6 +1261,12 @@ CRITICAL - MLFLOW:
 # h5py: use /tmp/ path, close file, then shutil.copy2() to /Volumes/
 # sqlite3: connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
 # xgboost/lightgbm/catboost: add time.sleep(3) before model load
+#
+# /tmp/ path writes: KEEP AS-IS during migration. Do NOT proactively rewrite
+# working `/tmp/<fixed_filename>` writes — most work fine. Only the fix-loop
+# (FIX_PROMPT) has authority to rewrite `/tmp/` targets, and only after a
+# concrete PermissionError on that specific path. See FIX_PROMPT's "/tmp/
+# PermissionError HANDLING" section for the fix-side rules.
 # --- END FUSE WORKAROUNDS ---
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%scala, %sql):
@@ -3084,6 +3150,49 @@ def _parse_run_map_args(full_call: str) -> list:
     return pairs
 
 
+def _resolve_nbrun_child_path(raw_path: str, notebook_path: str,
+                               dep_path_map: Dict[str, str]) -> str:
+    """Resolve a notebook.run raw target path to its migrated absolute location.
+
+    Extracts the path resolution logic from the %scala notebook.run inline block
+    so both the scala and python inline blocks use identical resolution rules.
+
+    Args:
+      raw_path: path as it appears in the source (may be relative like "./child",
+        may or may not have .ipynb suffix)
+      notebook_path: absolute path of the current (parent) notebook — used for
+        resolving relative paths
+      dep_path_map: {original_path: migrated_path} lookup populated by
+        ensure_migrated during dep discovery
+
+    Returns: absolute /Workspace/... path to the migrated child, spaces
+    replaced with underscores (AIDP convention).
+    """
+    _rawp = raw_path
+    if not _rawp.endswith(".ipynb"):
+        _rawp += ".ipynb"
+    if not _rawp.startswith("/"):
+        _rawp = os.path.normpath(os.path.join(os.path.dirname(notebook_path), _rawp))
+    _child = None
+    if dep_path_map:
+        _vars = {_rawp, _rawp.replace(" ", "_"), _rawp.replace("_", " ")}
+        for _o, _mig in dep_path_map.items():
+            if _mig and any(_o == v or v.endswith("/" + _o) or _o.endswith("/" + v.lstrip("/")) for v in _vars):
+                _child = _mig
+                break
+    if not _child:
+        if MIGRATED_BASE and _rawp.startswith(MIGRATED_BASE):
+            _child = _rawp
+        else:
+            _nn = normalize_nb_path(_rawp)
+            if not _nn.endswith(".ipynb"):
+                _nn += ".ipynb"
+            _child = f"{MIGRATED_BASE}/{_nn}"
+    if not _child.startswith("/"):
+        _child = f"/Workspace/{_child}"
+    return _child.replace(" ", "_")
+
+
 # notebook.exit(...) — balanced-paren, for the EXEC-only capture rewrite.
 _NB_EXIT_CALL_RE = re.compile(r'(?:dbutils|oidlUtils)\.notebook\.exit\s*\(')
 
@@ -3902,6 +4011,120 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         _fix_notebook_run,
         source,
     )
+
+    # ─── Loose path-literal rewrite (added 2026-07-21) ─────────────────────
+    # SCOPE GUARD: only fire when the cell contains a `notebook.run` reference.
+    # Prevents accidentally rewriting unrelated path-shaped strings (config
+    # paths, data paths, comments' content-in-strings) in cells that have no
+    # notebook.run dispatch. Cells that call notebook.run(var) WILL have the
+    # dispatch call somewhere in the cell body even if the target lives in
+    # a tuple elsewhere — that's the exact pattern this transform targets.
+    _has_nbrun = 'notebook.run' in source
+    #
+    # The strict regex above only matches `notebook.run("literal", ...)`. When
+    # the target lives inside a tuple / list / list-comp (Sigmoid pattern):
+    #     _work_items = [(nm, "./child", "./other") for nm in cohort]
+    #     def _run_child(nm, path, other):
+    #         return oidlUtils.notebook.run(path, 3600, {"K": nm})  # path is a var
+    # the strict regex never fires, so those path literals keep their original
+    # Databricks form: no `.ipynb` extension, no migrated-base prefix.
+    #
+    # WHY THIS MATTERS: AIDP `oidlUtils.notebook.run(path)` REQUIRES the `.ipynb`
+    # extension — without it, the internal REST call fails with a bare
+    # `HTTPError()` (confirmed via minimal-repro 2026-07-21). Databricks tolerated
+    # the missing extension; AIDP does not.
+    #
+    # This block AST-walks the cell for path-shaped string literals (same
+    # heuristics as scan_for_run_deps loose scan). For each match, rewrite via
+    # _resolve_run_path so the tuple-embedded literal becomes an absolute
+    # migrated path with .ipynb suffix — identical to what _fix_notebook_run
+    # would produce for a literal call.
+    #
+    # Filters (same as loose scan): must start with ./ ../ /Workspace/ /Users/
+    # /Repos/ /GIT/ /Shared/; must not be a URL or directory; must not end in
+    # a known non-notebook extension (.py .csv .json .pkl .parquet etc).
+    #
+    # Applied AS text-level find/replace using the exact literal (quoted) so
+    # only the string literal itself is rewritten — no risk of accidentally
+    # editing comments, docstrings, or variable names.
+    #
+    # To revert: comment out this block.
+    try:
+        import ast as _ast_p
+        _tree_p = _ast_p.parse(source) if _has_nbrun else None
+    except SyntaxError:
+        _tree_p = None
+    if _tree_p is not None:
+        # Extended non-notebook extensions to prevent silent corruption of data
+        # / config paths (H1 review finding). Previously .avro/.orc/.log/.tsv
+        # /.gz/.dat/.h5/.pdf/.png etc. would slip through and get `.ipynb`
+        # appended.
+        _NON_NB_EXTS_P = (".py", ".jar", ".whl", ".csv", ".json", ".pkl",
+                          ".parquet", ".txt", ".yaml", ".yml", ".sh", ".sql",
+                          ".zip", ".tar.gz", ".html", ".md", ".xml",
+                          # Extended list (H1 review):
+                          ".avro", ".orc", ".log", ".tsv", ".gz", ".dat",
+                          ".h5", ".pdf", ".png", ".jpg", ".jpeg", ".gif",
+                          ".svg", ".ico", ".zip", ".tar", ".bz2", ".lz4",
+                          ".snappy", ".arrow", ".feather", ".conf", ".ini",
+                          ".toml", ".env", ".properties", ".pem", ".key",
+                          ".crt", ".p12", ".xlsx", ".xls", ".doc", ".docx")
+        _PATH_PREFIXES_P = ("./", "../", "/Workspace/", "/Users/",
+                            "/Repos/", "/GIT/", "/Shared/", "Workspace/")
+
+        # Context-aware collection (H1 review finding): only rewrite string
+        # constants that appear in POSITIONS where notebook paths belong:
+        #   (a) as the first positional arg of a `notebook.run(...)` call, OR
+        #   (b) inside a `Tuple` element of a `ListComp` (Sigmoid pattern:
+        #       `[(nm, "./child", ...) for nm in cohort]`)
+        # This prevents corrupting arbitrary path-shaped string literals in
+        # assignments like `_TABLE_PATH = "/Workspace/config/mydata"`.
+        _target_ids: set = set()
+        for _node in _ast_p.walk(_tree_p):
+            # (a) first arg of notebook.run(...)
+            if isinstance(_node, _ast_p.Call):
+                _f = _node.func
+                if (isinstance(_f, _ast_p.Attribute) and _f.attr == "run"
+                        and isinstance(_f.value, _ast_p.Attribute)
+                        and _f.value.attr == "notebook"):
+                    if _node.args and isinstance(_node.args[0], _ast_p.Constant) \
+                            and isinstance(_node.args[0].value, str):
+                        _target_ids.add(id(_node.args[0]))
+            # (b) string literals inside a ListComp's tuple element
+            if isinstance(_node, _ast_p.ListComp):
+                _elt = _node.elt
+                if isinstance(_elt, (_ast_p.Tuple, _ast_p.List)):
+                    for _sub in _ast_p.walk(_elt):
+                        if isinstance(_sub, _ast_p.Constant) and isinstance(_sub.value, str):
+                            _target_ids.add(id(_sub))
+
+        _seen_p = set()
+        for _node in _ast_p.walk(_tree_p):
+            if id(_node) not in _target_ids:
+                continue
+            if not (isinstance(_node, _ast_p.Constant)
+                    and isinstance(_node.value, str)):
+                continue
+            _v = _node.value.strip()
+            if _v in _seen_p:
+                continue
+            if len(_v) <= 3 or not _v.startswith(_PATH_PREFIXES_P):
+                continue
+            if "://" in _v or _v.endswith("/"):
+                continue
+            _vl = _v.lower()
+            if any(_vl.endswith(_e) for _e in _NON_NB_EXTS_P):
+                continue
+            _seen_p.add(_v)
+            _fixed_v = _resolve_run_path(_v)
+            if _fixed_v == _v:
+                continue  # already correct form
+            # Replace both quote styles the constant might use in source text.
+            for _q in ('"', "'"):
+                _needle = f"{_q}{_v}{_q}"
+                _repl = f"{_q}{_fixed_v}{_q}"
+                if _needle in source:
+                    source = source.replace(_needle, _repl)
 
     # AIDP rejects notebook.run timeoutSeconds=0/null — Databricks used 0 for
     # "no timeout". Rewrite a literal 0 timeout to a positive value so the
@@ -4766,14 +4989,50 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
 
     # ── 2. %matplotlib inline → comment out ───────────────────────────
     # AIDP is a headless environment — %matplotlib inline is a Jupyter/Databricks magic
-    # that does not work on AIDP. matplotlib.use('Agg') is injected by the migration
-    # tool via CELL_MIGRATE_PROMPT when a cell uses matplotlib. Just comment out the magic.
+    # that does not work on AIDP. Comment out the magic; matplotlib.use('Agg') is
+    # injected deterministically by block 2b below whenever matplotlib is imported.
     modified = _re.sub(
         r'^([ \t]*)(%matplotlib\s+\S+)',
         r'\1# Oracle tool modification: Databricks magic not supported on AIDP\n\1# \2',
         modified,
         flags=_re.MULTILINE,
     )
+
+    # ── 2b. matplotlib.use('Agg') deterministic injection ─────────────
+    # Added 2026-07-21. AIDP runs Python cells off the main thread, so the default
+    # matplotlib inline backend init raises TraitError from ipykernel's
+    # _warn_if_gui_out_of_main_thread. Setting the backend to 'Agg' (non-interactive
+    # PNG renderer) before any pyplot import fixes it — behavior-preserving for scripts
+    # that don't rely on an interactive GUI. Previously handled via CELL_MIGRATE_PROMPT;
+    # now applied deterministically so Opus doesn't need to re-discover the fix per-cell.
+    #
+    # Detection: any active `import matplotlib` (with or without submodule) in the cell.
+    # Idempotency: skip if `matplotlib.use(` already present anywhere (including any
+    # existing backend override like `matplotlib.use('Agg')`).
+    # Placement: inserted IMMEDIATELY BEFORE the first `import matplotlib` line — this
+    # ensures the backend is set before pyplot imports (pyplot inspects the backend at
+    # first import). Injection preserves the original indentation.
+    #
+    # To revert: comment out this block.
+    _has_matplotlib_import = _re.search(
+        r'^[ \t]*(?:import\s+matplotlib|from\s+matplotlib\s)', modified, _re.MULTILINE)
+    # Idempotency: only skip when the backend is ACTUALLY set (matplotlib.use(...)).
+    # Prior version also skipped on `import matplotlib as mpl` which was a false
+    # positive — aliased import does NOT set the backend (H4 review finding).
+    _already_set_backend = _re.search(r'matplotlib\.use\s*\(', modified)
+    if _has_matplotlib_import and not _already_set_backend:
+        _lines = modified.split("\n")
+        for _idx, _line in enumerate(_lines):
+            _s = _line.lstrip()
+            if _s.startswith("#"):
+                continue
+            if _s.startswith("import matplotlib") or _s.startswith("from matplotlib "):
+                _indent = _line[:len(_line) - len(_line.lstrip())]
+                _lines.insert(_idx, _indent + "# Oracle tool modification: force non-interactive backend (AIDP runs off main thread; inline/GUI backend init raises TraitError)")
+                _lines.insert(_idx + 1, _indent + "import matplotlib  # Oracle tool modification: ensure matplotlib is importable before backend set")
+                _lines.insert(_idx + 2, _indent + "matplotlib.use('Agg')  # Oracle tool modification: safe non-interactive backend for AIDP kernels")
+                modified = "\n".join(_lines)
+                break
 
     # ── 2-restart. dbutils.library.restartPython() → comment out ──────
     # AIDP cluster doesn't support kernel restart from user code; package install
@@ -4935,8 +5194,28 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     # Hudi-specific migrations (if needed) are handled by Opus per-cell
     # with full prompt context.
 
-    # ── 6. dbutils.widgets.get(...) → oidlUtils.parameters.getParameter(..., "") ──
-    # Comment original line, add oidlUtils replacement directly below.
+    # ── 6. dbutils.widgets.get(...) → compound AIDP param read ──────────
+    # Added 2026-07-21. AIDP has TWO separate parameter APIs, populated in
+    # DIFFERENT execution contexts:
+    #   (a) oidlUtils.notebook.get_parameters().get(K)  — populated ONLY when
+    #       this notebook was invoked via oidlUtils.notebook.run(child, ...,
+    #       {"K": V}); returns the runtime dict passed by the caller.
+    #   (b) oidlUtils.parameters.getParameter(K)        — populated ONLY when
+    #       this notebook was launched as a workflow task with
+    #       base_parameters={"K": V} in the task spec.
+    # A notebook that could be invoked EITHER WAY must read from BOTH, because
+    # each API is empty in the OTHER context. The compound form below reads (a)
+    # first and falls through to (b) — non-None from either wins. When both
+    # are empty, the variable is None and downstream code crashes visibly
+    # (KeyError, TypeError) — which is CORRECT: hardcoding an empty-string
+    # default here would ship silent-wrong behavior to production (observed
+    # 2026-07-21: `table_map[""]` KeyError because parent notebook.run passed
+    # experiment_name via runtime dict but child read via getParameter, which
+    # returned the ""-default. Any hardcoded default is a landmine.).
+    #
+    # Rewrites (comment original, add compound below):
+    #   dbutils.widgets.get("K")   → (oidlUtils.notebook.get_parameters().get("K")
+    #                                 or oidlUtils.parameters.getParameter("K"))
     _WIDGETS_GET_RE = _re.compile(r"dbutils\.widgets\.get\s*\(\s*([^)]+?)\s*\)")
     if _WIDGETS_GET_RE.search(modified):
         new_lines = []
@@ -4946,11 +5225,14 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
                 indent = len(line) - len(stripped)
                 pad = " " * indent
                 fixed_line = _WIDGETS_GET_RE.sub(
-                    lambda m: f'oidlUtils.parameters.getParameter({m.group(1)}, "")',
+                    lambda m: (
+                        f'(oidlUtils.notebook.get_parameters().get({m.group(1)}) '
+                        f'or oidlUtils.parameters.getParameter({m.group(1)}))'
+                    ),
                     line,
                 )
                 new_lines.append(
-                    f"{pad}# Oracle tool modification: dbutils.widgets.get → oidlUtils.parameters.getParameter (AIDP)\n"
+                    f"{pad}# Oracle tool modification: dbutils.widgets.get → notebook.get_parameters().get() or parameters.getParameter() (AIDP: compound read; no hardcoded default)\n"
                     f"{pad}# {stripped}\n"
                     f"{fixed_line}"
                 )
@@ -6433,31 +6715,8 @@ else:
                 for _ci, _call in enumerate(_find_notebook_run_calls(_active_src)):
                     if not _call.get("path"):
                         continue
-                    _rawp = _call["path"]
-                    if not _rawp.endswith(".ipynb"):
-                        _rawp += ".ipynb"
-                    if not _rawp.startswith("/"):
-                        _rawp = os.path.normpath(os.path.join(os.path.dirname(notebook_path), _rawp))
-                    _child = None
-                    if dep_path_map:
-                        _vars = {_rawp, _rawp.replace(" ", "_"), _rawp.replace("_", " ")}
-                        for _o, _mig in dep_path_map.items():
-                            if _mig and any(_o == v or v.endswith("/" + _o) or _o.endswith("/" + v.lstrip("/")) for v in _vars):
-                                _child = _mig
-                                break
-                    if not _child:
-                        # Guard against double-MIGRATED_BASE: the path may already
-                        # be migrated (e.g. _rewrite_internal_paths rewrote it).
-                        if MIGRATED_BASE and _rawp.startswith(MIGRATED_BASE):
-                            _child = _rawp
-                        else:
-                            _nn = normalize_nb_path(_rawp)
-                            if not _nn.endswith(".ipynb"):
-                                _nn += ".ipynb"
-                            _child = f"{MIGRATED_BASE}/{_nn}"
-                    if not _child.startswith("/"):
-                        _child = f"/Workspace/{_child}"
-                    _child = _child.replace(" ", "_")
+                    _child = _resolve_nbrun_child_path(
+                        _call["path"], notebook_path, dep_path_map or {})
                     _key = f"spark.aidp.nbrun.ret_{i}_{_ci}"
                     # Set the child's params (Map args) + init the capture key in-kernel.
                     _setp = '%scala\nspark.conf.set("' + _key + '", "")\n'
@@ -6919,6 +7178,291 @@ if _p and 'dbutils' in dir():
                     "last_note":      "",
                 })
                 continue
+
+            # ── notebook.run INLINE for Python cells (treat like %run) ──────
+            # Mirrors the %scala notebook.run inline block (~L6480+). For each
+            # (dbutils|oidlUtils).notebook.run(...) call in this Python cell:
+            #   1. Resolve the child path — literal, kernel-visible variable,
+            #      or list-comp cohort mapping (Sigmoid-style ThreadPoolExecutor
+            #      pattern where the target lives in a tuple inside a list comp
+            #      that iterates over a cohort variable).
+            #   2. Resolve param values via the same 3-tier strategy (literal
+            #      → kernel var → cohort first value).
+            #   3. Set params in the kernel via spark.conf.set(
+            #      "spark.aidp.param.K", V) — matches aidp_compat's
+            #      parameters.getParameter bridge so the child reads them back.
+            #   4. Call _inline_child_notebook(child_path, ...) to migrate +
+            #      execute + fix child cells in the parent kernel — same
+            #      treatment as %run children.
+            # First encounter of a child inlines it once. Subsequent iterations
+            # (loop dispatch to the same child with different params) skip the
+            # inline; AIDP native notebook.run at production runtime handles
+            # the real iteration with real params. Cache: _inlined_nb_run_children
+            # (cleared per-job in process_job).
+            #
+            # The cell itself executes UNCHANGED — no exec-only substitution
+            # (unlike the scala block which swaps notebook.run → spark.conf.get
+            # to capture return values). Python callers typically don't consume
+            # notebook.run's return value; when they do, the native AIDP
+            # dispatch at production returns it correctly.
+
+            if "notebook.run" in migrated_code and not is_scala and not is_sql:
+                _nb_run_hits = _find_notebook_run_calls(migrated_code)
+                if _nb_run_hits:
+                    # ── Snapshot manifest_params.json before inlining ─────────
+                    # The inline block writes per-child cohort samples into
+                    # manifest_params.json (so aidp_compat _AIDPParams.getParameter
+                    # returns the sample when child cells read via the legacy
+                    # API). Master's own workflow params ALSO live in this file;
+                    # if we clobber them, any master cell AFTER the inline block
+                    # that reads a widget with the same key sees the last
+                    # cohort's sample value — silent-wrong (B1 review finding).
+                    # Snapshot before iterating; restore in the finally clause
+                    # after all children inlined.
+                    _mp_path_for_snapshot = f"{OUTPUT_BASE}/{job_name}/manifest_params.json"
+                    _mp_snapshot_probe = (
+                        "import json as _j, os as _o\n"
+                        f"_mp_snap_path = {_mp_path_for_snapshot!r}\n"
+                        "try:\n"
+                        "    with open(_mp_snap_path) as _f: _mp_orig_content = _f.read()\n"
+                        "except (FileNotFoundError, IOError, OSError):\n"
+                        "    _mp_orig_content = None\n"
+                    )
+                    try:
+                        await session.execute(_mp_snapshot_probe, timeout=30)
+                    except Exception as _e:
+                        log.log(f"  Cell {i}: manifest_params snapshot warning: {str(_e)[:80]}")
+                    # Lazy-load cohort map (from master notebook AST) — only
+                    # queried when a call's first arg isn't resolvable at
+                    # module scope. Empty {} if the file can't be read.
+                    _cohort_map: Dict[str, str] = {}
+                    _cohort_map_loaded = False
+                    _cohort_samples: Optional[Dict[str, Any]] = None
+
+                    async def _resolve_expr_via_kernel(expr_text: str) -> Optional[str]:
+                        """Query the kernel for the value of a Python expression.
+                        Returns the resolved string, or None if the name isn't
+                        defined at module scope / can't be evaluated."""
+                        _s = (expr_text or "").strip()
+                        if not _s:
+                            return None
+                        # Literal string?
+                        if (_s.startswith(('"', "'")) and _s.endswith(('"', "'"))
+                                and len(_s) >= 2):
+                            try:
+                                import ast as _ast
+                                _val = _ast.literal_eval(_s)
+                                return _val if isinstance(_val, str) else str(_val)
+                            except Exception:
+                                return None
+                        # Probe kernel — swallow all errors defensively; if the
+                        # expression references a function-scope var it will
+                        # NameError, which is the signal to fall back to cohort.
+                        _probe = (
+                            "try:\n"
+                            f"    print('__NBRUN_RESOLVE__:' + repr({_s}))\n"
+                            "except Exception as _e:\n"
+                            "    print('__NBRUN_RESOLVE_ERR__:' + type(_e).__name__)\n"
+                        )
+                        try:
+                            _r = await session.execute(_probe, timeout=15)
+                        except Exception:
+                            return None
+                        from context_tools import _unwrap_aidp_text
+                        _out = _unwrap_aidp_text(format_outputs(_r.get("outputs", []))).strip()
+                        if not _out or "__NBRUN_RESOLVE_ERR__" in _out:
+                            return None
+                        # Find the line with our marker
+                        _repr = None
+                        for _ln in _out.splitlines():
+                            _ln = _ln.strip()
+                            if _ln.startswith("__NBRUN_RESOLVE__:"):
+                                _repr = _ln[len("__NBRUN_RESOLVE__:"):]
+                                break
+                        if not _repr:
+                            return None
+                        try:
+                            import ast as _ast
+                            _val = _ast.literal_eval(_repr)
+                            return _val if isinstance(_val, str) else str(_val)
+                        except Exception:
+                            return None
+
+                    for _hit in _nb_run_hits:
+                        _full = _hit.get("full", "")
+                        _literal_path = _hit.get("path")
+                        _inner = _hit.get("inner", "")
+
+                        # Extract first positional arg (up to first top-level
+                        # comma) — for kernel resolution when path isn't literal.
+                        _first_arg = ""
+                        if not _literal_path:
+                            _depth = 0; _inq = None; _end = None
+                            for _idx, _c in enumerate(_inner):
+                                if _inq:
+                                    if _c == "\\" and _idx + 1 < len(_inner):
+                                        continue
+                                    if _c == _inq: _inq = None
+                                    continue
+                                if _c in ('"', "'"): _inq = _c; continue
+                                if _c in "([{": _depth += 1; continue
+                                if _c in ")]}": _depth -= 1; continue
+                                if _c == "," and _depth == 0:
+                                    _end = _idx; break
+                            _first_arg = (_inner[:_end] if _end is not None else _inner).strip()
+
+                        # Resolve child path (literal → kernel → cohort)
+                        _resolved_path = _literal_path
+                        if not _resolved_path and _first_arg:
+                            _resolved_path = await _resolve_expr_via_kernel(_first_arg)
+
+                        # Parse (key, value_expr) map args for param passing.
+                        # NOTE: this is regex-based (see _parse_run_map_args) —
+                        # tolerant of simple {K: V} shapes; complex nested
+                        # dicts may be missed. Best-effort; child validation
+                        # still runs even with no params set.
+                        _map_pairs = _parse_run_map_args(_full)
+
+                        if _resolved_path:
+                            # ── Direct case: one specific child ──
+                            if _resolved_path in _inlined_nb_run_children:
+                                continue
+                            _resolved_params: List[Tuple[str, str]] = []
+                            for _pk, _pv in _map_pairs:
+                                _v = await _resolve_expr_via_kernel(_pv)
+                                if _v is not None:
+                                    _resolved_params.append((_pk, str(_v)))
+                            # Set params via BOTH mechanisms:
+                            # (1) spark.conf.set — for %scala cells + native Scala
+                            #     `oidlUtils.parameters.getParameter` which reads
+                            #     spark.conf directly.
+                            # (2) merge into manifest_params.json — the Python-side
+                            #     `_AIDPParams.getParameter` wrapper (aidp_compat via
+                            #     bootstrap) reads from this FILE, not spark.conf.
+                            #     Without this, Python child cells see the param
+                            #     as its default ("") even though we set spark.conf.
+                            _setp = ""
+                            _mp_updates = {}
+                            for _pk, _pv in _resolved_params:
+                                _val_s = _pv.replace('\\', '\\\\').replace('"', '\\"')
+                                _setp += f'spark.conf.set("spark.aidp.param.{_pk}", "{_val_s}")\n'
+                                _mp_updates[_pk] = _pv
+                            if _mp_updates:
+                                _mp_path = f"{OUTPUT_BASE}/{job_name}/manifest_params.json"
+                                _setp += (
+                                    "import json as _json_mp, os as _os_mp\n"
+                                    f"_mp_path = {_mp_path!r}\n"
+                                    "_os_mp.makedirs(_os_mp.path.dirname(_mp_path), exist_ok=True)\n"
+                                    "try:\n"
+                                    "    with open(_mp_path) as _f: _mp = _json_mp.load(_f)\n"
+                                    "except (FileNotFoundError, ValueError):\n"
+                                    "    _mp = {}\n"
+                                    f"_mp.update({_mp_updates!r})\n"
+                                    "with open(_mp_path, 'w') as _f: _json_mp.dump(_mp, _f)\n"
+                                )
+                            if _setp:
+                                try:
+                                    await session.execute(_setp, timeout=30)
+                                except Exception as _e:
+                                    log.log(f"  Cell {i}: notebook.run param-set warning: {str(_e)[:80]}")
+                            _mig_child = _resolve_nbrun_child_path(
+                                _resolved_path, notebook_path, dep_path_map or {})
+                            log.log(f"  Cell {i}: notebook.run inline (direct) -> {_mig_child}")
+                            try:
+                                await _inline_child_notebook(
+                                    _mig_child, session, log, job_name, analysis,
+                                    catalog_context, dependent_context, dep_path_map or {})
+                                _inlined_nb_run_children.add(_resolved_path)
+                                _inlined_nb_run_children.add(_mig_child)
+                            except Exception as _e:
+                                log.log(f"  Cell {i}: notebook.run inline error: {str(_e)[:120]}")
+                            continue
+
+                        # ── Cohort fallback: path lives in a list-comp tuple ──
+                        # Function-scope var (Sigmoid ThreadPoolExecutor pattern).
+                        # Load cohort map lazily, fan out over each unique
+                        # child. Uses cohort_var[0] via kernel introspection.
+                        if not _cohort_map_loaded:
+                            _cohort_map_loaded = True
+                            try:
+                                # Use the already-parsed `nb` dict in this
+                                # process_notebook scope — notebook_path is a
+                                # workspace path not readable from the laptop.
+                                _cohort_map = extract_notebook_run_cohort_map(nb)
+                            except Exception as _e:
+                                log.log(f"  Cell {i}: notebook.run inline: cohort-map load failed: {str(_e)[:120]}")
+                        if not _cohort_map:
+                            log.log(f"  Cell {i}: notebook.run inline: unresolvable target '{_first_arg}' — no cohort map; skipping")
+                            continue
+                        if _cohort_samples is None:
+                            _cohort_vars = sorted(set(_cohort_map.values()))
+                            _cohort_samples = await extract_cohort_samples(
+                                session, _cohort_vars, log_fn=log.log)
+                        _pkeys = [pk for (pk, _pv) in _map_pairs]
+                        for _cp, _cv in _cohort_map.items():
+                            if _cp in _inlined_nb_run_children:
+                                continue
+                            _sample_val = (_cohort_samples or {}).get(_cv)
+                            if _sample_val is None:
+                                log.log(f"  Cell {i}: notebook.run inline: cohort {_cv} empty; skipping {_cp}")
+                                continue
+                            # Set params via BOTH spark.conf and manifest_params.json
+                            # — see explanation on the direct-case block above.
+                            _setp = ""
+                            _mp_updates = {}
+                            for _pk in _pkeys:
+                                _val_s = str(_sample_val).replace('\\', '\\\\').replace('"', '\\"')
+                                _setp += f'spark.conf.set("spark.aidp.param.{_pk}", "{_val_s}")\n'
+                                _mp_updates[_pk] = str(_sample_val)
+                            if _mp_updates:
+                                _mp_path = f"{OUTPUT_BASE}/{job_name}/manifest_params.json"
+                                _setp += (
+                                    "import json as _json_mp, os as _os_mp\n"
+                                    f"_mp_path = {_mp_path!r}\n"
+                                    "_os_mp.makedirs(_os_mp.path.dirname(_mp_path), exist_ok=True)\n"
+                                    "try:\n"
+                                    "    with open(_mp_path) as _f: _mp = _json_mp.load(_f)\n"
+                                    "except (FileNotFoundError, ValueError):\n"
+                                    "    _mp = {}\n"
+                                    f"_mp.update({_mp_updates!r})\n"
+                                    "with open(_mp_path, 'w') as _f: _json_mp.dump(_mp, _f)\n"
+                                )
+                            if _setp:
+                                try:
+                                    await session.execute(_setp, timeout=30)
+                                except Exception as _e:
+                                    log.log(f"  Cell {i}: notebook.run param-set warning: {str(_e)[:80]}")
+                            _mig_child = _resolve_nbrun_child_path(
+                                _cp, notebook_path, dep_path_map or {})
+                            log.log(f"  Cell {i}: notebook.run inline (cohort:{_cv}={_sample_val!r}) -> {_mig_child}")
+                            try:
+                                await _inline_child_notebook(
+                                    _mig_child, session, log, job_name, analysis,
+                                    catalog_context, dependent_context, dep_path_map or {})
+                                _inlined_nb_run_children.add(_cp)
+                                _inlined_nb_run_children.add(_mig_child)
+                            except Exception as _e:
+                                log.log(f"  Cell {i}: notebook.run inline error: {str(_e)[:120]}")
+                    # ── Restore manifest_params.json (B1 fix) ────────────────
+                    # After all children inlined, restore master's original
+                    # workflow params so master's post-inline cells read the
+                    # correct values (not the last cohort's sample).
+                    _mp_restore_probe = (
+                        "import json as _j, os as _o\n"
+                        f"_mp_snap_path = {_mp_path_for_snapshot!r}\n"
+                        "try:\n"
+                        "    if _mp_orig_content is not None:\n"
+                        "        with open(_mp_snap_path, 'w') as _f: _f.write(_mp_orig_content)\n"
+                        "    elif _o.path.exists(_mp_snap_path):\n"
+                        "        _o.remove(_mp_snap_path)\n"
+                        "except Exception as _e:\n"
+                        "    print(f'[manifest_params restore warning] {_e}')\n"
+                    )
+                    try:
+                        await session.execute(_mp_restore_probe, timeout=30)
+                    except Exception as _e:
+                        log.log(f"  Cell {i}: manifest_params restore warning: {str(_e)[:80]}")
+            # ── END notebook.run INLINE for Python cells ───────────────────
 
             # ── Execute + Verify + Fix loop (up to 10 attempts) ──
             MAX_CELL_RETRIES = 5
@@ -8054,6 +8598,16 @@ MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
 
+# ─── notebook.run child inlining cache (2026-07-21) ────────────────────────
+# Tracks which notebook.run child paths have been inlined (executed + fixed
+# in the parent kernel) at least once during this job. First encounter of a
+# child inlines it via _inline_child_notebook — same as %run treatment.
+# Subsequent encounters (e.g., loop iterations dispatching the same child
+# with different cohort values) are SKIPPED for inline; the parent cell's
+# real AIDP notebook.run() dispatch at production runtime handles the rest.
+# Cleared per-job in process_job().
+_inlined_nb_run_children: Set[str] = set()
+
 # Manifest-driven dep resolution override.
 # Populated by job_migrate_from_workflow.py at startup from the validated manifest:
 #   { parent_notebook_path : [ resolved_full_child_paths ] }
@@ -8387,7 +8941,165 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
                 path += ".ipynb"
             deps.append((path, {}))
 
+        # ─── BEGIN: loose path-literal scan (added 2026-07-20) ────────────
+        # Catches notebook.run(var, ...) where var comes from tuples inside
+        # list comprehensions, function args, or any other indirection the
+        # strict regex above can't trace. Mirrors the loose scan in
+        # dbx_export/dependency_resolver.extract_run_targets so build-time
+        # and migration-time dep discovery stay in sync.
+        #
+        # Sigmoid-style pattern where paths live in tuples inside list comps:
+        #     _work_items = [(nm, "./NB1", "./NB2") for nm in models] + ...
+        #     dbutils.notebook.run(path, 0, {...})
+        # would otherwise silently drop the dynamic children — master's cell
+        # then fails at runtime because the child was never migrated.
+        #
+        # Filter tightly (must be a plausible notebook path shape) so we
+        # don't over-match config strings / data URIs. Downstream ensure_
+        # migrated + registry check will 404 gracefully on any false-match.
+        try:
+            import ast as _ast
+            _tree = _ast.parse(source)
+        except SyntaxError:
+            _tree = None
+        if _tree is not None:
+            _NON_NB_EXTS = (".py", ".jar", ".whl", ".csv", ".json", ".pkl",
+                            ".parquet", ".txt", ".yaml", ".yml", ".sh", ".sql",
+                            ".zip", ".tar.gz", ".html", ".md", ".xml")
+            _PATH_PREFIXES = ("./", "../", "/Workspace/", "/Users/",
+                              "/Repos/", "/GIT/", "/Shared/")
+            for _node in _ast.walk(_tree):
+                if not (isinstance(_node, _ast.Constant)
+                        and isinstance(_node.value, str)):
+                    continue
+                _v = _node.value.strip()
+                if len(_v) <= 3 or not _v.startswith(_PATH_PREFIXES):
+                    continue
+                if "://" in _v or _v.endswith("/"):
+                    continue
+                if any(_v.lower().endswith(ext) for ext in _NON_NB_EXTS):
+                    continue
+                _p = _v if _v.endswith(".ipynb") else (_v + ".ipynb")
+                deps.append((_p, {}))
+        # ─── END: loose path-literal scan ─────────────────────────────────
+
     return deps
+
+
+# ─── BEGIN: notebook.run cohort-mapping parser (2026-07-21) ─────────────────
+# Statically parse a notebook (typically master.ipynb) for the Sigmoid-style
+# pattern where notebook.run targets live in tuples inside list comprehensions:
+#     [(_, "./child_path", "./other_child", ...) for _ in cohort_var_name]
+# Produces {child_path (raw form): cohort_var_name}. Used by the notebook.run
+# inline block to (a) locate the cohort variable that drives dispatch, and
+# (b) query the kernel for its first value to inline the child with a real
+# runtime parameter.
+def extract_notebook_run_cohort_map(nb_dict: Dict[str, Any]) -> Dict[str, str]:
+    """Parse a notebook AST for list-comp cohort → child_path mappings.
+
+    Returns {child_path (raw ./form as it appears in source): cohort_var_name}.
+    Non-list-comp cohort→child patterns (e.g., a literal `notebook.run("./x", …)`
+    in a simple for-loop) are already handled by the strict scanner in
+    scan_for_run_deps and don't need cohort variables. This parser addresses
+    ONLY the dynamic-dispatch case where var-based paths flow through tuples
+    in list comprehensions.
+    """
+    import ast as _ast
+    mapping: Dict[str, str] = {}
+    for _cell in nb_dict.get("cells", []):
+        if _cell.get("cell_type") != "code":
+            continue
+        _src = "".join(_cell.get("source", []))
+        try:
+            _tree = _ast.parse(_src)
+        except SyntaxError:
+            continue
+        for _node in _ast.walk(_tree):
+            if not isinstance(_node, _ast.ListComp):
+                continue
+            if not _node.generators:
+                continue
+            _gen = _node.generators[0]
+            if not isinstance(_gen.iter, _ast.Name):
+                continue
+            _cohort = _gen.iter.id
+            for _sub in _ast.walk(_node.elt):
+                if not (isinstance(_sub, _ast.Constant)
+                        and isinstance(_sub.value, str)):
+                    continue
+                _v = _sub.value.strip()
+                if len(_v) <= 3:
+                    continue
+                if not _v.startswith(("./", "../", "/GIT/", "/Workspace/GIT/")):
+                    continue
+                if "://" in _v or _v.endswith("/"):
+                    continue
+                _vl = _v.lower()
+                if any(_vl.endswith(_e) for _e in (".py", ".jar", ".whl",
+                        ".csv", ".json", ".pkl", ".parquet", ".txt",
+                        ".yaml", ".yml", ".sh", ".sql", ".zip")):
+                    continue
+                mapping[_v] = _cohort
+    return mapping
+# ─── END: notebook.run cohort-mapping parser ────────────────────────────────
+
+
+# ─── BEGIN: kernel introspection helper (2026-07-21) ────────────────────────
+# Given a live session that has master's variable-setup cells executed (so
+# cohort_var_names are populated), extract the first value from each cohort.
+# Returns {cohort_var_name: first_value_or_None}.
+async def extract_cohort_samples(session,
+                                  cohort_var_names: List[str],
+                                  log_fn=None) -> Dict[str, Any]:
+    """Read the first value of each named variable from the kernel.
+
+    cohort_var_names: list of variable names to introspect. Values are
+    JSON-serialized with default=str to survive non-str types. Missing /
+    uniterable / empty vars → None (best-effort; never raises).
+    """
+    if not cohort_var_names:
+        return {}
+    _log = log_fn or tprint
+    _lines = ["import json as _json_ex", "_result = {}"]
+    for _name in cohort_var_names:
+        _lines.append(f"try:")
+        _lines.append(f"    _v = {_name}")
+        _lines.append(f"    if _v is None:")
+        _lines.append(f"        _result[{_name!r}] = None")
+        _lines.append(f"    else:")
+        _lines.append(f"        _iter = iter(_v)")
+        _lines.append(f"        _first = next(_iter, None)")
+        _lines.append(f"        _result[{_name!r}] = _first")
+        _lines.append(f"except NameError:")
+        _lines.append(f"    _result[{_name!r}] = None")
+        _lines.append(f"except (TypeError, StopIteration):")
+        _lines.append(f"    _result[{_name!r}] = None")
+    _lines.append("print(_json_ex.dumps(_result, default=str))")
+    _code = "\n".join(_lines) + "\n"
+    try:
+        _result_raw = await session.execute(_code, timeout=30)
+    except Exception as _e:
+        _log(f"[cohort-introspect] session.execute failed: {_e!r}")
+        return {n: None for n in cohort_var_names}
+    _out = format_outputs(_result_raw.get("outputs", []))
+    from context_tools import _unwrap_aidp_text
+    _out = _unwrap_aidp_text(_out).strip()
+    _json_line = ""
+    for _ln in _out.splitlines()[::-1]:
+        _ln = _ln.strip()
+        if _ln.startswith("{") and _ln.endswith("}"):
+            _json_line = _ln
+            break
+    if not _json_line:
+        _log(f"[cohort-introspect] no JSON dict in output: {_out[:200]!r}")
+        return {n: None for n in cohort_var_names}
+    try:
+        _parsed = json.loads(_json_line)
+    except json.JSONDecodeError as _je:
+        _log(f"[cohort-introspect] JSON parse failed: {_je} raw={_json_line[:200]!r}")
+        return {n: None for n in cohort_var_names}
+    return {n: _parsed.get(n) for n in cohort_var_names}
+# ─── END: kernel introspection helper ───────────────────────────────────────
 
 
 def normalize_nb_path(path: str) -> str:
@@ -9017,6 +9729,7 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
     # Clear job-wide cell history and package tracking at start of each job
     _cell_history.clear()
     clear_installed_packages()
+    _inlined_nb_run_children.clear()
 
     # Register job manifest for get_job_parameters tool
     set_job_manifest(job)

@@ -372,7 +372,7 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - dbutils.notebook.run -> oidlUtils.notebook.run
 - dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
 - dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
-- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
 - dbutils.widgets.text/dropdown/combobox/multiselect -> comment out (not needed in AIDP)
 
 ## REPORT FORMAT:
@@ -421,7 +421,7 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
-- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
   Comment out the original line and add the oidlUtils replacement below it.
 - dbutils.widgets.text/dropdown/combobox/multiselect: Comment out (not needed in AIDP).
 - Comment out spark.databricks.* configs
@@ -551,6 +551,108 @@ Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FORBIDDEN — DO NOT DO THESE THINGS TO MAKE A CELL "PASS":
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+1. NEVER hardcode a placeholder value to work around missing runtime data.
+   BAD:   `experiment_name = "M14"                        # hardcoded to pass`
+   BAD:   `oidlUtils.parameters.getParameter("k", "M14")  # hardcoded default`
+   BAD:   `experiment_name = os.environ.get("K") or "M14" # hardcoded fallback`
+   These fixes SHIP TO PRODUCTION and cause silent-wrong behavior — the
+   notebook will always use "M14" even when the caller passes a different
+   value. This is worse than leaving the cell failed.
+
+2. NEVER wrap failing code in try/except to swallow the error.
+   BAD:   `try:  x = spark.table(t)  except:  x = None`
+   Errors must surface — that's the migration's job.
+
+3. NEVER modify original logic beyond what's needed for AIDP compatibility.
+   If the cell fails because upstream data is missing (empty DataFrame, KeyError
+   on empty widget value, FileNotFoundError on `/dbfs/…` etc.), the right action
+   is `make_note` describing what's missing + WHY THE CELL CAN'T BE VALIDATED —
+   NOT to invent a value that makes the current run pass.
+
+If you cannot fix the cell WITHOUT hardcoding or masking, STOP: emit `make_note`
+explaining the constraint and let the task-level flow mark the cell
+DATA_UNAVAIL / MIGRATED_NOT_VALIDATED. That preserves migration honesty.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+/tmp/ PermissionError HANDLING (applies when a cell fails with `PermissionError: [Errno 13]`
+on a `/tmp/<filename>` write — e.g. `plt.savefig('/tmp/plot.png')`, `open('/tmp/x', 'w')`,
+`joblib.dump(obj, '/tmp/model.pkl')`):
+The root cause is usually that the fixed `/tmp/<filename>` already exists from a previous
+kernel session (or a different user) and this session doesn't own it. The correct fix
+depends on whether other cells reference the same path:
+
+  Case A — INTERNAL /tmp path (no other cell reads it back at the same literal path):
+    Rewrite the write to use a unique per-run subfolder under /tmp/:
+        import os, uuid
+        _RUN_DIR = f"/tmp/aidp_run_{uuid.uuid4().hex[:8]}"
+        os.makedirs(_RUN_DIR, exist_ok=True)
+        # was: plt.savefig("/tmp/plot.png")
+        plt.savefig(f"{_RUN_DIR}/plot.png")   # Oracle tool modification: unique /tmp subfolder to avoid PermissionError on shared /tmp
+
+  Case B — SHARED /tmp path (a downstream cell reads/uses the same path):
+    You MUST propagate the new path to ALL downstream references — otherwise the read
+    side crashes with FileNotFoundError. Use a module-level variable so the path is
+    defined once and reused everywhere:
+        _OUTPUT_DIR = f"/tmp/aidp_run_{uuid.uuid4().hex[:8]}"
+        os.makedirs(_OUTPUT_DIR, exist_ok=True)
+        # …then use _OUTPUT_DIR in EVERY /tmp/... reference across the notebook…
+
+Do NOT wrap the PermissionError in a bare try/except that swallows it — silently produces
+no file and downstream code fails on the missing artifact. Do NOT switch to /Volumes/ or
+/aidp/ paths as a guess — those are FUSE mounts with their own semantics; only rewrite to
+a different mount if the original was already targeting that mount.
+
+
+EMPTY-DATAFRAME GUARD (applies when the failing cell operates on an empty pandas or Spark DataFrame):
+At MIGRATION VALIDATION time, upstream data may be missing / stale, producing an empty
+DataFrame. Databricks-era code often assumes non-empty input to pandas.rolling(),
+groupby().agg(), sort_values, etc., and errors like `ValueError: min_periods 1 must be <= window 0`
+signal this. The canonical fix (from a manually-validated AIDP migration) is a GUARD CLAUSE,
+not an algorithmic tweak:
+  if pdf is None or pdf.empty:
+      print("Skipping <what>: no data at migration time.")
+  else:
+      # original logic here — unchanged
+      pdf.sort_values(...)
+      pdf['col'] = pdf['col'].rolling(window=24, min_periods=1).sum()...
+Do NOT modify the algorithm (e.g. `window_size = max(1, min(24, len(pdf)))`) to force a pass
+— the guard preserves original behavior for any non-empty pdf (production path) while making
+the cell EXEC-SAFE on empty data. Prefer the guard over algorithmic mutation.
+
+
+SPARK TABLE COLUMNS ARE LOWERCASE ON AIDP (Hive metastore behavior):
+Any Spark-catalog read on AIDP — spark.table(...).toPandas(), spark.sql(...).toPandas(),
+spark.read.table(...) — returns DataFrames with LOWERCASE column names. Databricks preserved
+mixed/camel/Title case; AIDP does not. When a cell KeyErrors on a column like 'Run Timestamp',
+'Sigmoid Budget', or camelCase, and the DataFrame came from a Spark table read, apply this
+CANONICAL EXEC-SAFE pattern (works on both Databricks and AIDP):
+  df = spark_df.toPandas()
+  # Step 1: normalize columns to lowercase — ALWAYS APPLY after any toPandas() from Spark
+  df.columns = [c.strip().lower() for c in df.columns]
+  # Step 2: rename back to the case downstream code expects
+  df = df.rename(columns={
+      'lowercase_actual_name': 'ExactCaseUsedDownstream',
+      # …one entry PER unique mixed-case reference in the notebook — NOT just the ones shown
+  })
+The example column names below are ILLUSTRATIVE ONLY — the actual notebook will have its own
+set. Discover the real map by scanning downstream code for every `df['...']`, `df.<attr>`,
+`.select('...')`, `.filter(col('...'))`, `.orderBy('...')` etc. that references a mixed-case
+column, and include ALL of them in the rename map.
+  # Example only — DO NOT COPY VERBATIM; derive your own from the actual notebook:
+  #     'run timestamp': 'Run Timestamp',
+  #     'target last 24hour budget': 'Target Last 24hour Budget',
+For Spark-side `.select("Mixed Case", ...)` that must stay in Spark, wrap the read with
+`.toDF(*[c.lower() for c in df.columns])` then lowercase the select args, OR do the
+toPandas() + normalize + rename dance before selecting.
+Do NOT hardcode column-name rewrites cell-by-cell — apply the two-step normalize+rename
+so the same code works if run again on Databricks. DataFrames built from Python literals/
+dicts keep their original case; only Spark-catalog reads are lowercased.
+
 
 SCYLLADB → AIDP METASTORE (applies when the failing cell uses Cassandra/Scylla patterns):
 The migration policy is a TEMPORARY mapping — every ScyllaDB keyspace is mirrored to the
@@ -778,7 +880,7 @@ Key AIDP facts:
   explicit non-OK status. Do NOT silently swallow real errors. If the child gets the wrong
   params, check the notebook.run Map keys match the child's getParameter("<key>") names
   (read the child with read_notebook_source) — prefer real names over positional arg1/arg2.
-- dbutils.widgets.get("name") -> oidlUtils.parameters.getParameter("name", "")
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
   Comment out the original line and add the oidlUtils replacement below it.
 - oci:// paths work via BmcFilesystem (configured at cluster level with API key auth)
 - OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config

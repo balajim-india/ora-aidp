@@ -154,18 +154,30 @@ async def main():
                         help="Resume from this task_key (substring match)")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI migration, execute cells as-is")
-    # ─── BEGIN: skip-cells-on-connection-died (opt-in flag) ────────────────
-    # Introduced 2026-07-20. When set, verify-fail with ConnectionDied ename
-    # doesn't burn the 5-attempt retry budget — the cell is marked
-    # MIGRATED_NOT_VALIDATED, code is saved, and the task switches to code-only
-    # for remaining cells. See scripts/job_migrate.py "SKIP_ON_CONNECTION_DIED".
+    # ─── BEGIN: skip-cells-on-connection-died (opt-out flag) ───────────────
+    # Introduced 2026-07-20; default flipped True 2026-07-20 (see
+    # scripts/job_migrate.py "SKIP_ON_CONNECTION_DIED" rationale). When True
+    # (default), verify-fail with ConnectionDied ename doesn't burn the
+    # 5-attempt retry budget — the cell is marked MIGRATED_NOT_VALIDATED,
+    # code is saved, and the task switches to code-only for remaining cells.
+    # Pass --no-skip-cells-on-connection-died to opt out.
     # To revert: delete this add_argument + the corresponding jm.SKIP_ON_...
     # assignment further below (search for the matching END marker).
-    parser.add_argument("--skip-cells-on-connection-died", action="store_true",
-                        default=False,
-                        help="On WS ConnectionDied, skip cell + switch task to "
-                             "code-only mode instead of retrying 5 times "
-                             "(useful for jobs with long silent cells)")
+    parser.add_argument("--no-skip-cells-on-connection-died",
+                        dest="skip_cells_on_connection_died",
+                        action="store_false", default=True,
+                        help="Opt out of ConnectionDied auto-skip; retry cell "
+                             "up to 5 times instead (default behavior pre-2026-07-20).")
+    # Back-compat alias: prior versions used `--skip-cells-on-connection-died`
+    # as an opt-in flag. Now that skip is default-on, accept the old flag as
+    # a deprecated no-op so existing scripts / CI configs don't break with
+    # argparse "unrecognized arguments" (H2 review finding).
+    parser.add_argument("--skip-cells-on-connection-died",
+                        dest="skip_cells_on_connection_died",
+                        action="store_true",
+                        help="DEPRECATED: skip-on-ConnectionDied is now the "
+                             "default. This flag is a no-op alias kept for "
+                             "back-compat; will be removed in a future release.")
     # ─── END: skip-cells-on-connection-died ────────────────────────────────
     parser.add_argument("--only-tasks", default="",
                         help="Comma-separated task_key substrings — run ONLY matching tasks. "
@@ -435,7 +447,7 @@ async def main():
     # ─── BEGIN: skip-cells-on-connection-died (feature-flag wiring) ────────
     # Introduced 2026-07-20. To revert: delete this single line + the
     # matching --skip-cells-on-connection-died argparse block above.
-    jm.SKIP_ON_CONNECTION_DIED = getattr(args, "skip_cells_on_connection_died", False)
+    jm.SKIP_ON_CONNECTION_DIED = getattr(args, "skip_cells_on_connection_died", True)
     # ─── END: skip-cells-on-connection-died ────────────────────────────────
 
     am.AIDP_BASE = jm.AIDP_BASE
