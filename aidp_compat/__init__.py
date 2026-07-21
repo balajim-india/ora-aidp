@@ -42,6 +42,7 @@ from aidp_compat.oci_throttle import (
     tune_for_parallel_migration,
 )
 from aidp_compat.bucket_shard import BucketRouter, parse_oci_uri
+from aidp_compat.taurus import ensure_taurus_arn
 
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
@@ -79,4 +80,5 @@ __all__ = [
     "tune_for_parallel_migration",
     "BucketRouter",
     "parse_oci_uri",
+    "ensure_taurus_arn",
 ]

@@ -253,9 +253,20 @@ RISK_PATTERNS = [
         "pattern": r"entity_decrypt|EntityDecrypt|entity_encrypt|EntityEncrypt",
         "severity": "HIGH",
         "fix": (
-            "entity_decrypt/entity_encrypt UDF requires AWS Secrets Manager keys — not available on OCI. "
-            "Comment out the call and add: # Oracle tool modification: entity_decrypt disabled — "
-            "AWS Secrets Manager not available on OCI"
+            "entity_decrypt/entity_encrypt is a Taurus JVM UDF. On Databricks it read the assumed-role ARN "
+            "from the EC2 instance role; on AIDP that ARN is absent, so the UDF errors unless TAURUS_ARN is set "
+            "explicitly. FIELD-VALIDATED FIX (Navi/Subhadip): set TAURUS_ARN and wrap the decrypted column with an "
+            "ensure_arn UDF that guarantees the property is set on each executor, then call entity_decrypt as before. "
+            "In a %scala cell register it once:\n"
+            "  val arn = \"arn:aws:sts::<acct>:assumed-role/databricks-ec2-role/<instance>\"\n"
+            "  System.setProperty(\"TAURUS_ARN\", arn)\n"
+            "  spark.udf.register(\"ensure_arn\", udf((data: String) => {\n"
+            "    if (System.getProperty(\"TAURUS_ARN\") == null) System.setProperty(\"TAURUS_ARN\", arn); data }))\n"
+            "then  entity_decrypt(ensure_arn(col), 'NLSP', 'COL', '')  as before. "
+            "The Python equivalent is aidp_compat.ensure_taurus_arn(spark, arn). Use run_on_cluster to confirm the "
+            "Taurus JAR is present and the UDF resolves. ONLY fall back to commenting the call out (add: "
+            "# Oracle tool modification: entity_decrypt disabled — Taurus UDF unavailable on this cluster) if the "
+            "JAR is genuinely missing."
         ),
     },
     {

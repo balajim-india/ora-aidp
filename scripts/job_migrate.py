@@ -1570,6 +1570,41 @@ CODE FIXES (direct replacements, no data loss):
     spark.catalog.refreshTable(tbl)  # AIDP: ensure catalog sees updated table before read
     result = spark.table(tbl)
 
+NAVI FIELD-LEARNED RULES (recurring issues seen migrating Navi jobs — apply only when the pattern is present):
+- read_table("schema.table") -> spark.read.table("schema.table"): The bare `read_table(...)` helper is a
+  Databricks convenience that does not exist on AIDP. ONLY rewrite when `read_table` is called as a bare
+  function AND is NOT defined locally or in a %run dependency (check with get_cell_history / read_notebook_source).
+  If it is a project-defined method (e.g. SaveTableUtils.read_table), leave it — its body is migrated separately.
+- createOrReplaceTempView("v") when the view is queried in a DIFFERENT cell:
+  On AIDP the Spark-SQL and Python contexts can span separate sessions, so a plain temp view registered in one
+  cell is invisible to a later cell. Use createOrReplaceGlobalTempView("v") AND update every later reference to
+  the GLOBAL namespace: spark.sql("... FROM v") -> spark.sql("... FROM global_temp.v"). If the view is created
+  and consumed within the SAME cell, leave it as createOrReplaceTempView.
+- Glob/wildcard in a read path (e.g. .load("oci://b@ns/x/dt=*/*.parquet")): AIDP's reader does not expand
+  path wildcards. Point the reader at the parent directory (drop the wildcard segments:
+  "oci://b@ns/x/") and KEEP any existing .dropDuplicates(...) / .filter(...) that narrowed the data. Do not add
+  new filters.
+- createTable(df, "schema.tbl", "schema", ...): when the 1st arg (table name) is prefixed with the SAME schema
+  passed as the 3rd arg, strip the prefix from the name so the schema is not duplicated:
+  createTable(df, "policy_framework_db.feats", "policy_framework_db", ...) -> createTable(df, "feats", "policy_framework_db", ...).
+- ctx.tags().get("jobRunId").get() (Python, from a Databricks NotebookContext): replace with
+  oidlUtils.parameters.getParameter("jobRunId", ""). AIDP cannot read an in-flight run id from context — it must be
+  passed as a job parameter. (The %scala variant is handled deterministically by the tool.)
+- pandas write to a local /Volumes or /dbfs path (df.to_csv(p) / df.to_parquet(p) / open(p,"w")): ensure the
+  parent dir exists first — os.makedirs(os.path.dirname(p), exist_ok=True) — because these local FUSE dirs are not
+  auto-created. Keep the write itself unchanged.
+- HuggingFace from_pretrained over the network: the cluster has no reliable outbound internet, and a long run can
+  leave the HF session stale mid-download. If a model is downloaded via HTTP, make_note recommending it be staged
+  once into an AIDP Volume and loaded from that local path. Do not silently stub the model load.
+- pytorch-lifestream `to_pandas_record` TypeError: this is a DBX<->AIDP ptls version skew. Do NOT monkey-patch —
+  make_note recommending `pytorch-lifestream==0.6.0` be pinned as a cluster library.
+
+CELL-COUNT & VARIABLE DISCIPLINE (hard rules — see also the same-cell-count rule in the fix prompt):
+- NEVER add a new cell and NEVER delete a cell. The migrated notebook MUST have the exact same cell count as the
+  source. All edits stay WITHIN the existing cell. At most, comment lines out (never remove them).
+- Before you modify or rename a variable, check how it is consumed in later cells / child notebooks
+  (get_cell_history, read_notebook_source). Migrate based on actual downstream usage, not on the local cell alone.
+
 WHEN TO CONSIDER REWINDING: If you are on attempt 4 or higher (out of 5) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
 
 
@@ -4136,6 +4171,12 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     # apply here even though parent cells also get these via CELL_MIGRATE_PROMPT.
     source = _rewrite_dbutils_api_renames(source)
 
+    # Field-learned deterministic swaps (Navi manual-improvements sheet). Both are
+    # pure token/line rewrites with no semantic ambiguity, so they are safe to run
+    # unconditionally here rather than relying on the LLM pass. Idempotent.
+    source = _rewrite_transformers_adamw(source)
+    source = _comment_out_unsupported_magics(source)
+
     # Deterministic source-catalog → default remap in string literals (e.g.
     # SCHEMA = "main.ceal_fde_team"). _to_three_part only catches call idents;
     # this fixes literals in the SAVED notebook so they don't fail at runtime.
@@ -4143,6 +4184,67 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     source = _apply_catalog_remap(source)
 
     return source
+
+
+# ── Field-learned deterministic swaps (Navi manual-improvements sheet) ──
+
+# transformers dropped the top-level AdamW optimizer; on AIDP's transformers/torch
+# stack `from transformers import AdamW` raises ImportError. The drop-in is
+# torch.optim.AdamW. We only touch the AdamW symbol: if the transformers import
+# also pulls other names, we surgically remove AdamW and add a torch.optim import;
+# if AdamW is the only name, we redirect the whole line.
+_TRANSFORMERS_ADAMW_RE = re.compile(
+    r'^([ \t]*)from[ \t]+transformers[ \t]+import[ \t]+(.+)$', re.MULTILINE
+)
+_ORACLE_PY = "  # Oracle tool modification: AdamW moved to torch.optim (removed from transformers)"
+
+
+def _rewrite_transformers_adamw(source: str) -> str:
+    """`from transformers import AdamW` → `from torch.optim import AdamW`.
+
+    Idempotent. Preserves any other symbols on the same import line.
+    """
+    if "AdamW" not in source or "transformers" not in source:
+        return source
+
+    def _sub(m):
+        indent, names_part = m.group(1), m.group(2)
+        # Split off any trailing comment so we don't mangle it.
+        code, _, comment = names_part.partition("#")
+        names = [n.strip() for n in code.split(",") if n.strip()]
+        if "AdamW" not in names:
+            return m.group(0)
+        remaining = [n for n in names if n != "AdamW"]
+        torch_line = f"{indent}from torch.optim import AdamW{_ORACLE_PY}"
+        if remaining:
+            kept = f"{indent}from transformers import {', '.join(remaining)}"
+            if comment:
+                kept += f"  #{comment}"
+            return kept + "\n" + torch_line
+        return torch_line
+
+    return _TRANSFORMERS_ADAMW_RE.sub(_sub, source)
+
+
+# `%matplotlib inline` / `%matplotlib notebook` are Jupyter display magics that
+# AIDP's kernel does not support; they raise "UsageError: Line magic function
+# `%matplotlib` not found". Plotting still works headless, so we just comment the
+# magic out (never delete — keeps cell count + original intent visible).
+_MPL_MAGIC_RE = re.compile(
+    r'^([ \t]*)(%matplotlib[ \t]+\w+[ \t]*)$', re.MULTILINE
+)
+
+
+def _comment_out_unsupported_magics(source: str) -> str:
+    """Comment out display-only line magics unsupported on AIDP. Idempotent."""
+    if "%matplotlib" not in source:
+        return source
+
+    def _sub(m):
+        return (f"{m.group(1)}# {m.group(2).rstrip()}"
+                "  # Oracle tool modification: %matplotlib magic not supported on AIDP")
+
+    return _MPL_MAGIC_RE.sub(_sub, source)
 
 
 # ── Auto dbutils Import Injection ─────────────────────────────────────

@@ -804,13 +804,15 @@ OCI PATH / FILESYSTEM OPERATIONS — ONE simple rule for BOTH Python and Scala:
 - NEVER substitute boto3/S3 with raw Hadoop FS. If customer code uses jvm Hadoop FS for a
   non-Spark read/write, REWRITE it to the OCI Python SDK above.
 
-CRITICAL — NEVER drop or delete a cell:
-The migrated notebook MUST have the same cell count as the source. At most, comment out
+CRITICAL — NEVER add, drop, or delete a cell:
+The migrated notebook MUST have the EXACT SAME cell count as the source — do not add new
+cells and do not remove cells. All edits stay WITHIN the existing cell. At most, comment out
 the cell's contents with "# Oracle tool modification: <reason>" — but the cell itself
 must remain in the notebook. Utility cells often define helpers (functions, constants)
 that downstream cells or other notebooks (via %run) depend on; silently dropping such a
 cell causes NameError in callers, often hours later in unrelated tasks. If you cannot
-migrate a cell's logic, comment all of it out — never delete.
+migrate a cell's logic, comment all of it out — never delete. Do NOT split one cell into
+several or introduce a new setup/import cell — fold any needed imports into the existing cell.
 
 CRITICAL — Path rewriting safety for %run / dbutils.notebook.run / oidlUtils.notebook.run:
 1. NEVER prepend the MIGRATED_BASE prefix to a path that already starts with it. If the
@@ -1179,6 +1181,20 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - aidp_dbutils / ModuleNotFoundError: No module named 'aidp_dbutils':
   Replace "from aidp_dbutils import _DBUtils" with "from aidp_compat import dbutils, displayHTML, sql, translate_path".
   Remove the companion "dbutils = _DBUtils(...)" line — aidp_compat provides dbutils directly.
+- ImportError: cannot import name 'AdamW' from 'transformers':
+  transformers dropped the top-level AdamW. Fix immediately — replace "from transformers import AdamW" with
+  "from torch.optim import AdamW" (keep any other symbols on the original import line).
+- AnalysisException: Table or view not found for a name that an earlier cell registered via
+  createOrReplaceTempView: on AIDP the SQL/Python contexts can be separate sessions. Rewind (fixup_cell) to the
+  registration cell, change it to createOrReplaceGlobalTempView, and prefix every reference with global_temp.
+  (e.g. FROM v -> FROM global_temp.v).
+- TypeError in pytorch-lifestream `to_pandas_record` (or ptls collate/feature-dict errors):
+  DBX<->AIDP ptls version skew. Do NOT monkey-patch the library. make_note recommending the cluster pin
+  pytorch-lifestream==0.6.0, then proceed.
+- Path/glob read returns empty or errors on a wildcard path (".../dt=*/*.parquet"): AIDP's reader does not expand
+  path wildcards. Point the read at the parent directory and keep any existing .dropDuplicates()/.filter().
+- FileNotFoundError / "No such file or directory" writing a pandas file to /Volumes or /dbfs:
+  The parent dir is not auto-created. Add os.makedirs(os.path.dirname(path), exist_ok=True) before the write.
 
 INVESTIGATION LIMIT: Do NOT spend more than 3 run_on_cluster calls investigating the same error.
 If the error is in the KNOWN AIDP ERROR PATTERNS above, fix it directly on the first attempt — zero investigation needed.
