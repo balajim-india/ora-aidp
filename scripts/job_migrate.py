@@ -4259,11 +4259,9 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     # apply here even though parent cells also get these via CELL_MIGRATE_PROMPT.
     source = _rewrite_dbutils_api_renames(source)
 
-    # Field-learned deterministic swaps (Navi manual-improvements sheet). Both are
-    # pure token/line rewrites with no semantic ambiguity, so they are safe to run
-    # unconditionally here rather than relying on the LLM pass. Idempotent.
-    source = _rewrite_transformers_adamw(source)
-    source = _comment_out_unsupported_magics(source)
+    # Field-learned deterministic swaps (Navi manual-improvements sheet). Applied
+    # to both parent and child-inline paths via the shared helper. Idempotent.
+    source = _apply_field_learned_swaps(source)
 
     # Deterministic source-catalog → default remap in string literals (e.g.
     # SCHEMA = "main.ceal_fde_team"). _to_three_part only catches call idents;
@@ -4280,9 +4278,11 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
 # stack `from transformers import AdamW` raises ImportError. The drop-in is
 # torch.optim.AdamW. We only touch the AdamW symbol: if the transformers import
 # also pulls other names, we surgically remove AdamW and add a torch.optim import;
-# if AdamW is the only name, we redirect the whole line.
+# if AdamW is the only name, we redirect the whole line. Handles single-line,
+# parenthesized/multiline imports, and `AdamW as Alias`.
 _TRANSFORMERS_ADAMW_RE = re.compile(
-    r'^([ \t]*)from[ \t]+transformers[ \t]+import[ \t]+(.+)$', re.MULTILINE
+    r'^([ \t]*)from[ \t]+transformers[ \t]+import[ \t]+(\([\s\S]*?\)|[^\n]+)',
+    re.MULTILINE,
 )
 _ORACLE_PY = "  # Oracle tool modification: AdamW moved to torch.optim (removed from transformers)"
 
@@ -4290,24 +4290,30 @@ _ORACLE_PY = "  # Oracle tool modification: AdamW moved to torch.optim (removed 
 def _rewrite_transformers_adamw(source: str) -> str:
     """`from transformers import AdamW` → `from torch.optim import AdamW`.
 
-    Idempotent. Preserves any other symbols on the same import line.
+    Idempotent. Preserves any other symbols (and `as` aliases) on the import.
     """
     if "AdamW" not in source or "transformers" not in source:
         return source
 
+    def _base(tok):
+        # "AdamW as Opt" -> "AdamW"; "AdamW" -> "AdamW"
+        return tok.split()[0] if tok else tok
+
     def _sub(m):
-        indent, names_part = m.group(1), m.group(2)
-        # Split off any trailing comment so we don't mangle it.
-        code, _, comment = names_part.partition("#")
-        names = [n.strip() for n in code.split(",") if n.strip()]
-        if "AdamW" not in names:
+        indent, block = m.group(1), m.group(2)
+        inner = block.strip()
+        if inner.startswith("("):
+            inner = inner[1:-1] if inner.endswith(")") else inner[1:]
+        # Drop any inline comments (per physical line) before splitting on commas.
+        inner = " ".join(ln.split("#", 1)[0] for ln in inner.splitlines())
+        names = [n.strip() for n in inner.split(",") if n.strip()]
+        adamw_full = next((n for n in names if _base(n) == "AdamW"), None)
+        if adamw_full is None:
             return m.group(0)
-        remaining = [n for n in names if n != "AdamW"]
-        torch_line = f"{indent}from torch.optim import AdamW{_ORACLE_PY}"
+        remaining = [n for n in names if _base(n) != "AdamW"]
+        torch_line = f"{indent}from torch.optim import {adamw_full}{_ORACLE_PY}"
         if remaining:
             kept = f"{indent}from transformers import {', '.join(remaining)}"
-            if comment:
-                kept += f"  #{comment}"
             return kept + "\n" + torch_line
         return torch_line
 
@@ -4317,9 +4323,10 @@ def _rewrite_transformers_adamw(source: str) -> str:
 # `%matplotlib inline` / `%matplotlib notebook` are Jupyter display magics that
 # AIDP's kernel does not support; they raise "UsageError: Line magic function
 # `%matplotlib` not found". Plotting still works headless, so we just comment the
-# magic out (never delete — keeps cell count + original intent visible).
+# magic out (never delete — keeps cell count + original intent visible). The arg is
+# followed by [^\n]* so a trailing comment (`%matplotlib inline  # note`) still matches.
 _MPL_MAGIC_RE = re.compile(
-    r'^([ \t]*)(%matplotlib[ \t]+\w+[ \t]*)$', re.MULTILINE
+    r'^([ \t]*)(%matplotlib[ \t]+\w+[^\n]*)$', re.MULTILINE
 )
 
 
@@ -4333,6 +4340,18 @@ def _comment_out_unsupported_magics(source: str) -> str:
                 "  # Oracle tool modification: %matplotlib magic not supported on AIDP")
 
     return _MPL_MAGIC_RE.sub(_sub, source)
+
+
+def _apply_field_learned_swaps(source: str) -> str:
+    """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
+
+    Called in BOTH the parent path (_rewrite_internal_paths) and the child-inline
+    path so a %run/notebook.run child cell gets the same proactive treatment.
+    Idempotent.
+    """
+    source = _rewrite_transformers_adamw(source)
+    source = _comment_out_unsupported_magics(source)
+    return source
 
 
 # ── Auto dbutils Import Injection ─────────────────────────────────────
@@ -5951,6 +5970,13 @@ except Exception as e:
         # which only resolves via the in-session aidp_compat shim and does NOT
         # propagate across separate workflow tasks at real runtime.
         child_source = _rewrite_dbutils_api_renames(child_source)
+
+        # Field-learned deterministic swaps (AdamW import, %matplotlib magic).
+        # Child cells are execute-first, so — like the rename-only rewrites above —
+        # they must be applied here too, BEFORE the magic-guard/execute, or a
+        # `%matplotlib inline` / `from transformers import AdamW` in a %run child
+        # would throw at execution and fall to the reactive fix loop.
+        child_source = _apply_field_learned_swaps(child_source)
 
         # The child cell is already pass-1 migrated (code-only).
         # Execute it directly. If it fails, THEN call Opus to fix.

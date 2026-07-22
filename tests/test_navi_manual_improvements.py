@@ -44,6 +44,18 @@ class TestTransformersAdamW:
         src = "from transformers import BertModel, BertTokenizer"
         assert jm._rewrite_transformers_adamw(src) == src
 
+    def test_alias(self, jm):
+        out = jm._rewrite_transformers_adamw("from transformers import AdamW as Opt")
+        assert "from torch.optim import AdamW as Opt" in out
+        assert "transformers" not in out.split("#")[0]
+
+    def test_parenthesized_multiline(self, jm):
+        src = "from transformers import (\n    BertModel,\n    AdamW,\n)"
+        out = jm._rewrite_transformers_adamw(src)
+        assert "from torch.optim import AdamW" in out
+        assert "BertModel" in out
+        assert "AdamW" not in out.split("torch.optim")[0]  # not left in transformers part
+
     def test_idempotent(self, jm):
         once = jm._rewrite_transformers_adamw("from transformers import AdamW")
         assert jm._rewrite_transformers_adamw(once) == once
@@ -60,6 +72,11 @@ class TestMatplotlibMagic:
         out = jm._comment_out_unsupported_magics("  %matplotlib notebook")
         assert out.strip().startswith("#")
 
+    def test_trailing_comment_matched(self, jm):
+        out = jm._comment_out_unsupported_magics("%matplotlib inline  # keep")
+        assert out.lstrip().startswith("#")
+        assert "keep" in out
+
     def test_no_magic_untouched(self, jm):
         src = "import matplotlib.pyplot as plt"
         assert jm._comment_out_unsupported_magics(src) == src
@@ -67,6 +84,19 @@ class TestMatplotlibMagic:
     def test_idempotent(self, jm):
         once = jm._comment_out_unsupported_magics("%matplotlib inline")
         assert jm._comment_out_unsupported_magics(once) == once
+
+
+class TestSharedSwapHelper:
+    def test_helper_runs_both_swaps(self, jm):
+        src = "%matplotlib inline\nfrom transformers import AdamW"
+        out = jm._apply_field_learned_swaps(src)
+        assert out.splitlines()[0].lstrip().startswith("#")
+        assert "from torch.optim import AdamW" in out
+
+    def test_helper_idempotent(self, jm):
+        src = "%matplotlib inline\nfrom transformers import AdamW"
+        once = jm._apply_field_learned_swaps(src)
+        assert jm._apply_field_learned_swaps(once) == once
 
 
 # ─── entity_decrypt / Taurus ensure_arn ──────────────────────────────────────
