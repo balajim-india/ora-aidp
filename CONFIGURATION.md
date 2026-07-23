@@ -126,12 +126,18 @@ python3 scripts/test_jar_functionality.py --cluster <cluster_id>
 | delta | installed |
 | IPython | installed |
 
-### Additional packages via requirements.txt
+### Additional packages via default_requirements.txt
 
-The `requirements.txt` at `/Workspace/migration-dependencies/requirements.txt` is installed
-via the cluster libraries API. It includes all pre-installed packages (pinned for safety)
-plus 25+ additional packages needed by the notebooks (matplotlib, scikit-learn, xgboost,
-mlflow, seaborn, plotly, etc.).
+The `default_requirements.txt` at `/Workspace/migration-dependencies/default_requirements.txt`
+is installed via the cluster libraries API. It contains only the migration-tool's own
+Python deps (anthropic, oci, websocket-client, requests, nbformat, plus the pinned
+numpy/pyarrow/pandas triad for `.toPandas()` compatibility).
+
+Per-job runtime deps (matplotlib, scikit-learn, xgboost, joblib, etc.) are handled
+separately: `scripts/cluster_lifecycle.py` discovers missing imports at migrate time
+and appends them to `<job_output_path>/job_requirements.txt`, which is then installed
+via the same cluster libraries API. This keeps every cluster's package set aligned
+to what its migrated jobs actually import.
 
 **Note:** The AIDP cluster has no outbound internet access. Pip packages are installed
 through AIDP's internal package resolution (the cluster libraries API handles this).
@@ -186,12 +192,12 @@ from aidp_compat import dbutils, display, displayHTML, sql, translate_path
 ### For a new migration testing cluster:
 
 ```bash
-# 1. Upload migration dependencies to workspace (one-time)
-#    JARs go to /Workspace/migration-dependencies/jars/
-#    requirements.txt goes to /Workspace/migration-dependencies/
-python3 scripts/upload_migration_dependencies.py
+# 1. Provision baseline deps on the cluster (writes default_requirements.txt,
+#    copies baseline JARs, installs pip packages, deploys copy_jars.sh).
+python3 scripts/setup_migration_cluster.py --cluster <cluster_id>
 
-# 2. Install libraries on the cluster
+# 2. (Optional) Re-attach baseline libraries to an existing cluster without
+#    re-running the setup steps.
 python3 scripts/install_cluster_libraries.py --cluster <cluster_id>
 
 # 3. Check status (wait for INSTALL_ON_RESTART)
@@ -269,4 +275,4 @@ python3 scripts/test_jar_functionality.py \
 | `scripts/test_jar_functionality.py` | Verify all JARs are loaded and classes accessible |
 | `scripts/analyze_jars.py` | Download and analyze JARs for Spark 3.5 compatibility |
 | `scripts/consolidate_reports.py` | Aggregate all analysis reports into migration plan |
-| `scripts/upload_migration_dependencies.py` | Upload JARs and requirements.txt to workspace |
+| `scripts/setup_migration_cluster.py` | Provision baseline deps on a cluster (writes default_requirements.txt, copies baseline JARs, installs pip) |

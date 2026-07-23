@@ -47,7 +47,9 @@ from aidp_compat.taurus import ensure_taurus_arn
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
 
-__version__ = "0.5.0"
+# Single source of truth for the aidp_compat version. Both setup.py (build)
+# and scripts/cluster_lifecycle.py (target wheel path resolution) read this.
+__version__ = "0.5.4"
 __all__ = [
     "dbutils",
     "DBUtils",

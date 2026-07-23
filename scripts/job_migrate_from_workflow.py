@@ -311,7 +311,11 @@ async def main():
             sys.exit(1)
 
         # Ensure validation cluster is running
-        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        from cluster_lifecycle import (
+            ensure_cluster_running,
+            ensure_aidp_compat_installed,
+            ensure_baseline_jars_installed,
+        )
         import cluster_lifecycle as _cl
         _cl.AIDP_BASE = args.aidp_base
         _cl.DATALAKE_OCID = args.lake_ocid
@@ -326,13 +330,16 @@ async def main():
         # aborting mid-run with a LibraryTaskException.
         _whl = _cl.resolve_aidp_compat_whl()
         if not _whl:
-            print(f"ERROR: PREREQUISITE NOT MET — no aidp_compat-*.whl found in "
-                  f"{_cl.AIDP_COMPAT_DEPS_DIR} on this workspace.")
-            print(f"       Upload the wheel (from aidp_compat/dist/) to "
-                  f"{_cl.AIDP_COMPAT_DEPS_DIR}, then retry.")
+            print(f"ERROR: PREREQUISITE NOT MET — expected {_cl.TARGET_WHEEL_PATH} "
+                  f"not found in {_cl.AIDP_COMPAT_DEPS_DIR}.")
+            print(f"       Build the wheel (cd aidp_compat && python setup.py "
+                  f"bdist_wheel) and upload aidp_compat-{_cl.AIDP_COMPAT_VERSION}-"
+                  f"py3-none-any.whl to {_cl.AIDP_COMPAT_DEPS_DIR}, then retry.")
             sys.exit(1)
         tprint(f"Prerequisite OK: aidp_compat wheel present ({_whl})")
 
+        # Stage baseline JARs BEFORE starting so they load on JVM boot.
+        await ensure_baseline_jars_installed(_val_cluster)
         await ensure_cluster_running(_val_cluster)
 
         tprint(f"\nConnecting to cluster {_val_cluster[:12]}... for validation...")
@@ -606,9 +613,15 @@ async def main():
 
     async def _connect_and_bootstrap(cluster_id: str):
         """Connect to a cluster and run all bootstrap snippets."""
-        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        from cluster_lifecycle import (
+            ensure_cluster_running,
+            ensure_aidp_compat_installed,
+            ensure_baseline_jars_installed,
+        )
         tprint(f"Connecting to cluster {cluster_id[:12]}...")
         await _check_recommended_spark_config(cluster_id)
+        # Stage baseline JARs BEFORE starting so they load on JVM boot.
+        await ensure_baseline_jars_installed(cluster_id)
         await ensure_cluster_running(cluster_id)
         await ensure_aidp_compat_installed(cluster_id)
         await cluster.connect(cluster_id=cluster_id, session_name=f"aidp_mig_{job_name}")

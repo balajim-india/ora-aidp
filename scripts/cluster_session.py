@@ -300,7 +300,11 @@ with builtins.open('{remote_path}', 'r') as f:
         if new_cluster_id == self._cluster_id:
             return
 
-        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        from cluster_lifecycle import (
+            ensure_cluster_running,
+            ensure_aidp_compat_installed,
+            ensure_baseline_jars_installed,
+        )
 
         # Save bootstrap before close() — connect() resets _bootstrap_snippets
         old_bootstrap = list(getattr(self, '_bootstrap_snippets', []))
@@ -308,10 +312,16 @@ with builtins.open('{remote_path}', 'r') as f:
         # Tear down current connection
         await self.close()
 
-        # Ensure target cluster is running (start if needed, poll up to 30 min)
+        # Stage baseline JARs BEFORE starting the cluster — on a stopped cluster
+        # the install lands as INSTALL_ON_RESTART and the JAR loads onto the JVM
+        # classpath when ensure_cluster_running boots it. Doing this after start
+        # would leave the JAR in INSTALL_ON_RESTART indefinitely (needs restart).
+        await ensure_baseline_jars_installed(new_cluster_id)
+
+        # Ensure target cluster is running (start if needed, poll up to 30 min).
         await ensure_cluster_running(new_cluster_id, timeout=1800)
 
-        # Ensure aidp_compat is installed on the target cluster
+        # aidp_compat is a Python wheel — installs live on an active cluster.
         await ensure_aidp_compat_installed(new_cluster_id)
 
         # Connect to new cluster

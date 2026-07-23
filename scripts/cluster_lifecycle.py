@@ -32,15 +32,44 @@ DATALAKE_OCID = None
 WORKSPACE_ID = None
 OCI_PROFILE = "DEFAULT"
 
-# aidp_compat wheel. The actual file is resolved version-agnostically from
-# AIDP_COMPAT_DEPS_DIR at install time (resolve_aidp_compat_whl) so the toolkit
-# works with whatever aidp_compat-*.whl the user uploaded — no hardcoded version pin.
+# aidp_compat wheel — TARGET_WHEEL_PATH derives from aidp_compat/__init__.py's
+# __version__ (single source of truth). Same version is used by aidp_compat/setup.py
+# at build time, so the wheel filename produced by `python setup.py bdist_wheel`
+# matches the path we expect on the cluster.
 AIDP_COMPAT_DEPS_DIR = "/Workspace/migration-dependencies"
+
+# Read the target version from aidp_compat/__init__.py by direct file scan —
+# same approach setup.py uses. This avoids importing the aidp_compat package
+# (which pulls in pyspark/DBUtils/taurus shims not needed for version lookup
+# and may fail to import on a client machine without those deps).
+def _read_aidp_compat_version() -> str:
+    _init_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "aidp_compat", "__init__.py"
+    )
+    try:
+        import re as _re
+        with open(_init_path) as _f:
+            # Anchor to line start so a commented `# __version__ = "..."` doesn't match.
+            m = _re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', _f.read(), _re.MULTILINE)
+        return m.group(1) if m else None
+    except (OSError, AttributeError):
+        return None
+
+
+AIDP_COMPAT_VERSION = _read_aidp_compat_version()
+
+TARGET_WHEEL_PATH = (
+    f"{AIDP_COMPAT_DEPS_DIR}/aidp_compat-{AIDP_COMPAT_VERSION}-py3-none-any.whl"
+    if AIDP_COMPAT_VERSION else None
+)
 AIDP_COMPAT_PREFIX = f"{AIDP_COMPAT_DEPS_DIR}/aidp_compat-"
 
 
 def _is_aidp_compat_lib(path: str) -> bool:
-    """Recognize any aidp_compat-*.whl version as 'installed'."""
+    """Recognize any aidp_compat-*.whl on the cluster (used to detect whether
+    aidp_compat is installed at all, regardless of version). Version drift
+    (installed-version != TARGET_WHEEL_PATH) is intentionally NOT caught here —
+    upgrade the wheel via scripts/deploy_aidp_compat.py when the version bumps."""
     return path.startswith(AIDP_COMPAT_PREFIX) and path.endswith(".whl")
 
 # ─── OCI Signer ────────────────────────────────────────────────────────
@@ -73,14 +102,16 @@ def _list_workspace_objects(path: str) -> list:
 
 
 def resolve_aidp_compat_whl():
-    """Resolve the uploaded aidp_compat-*.whl in AIDP_COMPAT_DEPS_DIR
-    (version-agnostic). Returns the workspace path, or None if none present.
-    Used both for the preflight prerequisite check and at install time, so the
-    toolkit installs whatever version the user uploaded — no hardcoded pin."""
+    """Return TARGET_WHEEL_PATH if that EXACT wheel exists in the workspace,
+    else None. Target version comes from aidp_compat/__init__.py — the single
+    source of truth. Used for the preflight prerequisite check and at install
+    time. If the user has uploaded a different version, this will return None
+    (caller raises PREREQUISITE with the expected path)."""
+    if TARGET_WHEEL_PATH is None:
+        return None
     for it in _list_workspace_objects(AIDP_COMPAT_DEPS_DIR):
-        p = it.get("path", "")
-        if _is_aidp_compat_lib(p):
-            return p
+        if it.get("path") == TARGET_WHEEL_PATH:
+            return TARGET_WHEEL_PATH
     return None
 
 
@@ -241,8 +272,10 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
     whl = resolve_aidp_compat_whl()
     if whl is None:
         raise RuntimeError(
-            f"PREREQUISITE NOT MET: no aidp_compat-*.whl found in {AIDP_COMPAT_DEPS_DIR} "
-            f"on this workspace. Upload the wheel (from aidp_compat/dist/) to "
+            f"PREREQUISITE NOT MET: expected {TARGET_WHEEL_PATH} not found in "
+            f"{AIDP_COMPAT_DEPS_DIR} on this workspace. Build the wheel "
+            f"(cd aidp_compat && python setup.py bdist_wheel) and upload the "
+            f"aidp_compat-{AIDP_COMPAT_VERSION}-py3-none-any.whl to "
             f"{AIDP_COMPAT_DEPS_DIR} before migrating, then retry.")
 
     if pending is not None:
@@ -283,6 +316,142 @@ async def ensure_aidp_compat_installed(cluster_id: str, timeout: int = 600):
 
     print(f"[cluster-lifecycle] WARNING: aidp_compat install did not confirm "
           f"within {timeout}s. Proceeding anyway — bootstrap import will verify.", flush=True)
+
+
+# ─── Baseline JARs ────────────────────────────────────────────────────
+
+# Generic Spark-side JARs the migration tool needs on every cluster.
+# Not customer-specific — hudi is the standard bundle, scala-logging is a
+# widely-used logging shim. Per-job JARs are handled separately by dbx_export
+# at cluster-provision time (reads the source DBX job's cluster spec).
+BASELINE_JARS = [
+    "/Workspace/migration-dependencies/jars/hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar",
+    "/Workspace/migration-dependencies/jars/scala-logging_2.12-3.9.5.jar",
+]
+
+
+async def _poll_jar_terminal(cluster_id: str, jar_path: str, timeout: int) -> str:
+    """Poll a JAR install to terminal. Unlike _poll_library_install (used for
+    pip requirements files, where INSTALL_ON_RESTART never appears), a JAR PATCH
+    install on a running cluster lands in INSTALL_ON_RESTART — which is a
+    legitimate success terminal (file staged, will load on next cluster start).
+
+    Returns: "loaded" (INSTALLED/RESOLVED), "queued" (INSTALL_ON_RESTART),
+             "failed" (FAILED), or "timeout" (no terminal within timeout).
+    """
+    elapsed, poll = 0, 10
+    while elapsed < timeout:
+        await asyncio.sleep(poll)
+        elapsed += poll
+        for lib in get_installed_libraries(cluster_id):
+            if lib.get("path") == jar_path:
+                st = lib.get("status", "")
+                if st in ("INSTALLED", "RESOLVED"):
+                    return "loaded"
+                if st == "INSTALL_ON_RESTART":
+                    return "queued"
+                if st == "FAILED":
+                    return "failed"
+                # PENDING / RESOLVING → keep polling
+                break
+    return "timeout"
+
+
+def _log_baseline_jar_outcome(jar_path: str, result: str, cluster_was_active: bool):
+    """Log the terminal outcome of a baseline JAR install, with a loud WARN if
+    the JAR ended in INSTALL_ON_RESTART on an already-active cluster (Spark JVM
+    classpath won't pick it up until the cluster restarts)."""
+    basename = os.path.basename(jar_path)
+    if result == "loaded":
+        print(f"[cluster-lifecycle] baseline JAR {basename} loaded on classpath", flush=True)
+        return
+    # result == "queued" (INSTALL_ON_RESTART)
+    if cluster_was_active:
+        print(f"[cluster-lifecycle] WARNING: baseline JAR {basename} is "
+              f"INSTALL_ON_RESTART on an already-active cluster. Spark JVM "
+              f"classpath will NOT pick it up until the cluster is restarted. "
+              f"Any code that imports hudi / scala-logging classes will fail "
+              f"until then.", flush=True)
+    else:
+        print(f"[cluster-lifecycle] baseline JAR {basename} staged for next "
+              f"cluster start (INSTALL_ON_RESTART) — will load automatically.",
+              flush=True)
+
+
+async def ensure_baseline_jars_installed(cluster_id: str, timeout: int = 600):
+    """Ensure every BASELINE_JAR is attached to the cluster's library list.
+
+    MUST run BEFORE ensure_cluster_running so that on a stopped cluster the
+    JARs are queued (INSTALL_ON_RESTART) and get picked up during startup —
+    landing on the JVM classpath. Installing after start leaves them in
+    INSTALL_ON_RESTART indefinitely, requiring a manual cluster restart.
+
+    Per-JAR behavior by current status on the cluster:
+      - INSTALLED / RESOLVED / INSTALL_ON_RESTART → skip (already present)
+      - PENDING / RESOLVING → wait for terminal (another install in flight)
+      - FAILED or absent → install PATCH, then wait for terminal
+
+    Terminal success states for a JAR install:
+      - INSTALLED / RESOLVED → loaded on JVM classpath (cluster active + started
+        after install, or cluster started fresh with the JAR queued)
+      - INSTALL_ON_RESTART → staged; loads on next cluster start
+
+    If a baseline JAR ends in INSTALL_ON_RESTART while the cluster was already
+    ACTIVE, we log a loud WARN so the operator knows a restart is required.
+
+    Fails loudly (RuntimeError) if a baseline JAR file is missing from the
+    workspace — PREREQUISITE, not something to silently skip.
+    """
+    HEALTHY   = ("INSTALLED", "RESOLVED", "INSTALL_ON_RESTART")
+    TRANSIENT = ("PENDING", "RESOLVING")
+
+    # Snapshot state BEFORE any install so we can distinguish
+    # "will load on start" (stopped) from "needs restart to load" (active).
+    try:
+        pre_state = get_cluster_state(cluster_id)
+    except Exception:
+        pre_state = "UNKNOWN"
+    cluster_was_active = pre_state == "ACTIVE"
+
+    current = {lib.get("path"): lib.get("status", "")
+               for lib in get_installed_libraries(cluster_id)}
+
+    for jar_path in BASELINE_JARS:
+        basename = os.path.basename(jar_path)
+        status = current.get(jar_path)
+
+        if status in HEALTHY:
+            continue
+
+        if status in TRANSIENT:
+            # Another install is in flight — don't PATCH again; just wait.
+            print(f"[cluster-lifecycle] baseline JAR {basename} in {status}, "
+                  f"waiting for terminal...", flush=True)
+            result = await _poll_jar_terminal(cluster_id, jar_path, timeout)
+        else:
+            # FAILED or absent → verify the source file exists, then install.
+            parent = os.path.dirname(jar_path)
+            listing = {it.get("path") for it in _list_workspace_objects(parent)}
+            if jar_path not in listing:
+                raise RuntimeError(
+                    f"PREREQUISITE NOT MET: baseline JAR {basename} is not present "
+                    f"at {parent} on this workspace. Upload it (e.g. via "
+                    f"scripts/setup_migration_cluster.py) before migrating.")
+            print(f"[cluster-lifecycle] baseline JAR {basename} not on "
+                  f"{cluster_id[:12]}..., installing "
+                  f"(pre-install cluster state: {pre_state})...", flush=True)
+            install_library(cluster_id, jar_path)
+            result = await _poll_jar_terminal(cluster_id, jar_path, timeout)
+
+        if result == "failed":
+            raise RuntimeError(
+                f"baseline JAR install FAILED on cluster {cluster_id}: {jar_path}")
+        if result == "timeout":
+            raise RuntimeError(
+                f"baseline JAR install did not reach terminal within {timeout}s "
+                f"on cluster {cluster_id}: {jar_path}")
+
+        _log_baseline_jar_outcome(jar_path, result, cluster_was_active)
 
 
 # ─── Requirements.txt Management ──────────────────────────────────────
@@ -775,9 +944,9 @@ async def ensure_requirements_installed(
 
     print(f"[cluster-lifecycle] Missing packages: {', '.join(pip_packages)}", flush=True)
 
-    req_workspace_path = f"{job_output_path}/requirements.txt"
+    req_workspace_path = f"{job_output_path}/job_requirements.txt"
 
-    # Read existing requirements.txt to build cumulative set
+    # Read existing job_requirements.txt to build cumulative set
     read_code = (
         f"try:\n"
         f"    with open('{req_workspace_path}') as f:\n"
@@ -799,11 +968,11 @@ async def ensure_requirements_installed(
             if line and not line.startswith("#") and line != "EMPTY":
                 existing_packages.add(line)
 
-    # Check if all missing packages are already in requirements.txt —
+    # Check if all missing packages are already in job_requirements.txt —
     # they were installed previously, no need to re-install
     new_packages = [p for p in pip_packages if p not in existing_packages]
     if not new_packages:
-        print(f"[cluster-lifecycle] All missing packages already in requirements.txt — skipping install", flush=True)
+        print(f"[cluster-lifecycle] All missing packages already in job_requirements.txt — skipping install", flush=True)
         return {"installed": [], "local_modules": sorted(local_modules),
                 "src_roots": sorted(src_roots),
                 "mirror_root_orig": mirror_root_orig, "mirror_root_dst": mirror_root_dst}
@@ -825,7 +994,7 @@ async def ensure_requirements_installed(
 
     # Install via cluster libraries API
     install_library(cluster_id, req_workspace_path)
-    print(f"[cluster-lifecycle] Install request sent for requirements.txt", flush=True)
+    print(f"[cluster-lifecycle] Install request sent for job_requirements.txt", flush=True)
 
     # Poll until installed
     await _poll_library_install(cluster_id, req_workspace_path, timeout)
@@ -865,7 +1034,7 @@ async def install_missing_package(
             return False
 
     pip_name = _resolve_pip_name(module_name)
-    req_workspace_path = f"{job_output_path}/requirements.txt"
+    req_workspace_path = f"{job_output_path}/job_requirements.txt"
 
     # Read existing requirements from cluster
     read_code = (
@@ -888,10 +1057,10 @@ async def install_missing_package(
                     if line.strip() and line.strip() != "EMPTY"}
 
     if pip_name in existing:
-        print(f"[cluster-lifecycle] {pip_name} already in requirements.txt — re-installing", flush=True)
+        print(f"[cluster-lifecycle] {pip_name} already in job_requirements.txt — re-installing", flush=True)
     else:
         existing.add(pip_name)
-        print(f"[cluster-lifecycle] Adding {pip_name} to requirements.txt", flush=True)
+        print(f"[cluster-lifecycle] Adding {pip_name} to job_requirements.txt", flush=True)
 
     # Re-write and re-install
     req_content = "\n".join(sorted(existing)) + "\n"
@@ -905,7 +1074,7 @@ async def install_missing_package(
     await session.execute(upload_code, timeout=30)
 
     install_library(cluster_id, req_workspace_path)
-    print(f"[cluster-lifecycle] Re-install request sent for requirements.txt", flush=True)
+    print(f"[cluster-lifecycle] Re-install request sent for job_requirements.txt", flush=True)
 
     return await _poll_library_install(cluster_id, req_workspace_path, timeout)
 

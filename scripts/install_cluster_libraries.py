@@ -23,20 +23,15 @@ DATALAKE_OCID = "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wuj
 WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 OCI_PROFILE = "NAVI"
 
-# JARs to install (paths on the workspace)
+# Baseline JARs (generic Spark deps, not customer-specific).
+# Per-job JARs are attached separately by dbx_export at cluster-provision time.
 JARS_TO_INSTALL = [
     "/Workspace/migration-dependencies/jars/hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar",
-    "/Workspace/migration-dependencies/jars/spade_assembly_1_5_5-b5620.jar",
-    "/Workspace/migration-dependencies/jars/featurelibrary-1.7.7-assembly.jar",
-    "/Workspace/migration-dependencies/jars/upifeatures-1.0.1-assembly.jar",
-    "/Workspace/migration-dependencies/jars/sms_parser_assembly.jar",
-    "/Workspace/migration-dependencies/jars/uw-ds-decryptor-1.0-SNAPSHOT-all.jar",
-    "/Workspace/migration-dependencies/jars/Spark_Decrypt_UDF_1.0.2_Final.jar",
     "/Workspace/migration-dependencies/jars/scala-logging_2.12-3.9.5.jar",
 ]
 
-# requirements.txt for pip packages
-REQUIREMENTS_PATH = "/Workspace/migration-dependencies/requirements.txt"
+# Migration-tool pip deps. Per-job pip deps live in <job>/job_requirements.txt.
+REQUIREMENTS_PATH = "/Workspace/migration-dependencies/default_requirements.txt"
 
 
 def get_signer(profile=OCI_PROFILE):

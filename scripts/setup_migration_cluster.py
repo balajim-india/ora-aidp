@@ -3,10 +3,16 @@
 Setup Migration Cluster
 ========================
 Deploys migration dependencies to a dedicated AIDP compute cluster:
-1. Copies JARs to /Workspace/migration-dependencies/jars/ (one at a time for large files)
-2. Writes requirements.txt
+1. Copies baseline JARs to /Workspace/migration-dependencies/jars/
+2. Writes default_requirements.txt (migration-tool pip deps)
 3. Copies JARs to /aidp/libraries/java/jars/ (Spark classpath)
 4. Installs pip packages
+
+Per-job JARs and per-job pip packages are handled elsewhere:
+  - Per-job JARs: attached by dbx_export at cluster-provision time (reads the
+    source DBX job's cluster spec).
+  - Per-job pip: dynamically discovered by cluster_lifecycle.py and appended
+    to <job_output_path>/job_requirements.txt at migrate time.
 
 Uses the AIDP executor to run commands on the cluster.
 
@@ -25,55 +31,23 @@ from aidp_executor import AIDPSession, format_outputs
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-REQUIREMENTS_TXT = """pandas>=2.3.0
-numpy>=2.4.0
-requests>=2.32.0
-oci>=2.167.0
-nbformat>=5.10.0
-ray>=2.54.0
-slack_sdk>=3.27.0
-boto3>=1.42.0
-IPython>=8.0.0
-matplotlib>=3.7.0
-scikit-learn>=1.3.0
-scipy>=1.11.0
-xgboost>=1.7.6
-seaborn>=0.12.0
-shap>=0.42.0
-optuna>=3.3.0
-joblib>=1.3.0
-pytz>=2023.3
-python-dateutil>=2.8.0
-python-box>=7.0.0
-tqdm>=4.65.0
-pyarrow>=12.0.0
-openpyxl>=3.1.0
-xlsxwriter>=3.1.0
-fuzzywuzzy>=0.18.0
-python-Levenshtein>=0.21.0
-brotli>=1.0.9
-mlflow>=2.8.0
-plotly>=5.15.0
-kaleido>=0.2.1
-dataframe-image>=0.2.0
-Pillow>=10.0.0
-pyathena>=3.0.0
-trino>=0.326.0
-gspread>=5.10.0
-gspread-dataframe>=3.3.0
-econml>=0.14.0
-psutil>=5.9.0
-omegaconf>=2.3.0"""
+REQUIREMENTS_TXT = """anthropic
+oci
+websocket-client
+requests
+nbformat
 
-# JARs: source path on workspace -> destination name
+# --- pinned for PyArrow-based .toPandas() (numpy/pyarrow/pandas triad) ---
+# aidp_compat's safe_toPandas relies on this alignment; changing versions
+# risks a numpy _ARRAY_API import error at runtime.
+numpy==1.26.4
+pyarrow==12.0.1
+pandas==2.2.3"""
+
+# Baseline JARs (generic Spark deps, not customer-specific).
+# Source path on workspace -> destination name.
 JARS = [
     ("/Workspace/jars/hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar", "hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar"),
-    ("/Workspace/spade_assembly_1_5_5-b5620.jar", "spade_assembly_1_5_5-b5620.jar"),
-    ("/Workspace/UPI_FL_JAR/featurelibrary-1.7.7-assembly.jar", "featurelibrary-1.7.7-assembly.jar"),
-    ("/Workspace/UPI_FL_JAR/upifeatures-1.0.1-assembly.jar", "upifeatures-1.0.1-assembly.jar"),
-    ("/Workspace/sms_parser_assembly.jar", "sms_parser_assembly.jar"),
-    ("/Workspace/Databricks Jars/Production Jar/uw-ds-decryptor-1.0-SNAPSHOT-all.jar", "uw-ds-decryptor-1.0-SNAPSHOT-all.jar"),
-    ("/Workspace/Databricks Jars/Production Jar/Spark Decrypt UDF 1.0.2 Final.jar", "Spark_Decrypt_UDF_1.0.2_Final.jar"),
     ("/Workspace/jars/scala-logging_2.12-3.9.5.jar", "scala-logging_2.12-3.9.5.jar"),
 ]
 
@@ -121,11 +95,11 @@ print('Folder structure ready')
 print('Writable:', os.access('/aidp/libraries/java/jars', os.W_OK))
 """)
 
-        # Step 2: Write requirements.txt
-        await run_step(session, "Write requirements.txt", f"""
-with open('/Workspace/migration-dependencies/requirements.txt', 'w') as f:
+        # Step 2: Write default_requirements.txt
+        await run_step(session, "Write default_requirements.txt", f"""
+with open('/Workspace/migration-dependencies/default_requirements.txt', 'w') as f:
     f.write('''{REQUIREMENTS_TXT}''')
-print('requirements.txt written')
+print('default_requirements.txt written')
 """)
 
         # Step 3: Copy JARs one at a time (to avoid timeouts on large files)
@@ -187,7 +161,7 @@ print('All copies issued. Filesystem will sync in the background.')
             await run_step(session, "Install pip packages", """
 import subprocess, sys
 result = subprocess.run(
-    [sys.executable, '-m', 'pip', 'install', '-r', '/Workspace/migration-dependencies/requirements.txt'],
+    [sys.executable, '-m', 'pip', 'install', '-r', '/Workspace/migration-dependencies/default_requirements.txt'],
     capture_output=True, text=True, timeout=600
 )
 # Show just the install summary
@@ -225,9 +199,7 @@ print('copy_jars.sh written and made executable')
         await run_step(session, "Test class loading (NOTE: may need cluster restart)", """
 tests = [
     ('org.apache.hudi.DataSourceReadOptions', 'Hudi'),
-    ('com.navi.datascience.spade.Constants', 'Spade'),
-    ('com.navi.datascience.featurelibrary.ConcurrentFLHandler', 'FeatureLibrary'),
-    ('com.navi.medici.uwdsdecryptor.UwDsEncryptor', 'Decryptor'),
+    ('com.typesafe.scalalogging.Logger', 'scala-logging'),
     ('io.delta.tables.DeltaTable', 'Delta Lake'),
 ]
 for class_name, label in tests:
@@ -253,7 +225,7 @@ cp_jars = [f for f in os.listdir('/aidp/libraries/java/jars') if f.endswith('.ja
 print(f'/aidp/libraries/java/jars: {cp_jars} JARs')
 
 # requirements.txt
-print(f'requirements.txt: {os.path.exists("/Workspace/migration-dependencies/requirements.txt")}')
+print(f'default_requirements.txt: {os.path.exists("/Workspace/migration-dependencies/default_requirements.txt")}')
 print(f'copy_jars.sh: {os.path.exists("/Workspace/migration-dependencies/copy_jars.sh")}')
 
 print()

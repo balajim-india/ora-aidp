@@ -10031,7 +10031,13 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
             if session.cluster_id is None:
                 # First task, no cluster connected yet (--cluster not specified)
                 tprint(f"  Connecting to cluster {task_cluster[:12]}... for first task")
-                from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+                from cluster_lifecycle import (
+                    ensure_cluster_running,
+                    ensure_aidp_compat_installed,
+                    ensure_baseline_jars_installed,
+                )
+                # Stage baseline JARs BEFORE starting so they load on JVM boot.
+                await ensure_baseline_jars_installed(task_cluster)
                 await ensure_cluster_running(task_cluster)
                 await ensure_aidp_compat_installed(task_cluster)
                 await session.connect(cluster_id=task_cluster,
@@ -10570,7 +10576,13 @@ async def main():
 
     async def _connect_and_bootstrap(cluster_id: str, job_name: str = "default"):
         """Connect to a cluster and run bootstrap snippets."""
-        from cluster_lifecycle import ensure_cluster_running, ensure_aidp_compat_installed
+        from cluster_lifecycle import (
+            ensure_cluster_running,
+            ensure_aidp_compat_installed,
+            ensure_baseline_jars_installed,
+        )
+        # Stage baseline JARs BEFORE starting so they load on JVM boot.
+        await ensure_baseline_jars_installed(cluster_id)
         await ensure_cluster_running(cluster_id)
         await ensure_aidp_compat_installed(cluster_id)
         _session_name = f"aidp_mig_{job_name}"
