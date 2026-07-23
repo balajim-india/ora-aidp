@@ -111,7 +111,7 @@ def collect_runs(signer, base, model, since_days=None, max_runs=100000):
                 return u, cluster_name(ck)
         return None, None
 
-    now_ms = int(datetime.datetime.utcnow().timestamp() * 1000)
+    now_ms = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
     floor_ms = (now_ms - since_days * 86400_000) if since_days else None
 
     rows, seen = [], 0
@@ -298,7 +298,7 @@ def report_dir(root=None, run_date=None):
     Defaults root to the current PLOT_DIR's parent, or './reports'.
     """
     if run_date is None:
-        run_date = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+        run_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     if root is None:
         root = os.path.dirname(_PLOT_DIR.rstrip("/")) or "reports"
         root = os.path.join(root, "cost_reports")
@@ -324,7 +324,7 @@ def save_report(df, root=None, run_date=None, since_tag=None):
     df.to_csv(os.path.join(d, "runs_detail.csv"), index=False)
     import json as _json
     totals = {
-        "generated_utc": datetime.datetime.utcnow().isoformat(timespec="seconds"),
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "runs": int(len(df)),
         "workflows": int(df["job_name"].nunique()),
         "clusters": int(df["compute"].nunique()),
@@ -596,7 +596,8 @@ def forecast(df, history_dir=None, show=True):
         pts = []
         for sf in sorted(glob.glob(os.path.join(history_dir, "*", "summary.json"))):
             try:
-                j = _json.load(open(sf))
+                with open(sf) as _f:
+                    j = _json.load(_f)
                 pts.append({"run_date": os.path.basename(os.path.dirname(sf)),
                             "total_cost_usd": j.get("total_cost_usd", 0)})
             except Exception:

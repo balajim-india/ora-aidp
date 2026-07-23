@@ -31,6 +31,12 @@ def rewrite_embedded_workspace_ref(target: str) -> str:
 
     Single source of truth — used by dependency_resolver (dbx_export) and
     build_dag_from_workflow so all %run resolvers agree.
+
+    LIMITATION: matching is purely lexical on the ``/Users/``, ``/Repos/`` and
+    ``/Shared/`` segments. A repo that contains a folder literally named
+    ``Users``/``Repos``/``Shared`` past position 0 would have its %run target
+    incorrectly truncated at that segment. Low likelihood (these are reserved
+    workspace roots), but callers should be aware.
     """
     best = -1
     for root in ("/Users/", "/Repos/", "/Shared/"):

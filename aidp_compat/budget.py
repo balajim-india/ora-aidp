@@ -32,28 +32,72 @@ import os
 
 import requests as _http
 
-DEFAULT_LAKE_OCID = ("ocid1.aidataplatform.oc1.ap-mumbai-1."
-                     "amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq")
-DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
-DEFAULT_REGION = "ap-mumbai-1"
-
 
 # ─── Auth + base URL ────────────────────────────────────────────────
-def make_signer(config_file=None, profile=None):
-    """API-key signer from the OCI config file present on AIDP nodes."""
+# Self-contained, generalized resolution — nothing tenancy-specific is baked
+# in. Every value is layered: explicit arg → env var → OCI config profile, and
+# region is derived from the lake OCID (it is embedded in the OCID). Auth is
+# always the OCI CLI config-file API key — never resource principal (project
+# invariant). A hard error is raised only when identity is genuinely nowhere.
+def load_oci_config(config_file=None, profile=None):
+    """Load an OCI config dict, discovering path/profile the standard way
+    (arg → env → SDK default ~/.oci/config)."""
     import oci
-    config_file = config_file or os.environ.get(
-        "OCI_CONFIG_FILE", "/Workspace/sachin-connection-keys/Config")
-    profile = profile or os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT")
-    cfg = oci.config.from_file(config_file, profile)
+    config_file = (config_file or os.environ.get("OCI_CONFIG_FILE")
+                   or oci.config.DEFAULT_LOCATION)
+    profile = (profile or os.environ.get("OCI_CONFIG_PROFILE")
+               or oci.config.DEFAULT_PROFILE)
+    return oci.config.from_file(config_file, profile)
+
+
+def make_signer(config_file=None, profile=None, cfg=None):
+    """API-key signer from the OCI config (discovered if not passed)."""
+    import oci
+    cfg = cfg or load_oci_config(config_file, profile)
     return oci.signer.Signer(
         tenancy=cfg["tenancy"], user=cfg["user"], fingerprint=cfg["fingerprint"],
         private_key_file_location=cfg["key_file"],
         pass_phrase=oci.config.get_config_value_or_default(cfg, "pass_phrase"))
 
 
-def base_url(lake_ocid=DEFAULT_LAKE_OCID, workspace_id=DEFAULT_WORKSPACE_ID,
-             region=DEFAULT_REGION):
+def region_from_lake_ocid(lake_ocid):
+    """Region is embedded in the lake OCID: ocid1.<res>.<realm>.<region>.<id>
+    (segment index 3, e.g. 'ap-mumbai-1'). None if the OCID carries none."""
+    parts = (lake_ocid or "").split(".")
+    return parts[3] if len(parts) > 3 and parts[3] else None
+
+
+def resolve_workspace(lake_ocid=None, workspace_id=None, region=None, cfg=None):
+    """Resolve (lake_ocid, workspace_id, region) for any tenancy: arg → env →
+    OCI profile. Only lake_ocid + workspace_id are required (they are the
+    workspace identity); region is derived from the lake OCID. Custom OCI-
+    profile keys 'aidp_lake_ocid' / 'aidp_workspace_id' are also honored."""
+    if cfg is None:
+        try:
+            cfg = load_oci_config()
+        except Exception:
+            cfg = {}
+    lake_ocid = (lake_ocid or os.environ.get("AIDP_LAKE_OCID")
+                 or cfg.get("aidp_lake_ocid"))
+    workspace_id = (workspace_id or os.environ.get("AIDP_WORKSPACE_ID")
+                    or cfg.get("aidp_workspace_id"))
+    region = (region or region_from_lake_ocid(lake_ocid)
+              or os.environ.get("AIDP_REGION") or cfg.get("region"))
+    missing = [name for name, val in (
+        ("lake OCID ($AIDP_LAKE_OCID or OCI profile 'aidp_lake_ocid')", lake_ocid),
+        ("workspace ID ($AIDP_WORKSPACE_ID or OCI profile 'aidp_workspace_id')", workspace_id),
+        ("region (not derivable from the given lake OCID; set $AIDP_REGION)", region),
+    ) if not val]
+    if missing:
+        raise ValueError("Could not resolve AIDP workspace — missing: "
+                         + "; ".join(missing))
+    return lake_ocid, workspace_id, region
+
+
+def base_url(lake_ocid=None, workspace_id=None, region=None, cfg=None):
+    """Workspace base URL for any tenancy, resolved via resolve_workspace()."""
+    lake_ocid, workspace_id, region = resolve_workspace(
+        lake_ocid, workspace_id, region, cfg)
     return (f"https://aidp.{region}.oci.oraclecloud.com/20240831/"
             f"dataLakes/{lake_ocid}/workspaces/{workspace_id}")
 
@@ -83,7 +127,8 @@ def paginate(signer, base, path, params=None):
 
 def month_key(epoch_ms):
     """YYYY-MM (UTC) for a run start time in epoch-ms."""
-    d = datetime.datetime.utcfromtimestamp((epoch_ms or 0) / 1000.0)
+    d = datetime.datetime.fromtimestamp((epoch_ms or 0) / 1000.0,
+                                        tz=datetime.timezone.utc)
     return f"{d.year:04d}-{d.month:02d}"
 
 
@@ -159,8 +204,17 @@ class CostModel:
 
 # ─── Collect spend per owner / month ────────────────────────────────
 def collect_spend(signer, base, model, max_runs=10000000):
-    """Returns (jobs, rows, newest_ms). rows = per-run dicts:
-       {owner, month, cost, job_key}. Runs with unknown cluster shape skipped."""
+    """Returns (jobs, rows, newest_ms, estimated). rows = per-run dicts:
+       {owner, month, cost, job_key, estimated}.
+
+    A run whose cluster shape can't be resolved (deleted cluster / permission
+    denied) is NOT dropped and NOT silently zero-costed — that would let an
+    over-budget owner escape enforcement. Instead its cost is CONSERVATIVELY
+    ESTIMATED: priced at the most expensive shape we *did* resolve for that
+    same owner (falling back to the workspace-wide most expensive shape). This
+    over-counts rather than under-counts, keeping budget enforcement safe. Such
+    rows carry estimated=True and are also returned in `estimated` for review.
+    """
     jobs = {}
     for j in paginate(signer, base, "jobs"):
         jobs[j["key"]] = {"name": j.get("name"), "clusters": j.get("clusters", []) or [],
@@ -173,26 +227,54 @@ def collect_spend(signer, base, model, max_runs=10000000):
                 return u
         return None
 
-    rows, newest, seen = [], 0, 0
+    # Pass 1: pull runs, pricing what we can and remembering the max resolved
+    # units/hr per owner + workspace-wide (the conservative fallback basis).
+    newest, seen = 0, 0
+    priced, unpriced = [], []
+    owner_max_units, global_max_units = {}, 0.0
     for run in paginate(signer, base, "jobRuns"):
         end = run.get("endTime") or run.get("startTime") or 0
         newest = max(newest, end)
         seen += 1
         if seen > max_runs:
             break
-        u = job_units(run.get("jobKey"))
-        if not u:
-            continue
+        owner = run.get("createdByName") or "(unknown)"
         dur = run.get("executionDuration")
         if dur is None and run.get("startTime") and run.get("endTime"):
             dur = run["endTime"] - run["startTime"]
         hours = (dur or 0) / 3600_000.0
-        rows.append({
-            "owner": run.get("createdByName") or "(unknown)",
-            "month": month_key(run.get("startTime") or end),
-            "cost": u * hours * model.price,
-            "job_key": run.get("jobKey")})
-    return jobs, rows, newest
+        month = month_key(run.get("startTime") or end)
+        u = job_units(run.get("jobKey"))
+        if u:
+            owner_max_units[owner] = max(owner_max_units.get(owner, 0.0), u)
+            global_max_units = max(global_max_units, u)
+            priced.append((run, owner, month, hours, u))
+        else:
+            unpriced.append((run, owner, month, hours))
+
+    # Pass 2: emit rows. Unpriced runs get the conservative estimate.
+    rows, estimated = [], []
+    for run, owner, month, hours, u in priced:
+        rows.append({"owner": owner, "month": month, "job_key": run.get("jobKey"),
+                     "cost": u * hours * model.price, "estimated": False})
+    for run, owner, month, hours in unpriced:
+        est_u = owner_max_units.get(owner) or global_max_units
+        est_cost = est_u * hours * model.price
+        rows.append({"owner": owner, "month": month, "job_key": run.get("jobKey"),
+                     "cost": est_cost, "estimated": True})
+        estimated.append({"run_key": run.get("key"), "job_key": run.get("jobKey"),
+                          "owner": owner, "estimated_units_hr": est_u,
+                          "estimated_cost": round(est_cost, 2)})
+
+    if estimated:
+        basis = "owner's max resolved shape (else workspace-wide max)"
+        print(f"[WARN] {len(estimated)} run(s) had an unresolvable cluster shape "
+              f"(deleted / permission denied). Cost CONSERVATIVELY ESTIMATED at "
+              f"the {basis} so enforcement is not under-counted:")
+        for e in estimated:
+            print(f"        - run={e['run_key']} job={e['job_key']} owner={e['owner']} "
+                  f"est=${e['estimated_cost']} (@{e['estimated_units_hr']:.0f} units/hr)")
+    return jobs, rows, newest, estimated
 
 
 # ─── Budget evaluation ──────────────────────────────────────────────
@@ -263,21 +345,38 @@ def enforce_owner(signer, base, owner, jobs, dry_run=False):
 
 
 # ─── History (/Workspace JSON) for month-on-month ───────────────────
+class HistoryCorruptError(RuntimeError):
+    """The history file exists but could not be parsed. Raised instead of
+    silently discarding prior snapshots (which would let the next save
+    overwrite all history with a single data point)."""
+
+
 def load_history(path):
-    if os.path.exists(path):
-        try:
-            with open(path) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"snapshots": []}
+    """Load snapshot history. Returns an empty history only when the file does
+    not exist. If the file exists but is corrupt, raise HistoryCorruptError
+    rather than silently returning empty — overwriting real history would
+    destroy every prior snapshot enforcement relies on."""
+    if not os.path.exists(path):
+        return {"snapshots": []}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception as e:
+        raise HistoryCorruptError(
+            f"history file {path} exists but could not be parsed ({e}). "
+            f"Refusing to overwrite it and lose prior snapshots — move or "
+            f"repair the file, then re-run.") from e
 
 
 def save_snapshot(path, report, newest_ms):
-    hist = load_history(path)
+    hist = load_history(path)   # raises on corrupt existing file — no clobber
     hist["snapshots"].append({"month": month_key(newest_ms) if newest_ms else None,
                               "newest_run_ms": newest_ms, "report": report})
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w") as f:
+    # Atomic write: temp file in the same dir + os.replace so a crash mid-write
+    # can never leave a truncated/corrupt history behind.
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
         json.dump(hist, f, indent=2)
+    os.replace(tmp, path)
     return hist

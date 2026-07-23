@@ -214,24 +214,38 @@ _DROP_VALUE_SUBSTRINGS = (
 
 # Spark conf keys that AIDP rejects unless the value is a positive integer.
 # DBX specs sometimes carry non-integer values here (e.g. "auto", ""), which
-# fail cluster creation with HTTP 400. Drop the bad value so the RECOMMENDED
-# default (or AIDP's own default) applies instead of aborting the cluster.
+# fail cluster creation with HTTP 400.
 _POSITIVE_INT_CONF_KEYS = {
     "spark.sql.shuffle.partitions",
     "spark.default.parallelism",
+}
+
+# Non-integer values on the keys above that express "let Spark size partitions
+# dynamically". Rather than DROP them (which discards the adaptive-partitioning
+# intent and can cause 3–5× regressions / OOM on skewed data), we TRANSLATE the
+# intent to AIDP's platform-native Adaptive Query Execution. This preserves the
+# customer's tuning on the target platform instead of silently losing it.
+_ADAPTIVE_INTENT_VALUES = {"auto", "adaptive", "dynamic"}
+_ADAPTIVE_QUERY_EXEC_CONF: Dict[str, str] = {
+    "spark.sql.adaptive.enabled": "true",
+    "spark.sql.adaptive.coalescePartitions.enabled": "true",
 }
 
 
 def _filter_spark_dict(
     d: Optional[Dict[str, Any]],
     is_env: bool,
-) -> Tuple[Dict[str, Any], List[Tuple[str, Any, str]]]:
-    """Drop DBX/cloud-specific entries. Returns (kept, dropped) where
-    dropped is a list of (key, value, reason) for the report."""
+) -> Tuple[Dict[str, Any], List[Tuple[str, Any, str]], List[Tuple[str, Any, str]]]:
+    """Drop DBX/cloud-specific entries. Returns (kept, dropped, translated):
+    dropped = list of (key, value, reason) for genuinely-removed entries;
+    translated = list of (key, value, note) for entries whose intent was
+    re-expressed as an AIDP-native equivalent (the replacement confs are
+    already merged into `kept`)."""
     kept: Dict[str, Any] = {}
     dropped: List[Tuple[str, Any, str]] = []
+    translated: List[Tuple[str, Any, str]] = []
     if not d:
-        return kept, dropped
+        return kept, dropped, translated
     for k, v in d.items():
         kl = (k or "").lower()
         vl = str(v) if v is not None else ""
@@ -250,13 +264,22 @@ def _filter_spark_dict(
             except (ValueError, AttributeError):
                 valid = False
             if not valid:
-                dropped.append((k, v, "non-positive-integer value for integer-only Spark property"))
+                # Preserve "let Spark decide" intent as AQE instead of dropping.
+                if vl.strip().lower() in _ADAPTIVE_INTENT_VALUES:
+                    for _ak, _av in _ADAPTIVE_QUERY_EXEC_CONF.items():
+                        kept.setdefault(_ak, _av)
+                    translated.append((
+                        k, v,
+                        f"'{vl}' → Adaptive Query Execution "
+                        f"({', '.join(_ADAPTIVE_QUERY_EXEC_CONF)})"))
+                else:
+                    dropped.append((k, v, "non-positive-integer value with no AIDP equivalent"))
                 continue
         if any(s in vl for s in _DROP_VALUE_SUBSTRINGS):
             dropped.append((k, v, "value references DBX/cloud path"))
             continue
         kept[k] = v
-    return kept, dropped
+    return kept, dropped, translated
 
 # Legacy DBX node_type_id table removed 2026-07-24. All types now flow through
 # dbx_export/node_type_catalog.py::resolve_shape() which:
@@ -286,6 +309,9 @@ class ClusterConversion:
     shape_mapping_log_lines: List[str] = field(default_factory=list)
     driver_shape_res: Optional[ShapeResolution] = None
     worker_shape_res: Optional[ShapeResolution] = None
+    # PR #31: Spark confs whose intent was re-expressed as an AIDP-native
+    # equivalent (e.g., 'auto' → AQE), rather than dropped outright.
+    translated_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
 
 
 def _shape_config(res: ShapeResolution) -> Dict[str, int]:
@@ -328,8 +354,10 @@ def convert_dbx_cluster(
 
     name = sanitizer.sanitize_cluster_name(cluster_display_name, prefix)
 
-    spark_conf, dropped_conf = _filter_spark_dict(new_cluster.get("spark_conf"), is_env=False)
-    spark_env, dropped_env = _filter_spark_dict(new_cluster.get("spark_env_vars"), is_env=True)
+    spark_conf, dropped_conf, translated_conf = _filter_spark_dict(
+        new_cluster.get("spark_conf"), is_env=False)
+    spark_env, dropped_env, _ = _filter_spark_dict(
+        new_cluster.get("spark_env_vars"), is_env=True)
 
     # ─── BEGIN: recommended-spark-config (merge missing defaults) ─────────
     # Add PyArrow / OCI / KryoSerializer defaults for AIDP-side performance.
@@ -390,6 +418,7 @@ def convert_dbx_cluster(
         shape_mapping_log_lines=shape_log_lines,
         driver_shape_res=driver_res,
         worker_shape_res=worker_res,
+        translated_conf=translated_conf,
     )
 
 

@@ -100,6 +100,8 @@ class Report:
             "files_total": len(self.files),
             "files_validated": file_status.get("VALIDATED", 0),
             "files_failed": file_status.get("FAILED", 0),
+            # Upload returned 200 but the read-back verification could not run.
+            "files_unverified": file_status.get("UNVERIFIED", 0),
             "jobs_created": sum(1 for j in self.jobs if j.status == "CREATED"),
             "jobs_updated": sum(1 for j in self.jobs if j.status == "UPDATED"),
             "jobs_skipped": sum(1 for j in self.jobs if j.status == "SKIPPED_EXISTS"),

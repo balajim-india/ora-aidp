@@ -19,6 +19,7 @@ import os
 import sys
 import time
 from datetime import datetime
+from enum import IntEnum
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import placeholder as ph_mod
@@ -63,6 +64,31 @@ from .validator import (
     file_sha256,
     parse_notebook_bytes,
 )
+
+
+# ─── Exit codes (the process's machine-readable API) ────────────────
+
+
+class ExitCode(IntEnum):
+    """Named, collision-free exit codes so CI/cron can react without parsing
+    logs. Keep values stable — they are a public contract."""
+    OK = 0
+    BAD_ARGS = 2
+    ROOT_JOB_FETCH_FAILED = 3
+    STRICT_TASK_FAILED = 5
+    STRICT_DEPS_FAILED = 6
+    STRICT_TASK_UPLOAD_FAILED = 8
+    MANDATORY_FILE_UPLOAD_FAILED = 9
+    JOB_CREATE_FAILED = 10
+    PROBE_FAILED = 11
+    OPTIONAL_FILE_UPLOAD_FAILED = 12   # JAR soft-fail
+    SPARK_TUNING_DROPPED = 14
+
+
+# File kinds whose upload failure is RECOVERABLE (operator can attach later).
+# Everything else is a mandatory dependency and must fail loud. Single source
+# of truth so the upload + integrity paths can never disagree.
+RECOVERABLE_FILE_KINDS = frozenset({"jar"})
 
 
 # ─── Logging ────────────────────────────────────────────────────────
@@ -263,8 +289,16 @@ def phase2_upload_notebooks(
                 fetched = aidp.download_file(aidp_path)
                 remote_sha = file_sha256(fetched)
             except AidpApiError as e:
-                tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); accepting upload")
-                remote_sha = local_sha
+                # Upload returned 200; the read-back GET failed → unverified,
+                # not proven-broken. Record at the boundary (report + task
+                # failure) instead of silently accepting, but don't hard-abort a
+                # 200-confirmed upload over a verification blip.
+                tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); "
+                       f"upload returned 200 but could not be verified")
+                if node.role == "task":
+                    failed_task.append(dbx_path)
+                report.errors.append(f"utility-readback-unverified: {aidp_path}: {e}")
+                continue
             if local_sha != remote_sha:
                 tprint(f"  [FAIL] sha mismatch on utility {aidp_path}")
                 if node.role == "task":
@@ -432,6 +466,13 @@ def phase2_upload_files(
         try:
             aidp.upload_file(aidp_path, upload_content, overwrite=overwrite)
         except AidpApiError as e:
+            # Only JARs are optional (operator can attach one manually later).
+            # Wheels, init scripts and requirements.txt are mandatory deps:
+            # a missing one silently produces ModuleNotFoundError / broken
+            # cluster provisioning at runtime, so fail loud instead.
+            if node.kind not in RECOVERABLE_FILE_KINDS:
+                raise RuntimeError(
+                    f"Cannot proceed: required {node.kind} upload failed: {aidp_path}: {e}")
             tprint(f"  [FAIL] upload: {aidp_path}: {e}")
             cluster_file_failed = True
             report.files.append(FileResult(
@@ -447,9 +488,26 @@ def phase2_upload_files(
             fetched = aidp.download_file(aidp_path)
             sha_remote = file_sha256(fetched)
         except AidpApiError as e:
-            tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); accepting upload")
-            sha_remote = sha_local  # cannot verify; trust the upload completed
+            # The upload PUT already returned 200 — the read-back is an
+            # independent verification GET that can fail transiently even when
+            # the object is fine. So this is "unverified", NOT "broken": record
+            # it at the boundary (report + exit code) but do NOT abort a
+            # 200-confirmed upload over a verification blip. (A provable sha
+            # mismatch below is different — that raises for mandatory kinds.)
+            tprint(f"  [WARN] read-back of {aidp_path} failed ({e}); "
+                   f"upload returned 200 but could not be verified")
+            cluster_file_failed = True
+            report.errors.append(f"file-readback-unverified: {aidp_path} ({node.kind}): {e}")
+            report.files.append(FileResult(
+                dbx_source=uri, aidp_path=aidp_path, kind=node.kind,
+                status="UNVERIFIED", failure_reason=f"readback_unverified: {e}",
+            ))
+            continue
         if sha_remote != sha_local:
+            if node.kind not in RECOVERABLE_FILE_KINDS:
+                raise RuntimeError(
+                    f"Cannot proceed: required {node.kind} upload corrupted "
+                    f"(sha256 mismatch): {aidp_path}")
             tprint(f"  [FAIL] sha mismatch on {aidp_path}: {sha_local} != {sha_remote}")
             cluster_file_failed = True
             report.files.append(FileResult(
@@ -516,6 +574,31 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
 
 # ─── Phase 3 — Cluster + Workflow ──────────────────────────────────
 
+# Marker prefix used on report.errors entries for Spark tuning that could not
+# be translated to an AIDP equivalent and had to be dropped. main() scans for
+# it to return a non-zero exit code so the operator acknowledges the change.
+SPARK_TUNING_DROP_MARKER = "spark-tuning-dropped"
+
+
+def _report_dropped_conf(conv, workflow_name: str, report: Report) -> None:
+    """Log a cluster conversion's dropped/translated Spark settings.
+
+    - translated: intent was preserved via an AIDP-native equivalent → INFO.
+    - tuning drops with no AIDP equivalent: escalate to WARN + report.errors
+      (dropping loses adaptive-partitioning intent → possible regression/OOM).
+    - everything else: low-signal [drop].
+    """
+    for k, v, note in conv.translated_conf:
+        tprint(f"    [translate] {k}={v}: {note}")
+    for k, v, why in conv.dropped_env + conv.dropped_conf:
+        if "no AIDP equivalent" in why:
+            tprint(f"    [WARN] {k}={v} dropped — AIDP will use its default; "
+                   f"verify workload performance (tuning intent lost)")
+            report.errors.append(
+                f"{SPARK_TUNING_DROP_MARKER}: {workflow_name}: {k}={v} ({why})")
+        else:
+            tprint(f"    [drop] {k}={v}  ({why})")
+
 
 def phase3_create_clusters_and_workflows(
     aidp: AidpClient,
@@ -581,14 +664,12 @@ def phase3_create_clusters_and_workflows(
                 cluster_display_name=cluster_display,
                 prefix=prefix,
             )
-            # Print the driver + worker shape-mapping decisions so operators
-            # see DBX → AIDP node-type conversion before the cluster is created.
+            # PR #30: driver + worker shape-mapping decisions so operators see
+            # DBX → AIDP node-type conversion before the cluster is created.
             # Ambiguous/family-suffix mappings are prefixed [shape][WARN] by
             # format_mapping_log_line().
             for _line in conv.shape_mapping_log_lines:
                 tprint(f"    {_line}")
-            # Record in report.errors with INFO prefix so consumers can filter
-            # informational shape-mappings from real errors.
             for _res, _role in ((conv.driver_shape_res, "driver"),
                                 (conv.worker_shape_res, "worker")):
                 if _res is None:
@@ -601,8 +682,10 @@ def phase3_create_clusters_and_workflows(
                     f"{_res.aidp_shape} ({_res.ocpus}OCPU/{_res.memory_gb}GB) "
                     f"[{_res.resolution}{'; ambiguous' if _res.ambiguous else ''}]"
                 )
-            for k, v, why in conv.dropped_env + conv.dropped_conf:
-                tprint(f"    [drop] {k}={v}  ({why})")
+            # PR #31: nuanced drop reporting — [translate] for AQE-preserved
+            # intent, [WARN] + report.errors for un-translatable tuning drops,
+            # [drop] for benign DBX-only removals.
+            _report_dropped_conf(conv, aidp_workflow_name, report)
             # Drop init script refs whose content became a no-op after
             # rewriting (pure JAR-copy scripts — covered by libraries API).
             conv.init_script_refs = [
@@ -691,10 +774,11 @@ def phase3_create_clusters_and_workflows(
                 cluster_display_name=cluster_display,
                 prefix=prefix,
             )
+            # PR #30: shape mapping log lines (driver/worker decisions).
             for _line in conv.shape_mapping_log_lines:
                 tprint(f"    {_line}")
-            for k, v, why in conv.dropped_env + conv.dropped_conf:
-                tprint(f"    [drop] {k}={v}  ({why})")
+            # PR #31: nuanced drop reporting (translate / WARN-drop / [drop]).
+            _report_dropped_conf(conv, aidp_workflow_name, report)
             attach_init_scripts(conv, uri_to_aidp)
             try:
                 created = _create_cluster_with_intel_fallback(
@@ -1001,14 +1085,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         target_base = validate_target_base(args.target_base)
     except sanitizer.TargetBaseViolation as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        return 2
+        return ExitCode.BAD_ARGS
 
     if not args.dbx_host and not args.dbx_proxy:
         print("ERROR: one of --dbx-host (with --dbx-token) or --dbx-proxy is required", file=sys.stderr)
-        return 2
+        return ExitCode.BAD_ARGS
     if args.dbx_host and not args.dbx_token:
         print("ERROR: --dbx-token (or env DATABRICKS_TOKEN) is required with --dbx-host", file=sys.stderr)
-        return 2
+        return ExitCode.BAD_ARGS
 
     # Build clients.
     dbx = DbxClient(DbxConfig(host=args.dbx_host, token=args.dbx_token, proxy=args.dbx_proxy))
@@ -1021,13 +1105,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         ok, status, detail = dbx.probe()
         if ok:
             print(f"[OK] DBX reachable (HTTP {status}). {detail}")
-            return 0
+            return ExitCode.OK
         print(f"[FAIL] DBX probe failed (HTTP {status}). {detail}", file=sys.stderr)
-        return 11
+        return ExitCode.PROBE_FAILED
 
     if not args.job_id:
         print("ERROR: --job-id is required (unless --probe is passed)", file=sys.stderr)
-        return 2
+        return ExitCode.BAD_ARGS
 
     _, signer = get_oci_signer(profile=args.oci_profile, config_path=args.oci_config_path)
     aidp_cfg = AidpConfig(
@@ -1048,7 +1132,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         root_job = graph.jobs[str(args.job_id)]
         if root_job.fetch_error:
             print(f"ERROR: root job fetch failed: {root_job.fetch_error}", file=sys.stderr)
-            return 3
+            return ExitCode.ROOT_JOB_FETCH_FAILED
 
     report.external_refs.extend(graph.external_refs)
 
@@ -1084,18 +1168,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\nERROR (--strict): {len(task_failed)} task notebook(s) failed; refusing to create incomplete workflow.", file=sys.stderr)
         path = report.write(args.report_dir)
         print(f"Report: {path}", file=sys.stderr)
-        return 5
+        return ExitCode.STRICT_TASK_FAILED
 
     if args.strict_deps and (run_dep_failed or child_job_failed):
         print(f"\nERROR (--strict-deps): %run dep or child job failure detected. Aborting.", file=sys.stderr)
         path = report.write(args.report_dir)
         print(f"Report: {path}", file=sys.stderr)
-        return 6
+        return ExitCode.STRICT_DEPS_FAILED
 
     if args.dry_run:
         path = report.write(args.report_dir)
         print(f"\n--dry-run: no AIDP writes performed. Report: {path}")
-        return 0
+        return ExitCode.OK
 
     # ─── Phase 2: upload ──────────────────────────────────────────
     tprint("Phase 2: uploading notebooks…")
@@ -1116,7 +1200,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  - {p}", file=sys.stderr)
             path = report.write(args.report_dir)
             print(f"Report: {path}", file=sys.stderr)
-            return 8
+            return ExitCode.STRICT_TASK_UPLOAD_FAILED
         tprint(f"[WARN] {len(failed_task_paths)} task notebook(s) failed to export/upload — "
                f"workflow will be created with dangling notebookPath references "
                f"(runtime failure, not export failure).")
@@ -1136,13 +1220,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  {k}: {v}")
         print(f"Report: {path}")
         # (--strict + failed task notebooks already aborted with rc=8 above.)
-        return 0
+        return ExitCode.OK
 
     tprint("Phase 2: uploading files (jars / init scripts / wheels)…")
-    uri_to_aidp, cluster_file_upload_failed = phase2_upload_files(
-        aidp=aidp, graph=graph, target_base=target_base,
-        overwrite=args.overwrite, report=report,
-    )
+    try:
+        uri_to_aidp, cluster_file_upload_failed = phase2_upload_files(
+            aidp=aidp, graph=graph, target_base=target_base,
+            overwrite=args.overwrite, report=report,
+        )
+    except RuntimeError as e:
+        # A mandatory (non-JAR) file upload failed — fail loud. Persist the
+        # report so the operator sees exactly what got uploaded before the abort.
+        print(f"\nERROR: {e}", file=sys.stderr)
+        report.errors.append(f"mandatory-file-upload-failed: {e}")
+        path = report.write(args.report_dir)
+        print(f"Report: {path}", file=sys.stderr)
+        return ExitCode.MANDATORY_FILE_UPLOAD_FAILED
     if cluster_file_upload_failed:
         tprint("[WARN] some file uploads failed — export continues. "
                "Cluster libraries/init-scripts for those files will be missing; "
@@ -1169,8 +1262,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     for k, v in s.items():
         print(f"  {k}: {v}")
     print(f"Report: {path}")
-    # Non-zero exit if any job creation failed.
-    return 0 if s["jobs_failed"] == 0 else 10
+    # Non-zero exit if any job creation failed…
+    if s["jobs_failed"] != 0:
+        return ExitCode.JOB_CREATE_FAILED
+    # …or if a (JAR) file upload soft-failed. Distinct code so CI can catch a
+    # missing JAR from $? without parsing logs. (Mandatory non-JAR upload
+    # failures already hard-raise in phase2_upload_files.)
+    if cluster_file_upload_failed:
+        return ExitCode.OPTIONAL_FILE_UPLOAD_FAILED
+    # …or if Spark tuning conf was silently dropped — operator must acknowledge
+    # before running the workload (see [WARN] lines above).
+    if any(e.startswith(SPARK_TUNING_DROP_MARKER) for e in report.errors):
+        return ExitCode.SPARK_TUNING_DROPPED
+    return ExitCode.OK
 
 
 if __name__ == "__main__":
