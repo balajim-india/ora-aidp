@@ -372,7 +372,7 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - dbutils.notebook.run -> oidlUtils.notebook.run
 - dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
 - dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
 - dbutils.widgets.text/dropdown/combobox/multiselect -> comment out (not needed in AIDP)
 
 ## REPORT FORMAT:
@@ -421,7 +421,7 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
   Comment out the original line and add the oidlUtils replacement below it.
 - dbutils.widgets.text/dropdown/combobox/multiselect: Comment out (not needed in AIDP).
 - Comment out spark.databricks.* configs
@@ -953,7 +953,7 @@ Key AIDP facts:
   explicit non-OK status. Do NOT silently swallow real errors. If the child gets the wrong
   params, check the notebook.run Map keys match the child's getParameter("<key>") names
   (read the child with read_notebook_source) — prefer real names over positional arg1/arg2.
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))  # compound read; no hardcoded default
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
   Comment out the original line and add the oidlUtils replacement below it.
 - oci:// paths work via BmcFilesystem (configured at cluster level with API key auth)
 - OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config
