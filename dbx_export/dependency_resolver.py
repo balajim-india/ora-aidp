@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
 from .dbx_client import DbxClient, DbxExportError
+from .sanitizer import rewrite_embedded_workspace_ref
 
 MAX_DEPTH_DEFAULT = 10
 
@@ -562,6 +563,21 @@ class DependencyResolver:
                 is_workspace_ref = target.startswith(
                     ("/Users/", "/Repos/", "/Shared/", "/dbfs/", "/mnt/")
                 )
+                # A relative %run in a git-backed notebook can get joined onto
+                # the parent's repo dir, producing an EMBEDDED workspace path
+                # like "Repo Dir/HelperFunctions/Users/x@y.com/nb". That isn't
+                # in the repo (404 on GitHub) — it's a workspace reference. If
+                # we find such a segment, rewrite the target to the absolute
+                # workspace path and fetch via workspace/export.
+                if not is_workspace_ref:
+                    rewritten = rewrite_embedded_workspace_ref(target)
+                    if rewritten != target:
+                        self.log(
+                            f"  [rewrite] git %run target had embedded "
+                            f"workspace path: {target} → {rewritten}"
+                        )
+                        target = rewritten
+                        is_workspace_ref = True
                 if is_workspace_ref:
                     child_git_owner = None
                     child_git_repo = None

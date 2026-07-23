@@ -30,6 +30,7 @@ Endpoints used:
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -176,7 +177,19 @@ class AidpClient:
             body = {"type": "file", "format": "base64",
                     "content": _b64.b64encode(content).decode("ascii")}
 
-        r = requests.put(url, json=body, auth=self.signer)
+        last_exc = None
+        for attempt in range(3):
+            try:
+                r = requests.put(url, json=body, auth=self.signer, timeout=600)
+                break
+            except requests.exceptions.RequestException as e:
+                last_exc = e
+                if attempt < 2:
+                    time.sleep(2 ** attempt)
+        else:
+            raise AidpApiError(
+                "upload_file", 0,
+                f"network error after 3 attempts: {type(last_exc).__name__}: {last_exc}")
         if r.status_code not in (200, 201):
             raise AidpApiError("upload_file", r.status_code, r.text)
 
@@ -188,13 +201,19 @@ class AidpClient:
         """
         url = f"{self.config.ws}/actions/downloadFileMeta"
         headers = {"Content-Type": "application/json", "path": aidp_path, "type": file_type}
-        r = requests.post(url, headers=headers, auth=self.signer, data="")
+        try:
+            r = requests.post(url, headers=headers, auth=self.signer, data="", timeout=600)
+        except requests.exceptions.RequestException as e:
+            raise AidpApiError("downloadFileMeta", 0, f"network error: {type(e).__name__}: {e}")
         if r.status_code != 200:
             raise AidpApiError("downloadFileMeta", r.status_code, r.text)
         par = r.json().get("parUrl")
         if not par:
             raise AidpApiError("downloadFileMeta", 200, "no parUrl in response")
-        r2 = requests.get(par)
+        try:
+            r2 = requests.get(par, timeout=600)
+        except requests.exceptions.RequestException as e:
+            raise AidpApiError("par_get", 0, f"network error: {type(e).__name__}: {e}")
         if r2.status_code != 200:
             raise AidpApiError("par_get", r2.status_code, r2.text[:300])
         return r2.content

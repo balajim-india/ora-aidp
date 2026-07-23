@@ -17,6 +17,28 @@ import posixpath
 import re
 from typing import Literal
 
+
+def rewrite_embedded_workspace_ref(target: str) -> str:
+    """Normalize a %run target that embeds an absolute workspace path.
+
+    A relative %run in a git-backed notebook (e.g. ``Users/x@y.com/nb``) gets
+    joined onto the parent's repo dir, yielding an EMBEDDED workspace path like
+    ``/Workspace/<repo>/HelperFunctions/Users/x@y.com/nb`` that doesn't exist in
+    the repo. If the target contains a ``/Users//Repos//Shared/`` segment past
+    position 0, rewrite it to that absolute workspace path (earliest segment
+    wins) so it resolves via the real workspace location. Otherwise return the
+    target unchanged.
+
+    Single source of truth — used by dependency_resolver (dbx_export) and
+    build_dag_from_workflow so all %run resolvers agree.
+    """
+    best = -1
+    for root in ("/Users/", "/Repos/", "/Shared/"):
+        idx = target.find(root)
+        if idx > 0 and (best == -1 or idx < best):
+            best = idx
+    return target[best:] if best > 0 else target
+
 # Buckets under <target-base>/  — every artifact lives in exactly one.
 KIND_NOTEBOOK = "notebook"
 KIND_JAR = "jar"

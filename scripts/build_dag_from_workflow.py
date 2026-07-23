@@ -41,6 +41,7 @@ sys.path.insert(0, _scripts_dir)
 # upload time, else lookups fail with false-positive "not found").
 sys.path.insert(0, os.path.dirname(_scripts_dir))
 from dbx_export.sanitizer import sanitize_path as _sanitize_path
+from dbx_export.sanitizer import rewrite_embedded_workspace_ref as _rewrite_embedded_workspace_ref
 
 # Only evict build_dag from the kernel cache — it was the one missing 'unwrap'.
 # Do NOT evict context_tools / aidp_executor / cluster_session etc.: the kernel
@@ -276,6 +277,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
         seen_children = set()
         if exists and child_runs:
             for child_path in child_runs:
+                child_path = _rewrite_embedded_workspace_ref(child_path)
                 c_norm = _normalize_ws_path(child_path)
                 c_original, c_migrated = _to_export_paths(c_norm, base_prefix)
                 if c_migrated in seen_children:
@@ -307,6 +309,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
         seen_targets = set()
         unique_runs = []
         for target in direct_runs:
+            target = _rewrite_embedded_workspace_ref(target)
             _, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
             if t_migrated not in seen_targets:
                 seen_targets.add(t_migrated)
@@ -314,6 +317,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
 
         task_deps = []
         for target in unique_runs:
+            target = _rewrite_embedded_workspace_ref(target)
             t_original, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
             if t_migrated in all_task_paths:
                 task_deps.append({"original_path": t_original, "path": t_migrated,

@@ -43,6 +43,7 @@ from aidp_compat.oci_throttle import (
 )
 from aidp_compat.bucket_shard import BucketRouter, parse_oci_uri
 from aidp_compat.taurus import ensure_taurus_arn
+from aidp_compat import budget, cost_observability
 
 # Global dbutils instance - mimics Databricks behavior
 dbutils = DBUtils()
@@ -83,4 +84,6 @@ __all__ = [
     "BucketRouter",
     "parse_oci_uri",
     "ensure_taurus_arn",
+    "budget",
+    "cost_observability",
 ]

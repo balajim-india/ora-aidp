@@ -212,6 +212,15 @@ _DROP_VALUE_SUBSTRINGS = (
     "com.databricks.",
 )
 
+# Spark conf keys that AIDP rejects unless the value is a positive integer.
+# DBX specs sometimes carry non-integer values here (e.g. "auto", ""), which
+# fail cluster creation with HTTP 400. Drop the bad value so the RECOMMENDED
+# default (or AIDP's own default) applies instead of aborting the cluster.
+_POSITIVE_INT_CONF_KEYS = {
+    "spark.sql.shuffle.partitions",
+    "spark.default.parallelism",
+}
+
 
 def _filter_spark_dict(
     d: Optional[Dict[str, Any]],
@@ -235,6 +244,14 @@ def _filter_spark_dict(
         if not is_env and any(s in kl for s in _DROP_CONF_KEY_SUBSTRINGS):
             dropped.append((k, v, "DBX/cloud-specific conf key"))
             continue
+        if not is_env and kl in _POSITIVE_INT_CONF_KEYS:
+            try:
+                valid = int(vl.strip()) > 0
+            except (ValueError, AttributeError):
+                valid = False
+            if not valid:
+                dropped.append((k, v, "non-positive-integer value for integer-only Spark property"))
+                continue
         if any(s in vl for s in _DROP_VALUE_SUBSTRINGS):
             dropped.append((k, v, "value references DBX/cloud path"))
             continue
