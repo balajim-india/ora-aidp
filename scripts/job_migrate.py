@@ -1223,6 +1223,79 @@ CRITICAL - MLFLOW:
     # TODO: MLflow — disabled for AIDP migration; re-enable after configuring AIDP MLflow tracking server
     print("AIDP: MLflow tracking skipped")
 
+CRITICAL — /tmp/ WRITE PATHS ON AIDP (PROACTIVE, ALWAYS APPLY when a cell writes to /tmp/):
+
+Reason: AIDP notebook contexts run under per-session UIDs (uid=lcu-<random>).
+/tmp/ IS writable, but a file created by uid A CANNOT be overwritten by uid B —
+cross-UID PermissionError [Errno 13]. The tool's inline pass runs as uid A;
+runtime invocation via oidlUtils.notebook.run() (e.g. from a parent notebook's
+ThreadPoolExecutor) runs as uid B; A's files block B's writes. Every notebook.run
+gets a NEW uid.
+
+WHY PROACTIVE: notebook.run children run OUTSIDE the tool's execute+verify+fix
+loop — a runtime PermissionError inside a threaded notebook.run can only be
+observed by the parent as `NotebookExecutionException`. The fix must therefore
+be baked into the child during migration, not applied reactively.
+
+RULE (apply whenever any cell writes to a /tmp/... filesystem path — plt.savefig,
+open(...,'w'/'wb'/'a'), joblib.dump, pickle.dump, df.to_csv, pd.DataFrame.to_*,
+tempfile.NamedTemporaryFile(dir='/tmp'), shutil.copy(..., '/tmp/...'), etc.):
+
+Step 1 — inject setup ONCE at the notebook top (before the first /tmp/ write).
+Place it as its own new cell OR prepend to the first offending cell:
+    import os, uuid
+    _AIDP_TMP_DIR = os.environ.setdefault(
+        'AIDP_NB_TMP', f'/tmp/aidp_{{uuid.uuid4().hex[:8]}}'
+    )
+    os.makedirs(_AIDP_TMP_DIR, exist_ok=True)
+    os.environ.setdefault('TMPDIR', _AIDP_TMP_DIR)   # for tempfile.*
+
+Step 2 — rewrite string-literals whose value STARTS with '/tmp/' or is bare '/tmp':
+    '/tmp/foo.png'               → os.path.join(_AIDP_TMP_DIR, 'foo.png')
+    f'/tmp/foo_{X}.png'          → os.path.join(_AIDP_TMP_DIR, f'foo_{X}.png')
+    "/tmp/sub/dir/foo.pkl"       → os.path.join(_AIDP_TMP_DIR, 'sub/dir/foo.pkl')
+    '/tmp' or '/tmp/' (bare)     → _AIDP_TMP_DIR
+    tempfile.mkdtemp(dir='/tmp') → tempfile.mkdtemp(dir=_AIDP_TMP_DIR)
+
+KEEP the filename portion (after '/tmp/') unchanged — filenames often encode
+meaningful info (experiment name, model group) that downstream code expects.
+
+READ RULE (context-aware — do NOT rewrite blindly):
+
+A /tmp/foo READ (Image.open, pd.read_csv, joblib.load, open('...', 'r'/'rb'),
+np.load, torch.load, etc.) should be rewritten to _AIDP_TMP_DIR ONLY IF the
+SAME notebook also WRITES /tmp/foo (in this cell or an earlier cell of the
+same notebook). Check via scanning prior cells or the current cell for a
+matching write (plt.savefig, joblib.dump, .to_csv, open('...', 'w'/'wb'/'a'),
+np.save, torch.save, etc.) targeting the same /tmp/ path.
+
+- SAME-notebook write exists → rewrite the read to use _AIDP_TMP_DIR
+  (consistent with the write; both resolve to the same session's temp folder).
+- NO matching write in this notebook → LEAVE THE READ AS RAW /tmp/foo.
+  Reason: the file was written by ANOTHER notebook / task / process, and
+  /tmp/ files on AIDP get mode 0664 (rw-rw-r--) — cross-UID READS work via
+  POSIX others-read permission. Rewriting to _AIDP_TMP_DIR would look for the
+  file in THIS session's private folder where it does not exist. Add an
+  Oracle-modification comment noting: "cross-notebook read, keeping raw /tmp/".
+
+Cross-notebook file-passing summary:
+- WRITES: always rewrite (avoids cross-UID PermissionError on future writes)
+- READS: rewrite only when same-notebook write exists; otherwise keep raw
+
+If you cannot determine whether a matching write exists in the same notebook
+(e.g. dynamic/computed filename, external caller writes to it), keep the read
+raw and surface via make_note that a manual review is warranted.
+
+DO NOT rewrite:
+- URL-like literals CONTAINING '/tmp/' (http://.../tmp/, s3://.../tmp/, dbfs:/tmp/).
+  Only match when '/tmp' or '/tmp/' is at the START of a filesystem-path string.
+- '/tmp' occurrences in code comments or docstrings.
+- /Volumes/, /aidp/, or other FUSE mounts — those have separate semantics.
+- Shell command strings passed to subprocess where env inheritance may not apply.
+
+Do NOT wrap the PermissionError in a bare try/except — silent failure hides the
+missing artifact and breaks downstream cells. Apply the rewrite instead.
+
 # --- FUSE WORKAROUNDS (DISABLED 2026-04-11: AIDP FUSE issues resolved) ---
 # Uncomment these sections if FUSE consistency issues resurface on AIDP.
 #
@@ -1261,12 +1334,6 @@ CRITICAL - MLFLOW:
 # h5py: use /tmp/ path, close file, then shutil.copy2() to /Volumes/
 # sqlite3: connect to /tmp/db.sqlite; copy to /Volumes/ after conn.close()
 # xgboost/lightgbm/catboost: add time.sleep(3) before model load
-#
-# /tmp/ path writes: KEEP AS-IS during migration. Do NOT proactively rewrite
-# working `/tmp/<fixed_filename>` writes — most work fine. Only the fix-loop
-# (FIX_PROMPT) has authority to rewrite `/tmp/` targets, and only after a
-# concrete PermissionError on that specific path. See FIX_PROMPT's "/tmp/
-# PermissionError HANDLING" section for the fix-side rules.
 # --- END FUSE WORKAROUNDS ---
 
 CRITICAL - SCALA AND SQL MAGIC CELLS (%scala, %sql):
@@ -3441,6 +3508,22 @@ _DATABRICKS_MARKERS = (
 )
 
 
+# Regex-based proactive-migration triggers. Substring markers above are fast but
+# cannot express context ("only at start of a string literal"). Regexes here handle
+# patterns where mere substring presence would over-match (e.g. `/tmp/` inside a URL).
+# Each pattern here CAUSES the cell to be sent to Opus for migration under
+# CELL_MIGRATE_PROMPT — same as any Databricks marker.
+_PROACTIVE_MIGRATION_REGEXES = (
+    # /tmp/ filesystem-path LITERAL (writes and reads both need _AIDP_TMP_DIR rewrite
+    # per the "/tmp/ WRITE PATHS ON AIDP" rule in CELL_MIGRATE_PROMPT).
+    # Matches:  '/tmp/...  "/tmp/...  '/tmp'  "/tmp"  f'/tmp/...  f"/tmp/..."
+    # Does NOT match: URLs like 'http://x/tmp/', comments (already stripped),
+    # or mid-string /tmp/. Anchored on quote char immediately followed by /tmp
+    # then a path-sep or closing-quote.
+    re.compile(r"""['"]/tmp[/'"]"""),
+)
+
+
 def _has_databricks_markers(source: str) -> bool:
     """Quick check: does the active source contain any pattern that indicates
     an explicit AIDP migration is required? Used to gate the first-try-as-is
@@ -3448,8 +3531,13 @@ def _has_databricks_markers(source: str) -> bool:
     without an upfront Opus call. Comments are stripped first."""
     if not source:
         return False
-    active = _active_lines(source).lower()
-    return any(m in active for m in _DATABRICKS_MARKERS)
+    active = _active_lines(source)
+    if any(m in active.lower() for m in _DATABRICKS_MARKERS):
+        return True
+    # Regex-based triggers (case-preserving; regex handles case itself if needed).
+    if any(rx.search(active) for rx in _PROACTIVE_MIGRATION_REGEXES):
+        return True
+    return False
 
 
 def _detect_table_to_path_regression(original: str, migrated: str) -> str:
@@ -6614,6 +6702,18 @@ else:
         # If yes, all subsequent cells are unreachable — copy them as-is, skip analysis/migration/execution.
         _seen_unconditional_exit = False
 
+        # Capture the cluster session's state-loss counter at task start.
+        # If it increases during this task, the kernel state (globals, imports,
+        # DataFrames) was destroyed mid-task and the migrated output for cells
+        # after the loss point should not be trusted. We annotate the task
+        # report at the end so the user can rerun the affected task manually.
+        _task_start_state_loss_count = 0
+        try:
+            from cluster_session import cluster as _cluster_singleton
+            _task_start_state_loss_count = _cluster_singleton._state_loss_count
+        except Exception:
+            pass
+
         for i, cell in enumerate(cells):
             cell_type = cell.get("cell_type", "unknown")
             source = "".join(cell.get("source", []))
@@ -8279,6 +8379,36 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                 break
 
         cells_skipped = skip_markdown + skip_raw + skip_empty
+
+        # ── Mid-task state-loss detection ──
+        # If the cluster session was destroyed and recreated (fresh session)
+        # during this task's cell loop, all in-memory state (globals, imports,
+        # DataFrames) was lost. Cells that failed after the loss may have been
+        # "fixed" by Opus around missing globals — those migrations should not
+        # be trusted. Annotate the task's migration_notes so the user sees a
+        # clear warning in the migration_report.md and can rerun this task
+        # manually. Passive annotation only — no control-flow change.
+        _state_loss_delta = 0
+        try:
+            from cluster_session import cluster as _cluster_singleton
+            _state_loss_delta = (_cluster_singleton._state_loss_count
+                                 - _task_start_state_loss_count)
+        except Exception:
+            pass
+        _state_loss_warning = False
+        if _state_loss_delta > 0:
+            _state_loss_warning = True
+            _warn = (
+                f"WARNING [STATE_LOST]: cluster session was recreated {_state_loss_delta} "
+                f"time(s) during this task's execution. Kernel state (globals, "
+                f"imports, DataFrames) was destroyed mid-run. Any cell that "
+                f"failed after the loss and was 'fixed' by Opus may have workaround "
+                f"code around missing globals. RERUN THIS TASK manually with "
+                f"`--start-task {task_key}` to get a clean migration."
+            )
+            log.log(_warn)
+            migration_notes.append(_warn)
+
         # Task outcome — precedence: FAIL > PARTIAL > PARTIAL_DATA_UNAVAILABLE
         # > PASS_DATA_SUBSTITUTED > PASS. The new data-flow outcomes are
         # distinct from the existing PASS/PARTIAL/FAIL so downstream tooling
@@ -8294,6 +8424,10 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             overall = "PASS_DATA_SUBSTITUTED"
         else:
             overall = "PASS"
+
+        # State-loss demotes PASS-family outcomes to PARTIAL — user must rerun.
+        if _state_loss_warning and overall in ("PASS", "PASS_DATA_SUBSTITUTED"):
+            overall = "PARTIAL_STATE_LOST"
 
         # Cell count validation: migrated notebook should have >= original cells
         if len(migrated_cells) < total_cells:

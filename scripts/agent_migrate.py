@@ -579,33 +579,104 @@ DATA_UNAVAIL / MIGRATED_NOT_VALIDATED. That preserves migration honesty.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-/tmp/ PermissionError HANDLING (applies when a cell fails with `PermissionError: [Errno 13]`
-on a `/tmp/<filename>` write — e.g. `plt.savefig('/tmp/plot.png')`, `open('/tmp/x', 'w')`,
-`joblib.dump(obj, '/tmp/model.pkl')`):
-The root cause is usually that the fixed `/tmp/<filename>` already exists from a previous
-kernel session (or a different user) and this session doesn't own it. The correct fix
-depends on whether other cells reference the same path:
+/tmp/ WRITE PATHS ON AIDP — PROACTIVE PER-RUN UNIQUE FOLDER (also handles
+`PermissionError: [Errno 13]` on a `/tmp/<filename>` write):
 
-  Case A — INTERNAL /tmp path (no other cell reads it back at the same literal path):
-    Rewrite the write to use a unique per-run subfolder under /tmp/:
-        import os, uuid
-        _RUN_DIR = f"/tmp/aidp_run_{uuid.uuid4().hex[:8]}"
-        os.makedirs(_RUN_DIR, exist_ok=True)
-        # was: plt.savefig("/tmp/plot.png")
-        plt.savefig(f"{_RUN_DIR}/plot.png")   # Oracle tool modification: unique /tmp subfolder to avoid PermissionError on shared /tmp
+Root cause: AIDP notebook contexts run under per-session UIDs. `/tmp/` IS writable,
+but a file created by uid A CANNOT be overwritten by uid B — cross-UID
+PermissionError. Every oidlUtils.notebook.run() call gets a NEW uid (empirically:
+2002, 2005, 2006 across three runs). The migration tool's own inline session and
+the production runtime via notebook.run each run under different uids.
 
-  Case B — SHARED /tmp path (a downstream cell reads/uses the same path):
-    You MUST propagate the new path to ALL downstream references — otherwise the read
-    side crashes with FileNotFoundError. Use a module-level variable so the path is
-    defined once and reused everywhere:
-        _OUTPUT_DIR = f"/tmp/aidp_run_{uuid.uuid4().hex[:8]}"
-        os.makedirs(_OUTPUT_DIR, exist_ok=True)
-        # …then use _OUTPUT_DIR in EVERY /tmp/... reference across the notebook…
+Rule: whenever a cell writes to any /tmp/... filesystem path, PROACTIVELY (do NOT
+wait for a PermissionError) rewrite the DIRECTORY prefix to a per-run unique
+subdirectory. KEEP the filename portion unchanged so meaning-carrying suffixes
+(e.g. `_MG87` model group in the filename) are preserved.
 
-Do NOT wrap the PermissionError in a bare try/except that swallows it — silently produces
-no file and downstream code fails on the missing artifact. Do NOT switch to /Volumes/ or
-/aidp/ paths as a guess — those are FUSE mounts with their own semantics; only rewrite to
-a different mount if the original was already targeting that mount.
+Inject once at the top of the notebook (own cell, before any /tmp/ write):
+    import os, uuid
+    _AIDP_TMP_DIR = os.environ.setdefault(
+        'AIDP_NB_TMP', f'/tmp/aidp_{uuid.uuid4().hex[:8]}'
+    )
+    os.makedirs(_AIDP_TMP_DIR, exist_ok=True)
+    os.environ.setdefault('TMPDIR', _AIDP_TMP_DIR)   # for tempfile.*
+
+Rewrites in each cell (string-literals only, /tmp/ at literal START):
+    '/tmp/foo.png'                → os.path.join(_AIDP_TMP_DIR, 'foo.png')
+    f'/tmp/foo_{X}.png'           → os.path.join(_AIDP_TMP_DIR, f'foo_{X}.png')
+    "/tmp/sub/dir/foo.pkl"        → os.path.join(_AIDP_TMP_DIR, 'sub/dir/foo.pkl')
+    '/tmp' or '/tmp/' (bare)      → _AIDP_TMP_DIR
+    tempfile.mkdtemp(dir='/tmp')  → tempfile.mkdtemp(dir=_AIDP_TMP_DIR)
+
+READS — context-aware (do NOT rewrite blindly):
+
+Rewrite a /tmp/foo READ (Image.open, pd.read_csv, joblib.load, open(...,'r'/'rb'),
+np.load, torch.load, etc.) to use _AIDP_TMP_DIR ONLY IF the SAME notebook also
+WRITES /tmp/foo (in this cell or an earlier cell). Otherwise, KEEP THE READ AS
+RAW /tmp/foo — files created by other notebooks/tasks are cross-UID readable
+via POSIX others-read (mode 0664), so raw /tmp/foo still works for reads.
+
+RECOVERY FROM FileNotFoundError ON A /tmp/ READ (applies when a rewritten
+_AIDP_TMP_DIR/foo read fails):
+Step 1 — verify via run_on_cluster whether the file exists at raw /tmp/foo:
+    import os
+    print('raw exists:', os.path.exists('/tmp/foo'))
+    print('_AIDP_TMP_DIR exists:', os.path.exists(os.path.join(_AIDP_TMP_DIR, 'foo')))
+Step 2 — decide based on the check:
+- Raw exists → file was written by another notebook/task. REVERT this read to
+  raw /tmp/foo (drop the _AIDP_TMP_DIR rewrite for this read), add comment
+  "# Oracle tool modification: cross-notebook read, keeping raw /tmp/".
+- Neither exists → data genuinely unavailable at migration time. make_note +
+  let the outer flow mark DATA_UNAVAIL. Do NOT fabricate a fallback path.
+
+Cross-notebook file-passing summary:
+- WRITES: always rewrite (avoids cross-UID PermissionError on future writes)
+- READS: rewrite only when same-notebook write exists; otherwise keep raw
+- Never fabricate mock data on a missing /tmp/ read.
+
+DO NOT rewrite:
+- URL-like literals containing '/tmp/' (http://.../tmp/, s3://.../tmp/, dbfs:/tmp/).
+  Only match when '/tmp' or '/tmp/' is at the START of a filesystem-path literal.
+- '/tmp' in comments or docstrings.
+- Shell command strings passed to subprocess where env inheritance is uncertain.
+- /Volumes/ or /aidp/ paths — those are FUSE mounts with their own semantics.
+
+Do NOT wrap the PermissionError in a bare try/except that swallows it — silently
+produces no file and downstream code fails on the missing artifact.
+
+
+THREADED notebook.run DISPATCH FAILURES (applies when the failing cell contains
+ThreadPoolExecutor / concurrent.futures / multiprocessing / worker-thread pattern
+dispatching oidlUtils.notebook.run calls, and the failures come from INSIDE those
+child notebook runs — e.g. NotebookExecutionException, or the cell's own
+_failures list has entries):
+
+Children were already migrated + validated individually during the tool's inline
+pass — they PASSED cell-by-cell in the tool's session. If they now fail in the
+parallel/threaded dispatch, the cause is one of:
+- AIDP concurrent notebook.run limitation (shared Spark JobArtifactSet mutation
+  across worker threads → engineering-side issue, NOT a client-side code fix)
+- Transient AIDP resource contention (rate limits, cluster load, WS backpressure)
+- Real data unavailable for a specific experiment_name / cohort entry
+
+DO NOT waste tool rounds trying to root-cause each child failure — you cannot
+observe or modify the child's execution context from the parent cell. DO NOT try
+to fix by mutating the cell's business logic. Specifically FORBIDDEN:
+- Reducing MAX_PARALLELISM (customer's chosen throughput; changing it is a
+  banned hardcoded workaround)
+- Adding retry loops around oidlUtils.notebook.run
+- Wrapping in bare try/except that swallows the failure
+- Changing work_items, cohort iteration, paths, or experiment_name semantics
+- Serializing an intended-parallel dispatch to sidestep the concurrency race
+
+Correct action (fast path — a single tool round):
+1. make_note explaining: "Threaded notebook.run dispatch — children validated
+   individually in inline pass; parallel failures are AIDP-side concurrency or
+   data-availability issues not fixable in migrated code. Marking for user
+   review."
+2. submit_code with the SAME code UNCHANGED (no MAX_PARALLELISM change, no
+   retry wrapper, no fallback).
+3. Outer flow will mark this cell PARTIAL / MIGRATED_NOT_VALIDATED — expected.
 
 
 EMPTY-DATAFRAME GUARD (applies when the failing cell operates on an empty pandas or Spark DataFrame):

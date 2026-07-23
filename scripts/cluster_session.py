@@ -132,6 +132,12 @@ class ClusterSession:
         self._last_recycle = 0
         self._lock_acquired_at: float = 0   # timestamp when execute() acquired the lock (0 = free)
         self._kwargs: dict = {}              # saved kwargs for fresh session creation
+        # Counter incremented every time _do_fresh_session runs — i.e. every time
+        # kernel state is destroyed and a brand-new session is created. Task
+        # processors capture this counter at task start and check at task end;
+        # a delta > 0 means state was lost mid-task and the migrated output for
+        # this task should not be trusted (rerun the task manually).
+        self._state_loss_count = 0
         self._initialized = True
 
     def register_bootstrap(self, code: str):
@@ -473,13 +479,51 @@ with builtins.open('{remote_path}', 'r') as f:
                 await self._do_fresh_session("WS reconnect failed after 6 attempts")
                 return
 
-            # Step 2: Verify kernel is free to execute — not just WS-alive.
+            # Step 2: Wait for the kernel to drain any pre-drop in-flight cell.
+            #
+            # After WS reconnect to the SAME kernel_id, a legitimately busy cell
+            # (Spark shuffle, long compute) may still be running in-kernel; its
+            # iopub messages replay/stream on the new WS. Submitting a verification
+            # cell now queues it behind the busy work and hits false-positive
+            # timeout — the OLD code did exactly that and killed sessions with
+            # valid globals (v12h scenario).
+            #
+            # Detect drain via _last_recv_time: if no WS message arrives for
+            # QUIET_WINDOW seconds, the kernel is quiet. Wait up to TOTAL_WAIT
+            # for this (covers legitimate long cells finishing after reconnect).
+            #
+            # Pre-drop cell's outcome is not observed here — _execute_locked
+            # already returned WS-dead to the caller, whose fix loop will retry.
+            # Cells with append/write side effects may thus be re-executed;
+            # acceptable in current usage, follow-up if it bites.
+            print(f"[cluster] Waiting for kernel to drain any pre-drop cell...")
+            QUIET_WINDOW = 10        # seconds of no WS traffic ⇒ drained
+            TOTAL_WAIT = 1800        # 30 min patience
+            POLL_INTERVAL = 5
+            wait_start = time.time()
+            drained = False
+            while (time.time() - wait_start) < TOTAL_WAIT:
+                since_last_recv = time.time() - self._session._last_recv_time
+                if since_last_recv >= QUIET_WINDOW:
+                    print(f"[cluster] Kernel drained (quiet {since_last_recv:.0f}s, "
+                          f"total wait {time.time() - wait_start:.0f}s).")
+                    drained = True
+                    break
+                await asyncio.sleep(POLL_INTERVAL)
+            if not drained:
+                print(f"[cluster] Kernel still producing after {TOTAL_WAIT}s — "
+                      f"proceeding with verification anyway.")
+
+            # Step 3: Verify kernel is free to execute — not just WS-alive.
             # A kernel responds to kernel_info_request (WS-level) even while busy
             # executing a previous request, so reconnect_ws() can "succeed" while
             # the kernel is actually hung. Run a real execute to confirm it's free.
+            # Timeouts raised from 20s/15s to 120s/60s — the drain-wait above should
+            # have made this fast, but give headroom for a Spark job still winding
+            # down after the drain window closes.
             print(f"[cluster] Verifying kernel can execute...")
             test = await self._session._execute_locked(
-                "print('alive')", timeout=20, first_byte_timeout=15)
+                "print('alive')", timeout=120, first_byte_timeout=60)
             if test.get("status") == "ok":
                 print(f"[cluster] Kernel execution verified.")
                 return
@@ -497,9 +541,13 @@ with builtins.open('{remote_path}', 'r') as f:
 
         IMPORTANT: Caller must hold self._lock.
         All kernel state (variables, imports, DataFrames) is lost.
+        Increments _state_loss_count so the task processor can detect that
+        a mid-task state loss happened and annotate the task report accordingly.
         """
+        self._state_loss_count += 1
         old_sid = self._session.session_id if self._session else "none"
-        print(f"[cluster] Fresh session (reason: {reason}, deleting {old_sid})...")
+        print(f"[cluster] Fresh session (reason: {reason}, deleting {old_sid}) "
+              f"[state_loss_count={self._state_loss_count}]...")
         try:
             await self._session.close()
         except Exception as e:
