@@ -1642,11 +1642,6 @@ NAVI FIELD-LEARNED RULES (recurring issues seen migrating Navi jobs — apply on
   Databricks convenience that does not exist on AIDP. ONLY rewrite when `read_table` is called as a bare
   function AND is NOT defined locally or in a %run dependency (check with get_cell_history / read_notebook_source).
   If it is a project-defined method (e.g. SaveTableUtils.read_table), leave it — its body is migrated separately.
-- createOrReplaceTempView("v") when the view is queried in a DIFFERENT cell:
-  On AIDP the Spark-SQL and Python contexts can span separate sessions, so a plain temp view registered in one
-  cell is invisible to a later cell. Use createOrReplaceGlobalTempView("v") AND update every later reference to
-  the GLOBAL namespace: spark.sql("... FROM v") -> spark.sql("... FROM global_temp.v"). If the view is created
-  and consumed within the SAME cell, leave it as createOrReplaceTempView.
 - Glob/wildcard in a read path (e.g. .load("oci://b@ns/x/dt=*/*.parquet")): AIDP's reader does not expand
   path wildcards. Point the reader at the parent directory (drop the wildcard segments:
   "oci://b@ns/x/") and KEEP any existing .dropDuplicates(...) / .filter(...) that narrowed the data. Do not add
@@ -6468,7 +6463,17 @@ async def process_notebook(
         with open(local_nb, 'wb') as f:
             f.write(content)
 
-        nb, original_outputs, readable = parse_notebook(local_nb)
+        # A %run/notebook.run target can resolve to a NON-notebook file (e.g. an
+        # OCI/INI config, a plain .py/.scala script exported without JSON). Parsing
+        # it as a notebook raises JSONDecodeError; don't let that abort the whole
+        # job — skip this dep cleanly so the caller (ensure_migrated) records it as
+        # not-migrated and continues on to the real task notebook.
+        try:
+            nb, original_outputs, readable = parse_notebook(local_nb)
+        except (json.JSONDecodeError, ValueError) as _pe:
+            _head = content[:40] if isinstance(content, (bytes, bytearray)) else str(content)[:40]
+            log.log(f"SKIPPED: not a valid notebook ({_pe}); first bytes={_head!r} — treating as non-notebook dependency")
+            return {"path": notebook_path, "task": task_key, "status": "NON_NOTEBOOK_SKIPPED"}
         cells = nb.get("cells", [])
         total_cells = len(cells)
         code_cells = sum(1 for c in cells if c.get("cell_type") == "code" and "".join(c.get("source", [])).strip())

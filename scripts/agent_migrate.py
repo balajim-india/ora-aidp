@@ -1255,10 +1255,6 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - ImportError: cannot import name 'AdamW' from 'transformers':
   transformers dropped the top-level AdamW. Fix immediately — replace "from transformers import AdamW" with
   "from torch.optim import AdamW" (keep any other symbols on the original import line).
-- AnalysisException: Table or view not found for a name that an earlier cell registered via
-  createOrReplaceTempView: on AIDP the SQL/Python contexts can be separate sessions. Rewind (fixup_cell) to the
-  registration cell, change it to createOrReplaceGlobalTempView, and prefix every reference with global_temp.
-  (e.g. FROM v -> FROM global_temp.v).
 - TypeError in pytorch-lifestream `to_pandas_record` (or ptls collate/feature-dict errors):
   DBX<->AIDP ptls version skew. Do NOT monkey-patch the library. make_note recommending the cluster pin
   pytorch-lifestream==0.6.0, then proceed.

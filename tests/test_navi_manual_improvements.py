@@ -157,17 +157,18 @@ class TestPromptRulesPresent:
     def test_cell_migrate_prompt_has_navi_rules(self, jm):
         p = jm.CELL_MIGRATE_PROMPT
         assert "NAVI FIELD-LEARNED RULES" in p
-        assert "createOrReplaceGlobalTempView" in p
-        assert "global_temp." in p
         assert "read_table" in p
         assert "NEVER add a new cell" in p
+        # createOrReplaceTempView->GlobalTempView rule was REMOVED: the current AIDP
+        # runtime shares one SparkSession across cells (verified 2026-07-24, count=5
+        # read from a later cell), so plain temp views persist — no conversion needed.
+        assert "createOrReplaceGlobalTempView" not in p
 
     def test_fix_prompt_has_runtime_rules(self):
         import agent_migrate
         p = agent_migrate.FIX_PROMPT
         assert "cannot import name 'AdamW'" in p
         assert "pytorch-lifestream==0.6.0" in p
-        assert "global_temp." in p
 
     def test_fix_prompt_forbids_adding_cells(self):
         import agent_migrate
