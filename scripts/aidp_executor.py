@@ -869,7 +869,28 @@ class AIDPSession:
                         print(f"[WS] first_byte_timeout msg_id={msg_id[:8]} elapsed={elapsed:.1f}s")
                         self._pending.pop(msg_id, None)
                         self._outputs.pop(msg_id, None)
-                        self._ws_alive = False
+                        # ─── 2026-07-24: DO NOT set self._ws_alive = False here ───
+                        # Previously this set _ws_alive = False. That's a FALSE POSITIVE:
+                        # first_byte_timeout only proves the kernel didn't respond to THIS
+                        # message in time (kernel busy or stuck), not that the WS transport
+                        # is dead. The listener thread (mark_dead in _listen_sync) is the
+                        # only source of truth for _ws_alive — it sets False on CLOSE frames
+                        # and socket errors, which are the real transport-death signals.
+                        #
+                        # Concrete failure the old flip caused (Sigmoid v3/v4 migration):
+                        #   1. Long-running cell producing output (iopub messages arriving)
+                        #   2. Health ping fires in parallel, first_byte_timeouts at 25s
+                        #      because kernel is busy — old code flipped _ws_alive = False
+                        #   3. cluster_session.py Fix #7's iopub-fresh smart-skip short-
+                        #      circuits on the False _ws_alive → triggers recycle
+                        #   4. Verify cell also can't get through → fresh session → state loss
+                        #
+                        # TO REVERT if this change causes NEW issues: re-add
+                        #     self._ws_alive = False
+                        # here. Symptoms that would justify revert: pool/health-ping
+                        # timeouts followed by subsequent execute() calls that hang forever
+                        # instead of failing fast (the old flip caused fast-fail via
+                        # aidp_executor.py:733 pre-check).
                         return {"status": "error", "outputs": [{"type": "error",
                                  "ename": "FirstByteTimeout",
                                  "evalue": f"No output received within {first_byte_timeout}s - connection likely dead"}]}

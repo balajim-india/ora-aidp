@@ -3442,6 +3442,22 @@ def _active_lines(src: str) -> str:
     """Strip `#`-prefixed comment lines so the detector only sees executable code.
     Triple-quoted strings are rare in cell-migration context; tolerable false
     positives are preferable to complex tokenizer logic for a soft warning.
+
+    USE THIS FOR ALL SUBSTRING-BASED CELL CLASSIFIERS. A common bug pattern
+    is `any(marker in source.lower() for marker in MARKERS)` — this false-
+    positives on comments (e.g. a comment mentioning "slack" or an error
+    class name flips a routing decision). Always run the source through
+    `_active_lines()` first when the classifier decides a cell's FATE
+    (preserve as raw, replace with pass, skip Opus, etc.).
+
+    Known call sites (all correct):
+      - _has_write_op (line ~1819)
+      - _has_databricks_markers (line ~3529)
+      - Job-trigger quick-bail (line ~4566)
+      - _CORRUPTION_MARKERS detector for child cells (line ~5840)
+      - Slack/notification classifier (line ~6842)
+
+    Any new classifier should follow the same pattern.
     """
     return "\n".join(
         ln for ln in (src or "").splitlines()
@@ -4562,8 +4578,11 @@ def _normalize_job_triggers(source: str) -> tuple:
     """
     if not source.strip():
         return source, False
-    # Quick-bail: skip cells that don't reference any of the trigger functions
-    if not any(fn in source for fn in ("job_call", "job_calling", "call_job_internal")):
+    # Quick-bail: skip cells that don't reference any of the trigger functions.
+    # Match against ACTIVE code only (comments stripped) so a comment mentioning
+    # e.g. `# TODO: replace call_job_internal` doesn't force the expensive rewrite path.
+    _active_bail = _active_lines(source)
+    if not any(fn in _active_bail for fn in ("job_call", "job_calling", "call_job_internal")):
         return source, False
 
     changed = False
@@ -5837,7 +5856,13 @@ except Exception as e:
 
         # Detect corrupted cells (error traceback injected as cell source from a prior bad run).
         # Auto-fix to `pass` immediately — saves 9+ Opus rounds per cell.
-        if any(m in stripped for m in _CORRUPTION_MARKERS):
+        # IMPORTANT: match ACTIVE code only (comments stripped). A legitimate
+        # comment mentioning e.g. "java.lang.RuntimeException" (a docstring
+        # explaining what a catch-block handles) must NOT trigger cell
+        # replacement — this classifier is DATA-DESTRUCTIVE (replaces the
+        # entire cell with the literal `pass`), so false positives destroy code.
+        _active_child = _active_lines(child_source)
+        if any(m in _active_child for m in _CORRUPTION_MARKERS):
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: CORRUPTION DETECTED — replacing with pass")
             child_cells[ci] = "pass"
             child_source = "pass"
@@ -6832,15 +6857,25 @@ else:
                 # `WebClient(...)`, `from slack_sdk import ...`, etc.
                 "chat_postmessage", "slack_sdk", "webhookclient", "slackclient",
             ]
-            source_lower = stripped_source.lower()
-            _is_notification = any(m in source_lower for m in _slack_markers)
+            # Match markers against ACTIVE code only (comments stripped). Otherwise a
+            # comment like `# downstream slack send will skip this key` in a regular
+            # Python function would false-positive as Slack/notification and preserve
+            # the entire cell as raw — the function definition never executes,
+            # downstream cells hit NameError, and Opus's fix loop inlines the def as
+            # a workaround (Sigmoid combined_view cell 11: `def combine_images` was
+            # misclassified because of a "slack" mention in a code comment).
+            _active_source = _active_lines(source)
+            _active_source_lower = _active_source.lower()
+            _is_notification = any(m in _active_source_lower for m in _slack_markers)
             # Slack ID syntax heuristic: channel IDs (C[A-Z0-9]{8,} passed as
             # channel=) or user mentions (@U[A-Z0-9]{8,}) are extremely
             # Slack-specific. Catches cells that import Slack via aliased names
             # we wouldn't otherwise match. Case-sensitive (Slack IDs are upper).
+            # Also using active-source (no comments) here so a comment mentioning
+            # e.g. a channel ID string doesn't false-positive.
             if not _is_notification and re.search(
                     r"channel\s*=\s*['\"]C[A-Z0-9]{8,}|@U[A-Z0-9]{8,}",
-                    stripped_source):
+                    _active_source):
                 _is_notification = True
             if _is_notification:
                 raw_cell = copy.deepcopy(cell)
@@ -7099,9 +7134,12 @@ else:
 
             # ── Check if this is a %run or dbutils/oidlUtils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
-            # Check uncommented lines only — commented-out notebook.run() is dead code
-            _active_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
-            _active_src = "\n".join(_active_lines)
+            # Check uncommented lines only — commented-out notebook.run() is dead code.
+            # NOTE: local var renamed from `_active_lines` (which shadowed the module-level
+            # `_active_lines()` helper and caused UnboundLocalError in earlier Slack-classifier
+            # call at line ~6842 in the same function). Use `_active_code_lines` locally.
+            _active_code_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
+            _active_src = "\n".join(_active_code_lines)
             is_nb_run_cell = "dbutils.notebook.run(" in _active_src or "oidlUtils.notebook.run(" in _active_src or "notebook.run(" in _active_src
 
             if is_run_cell:
@@ -9601,7 +9639,7 @@ else:
             return dep_path, dep_normalized, await ensure_migrated(
                 dep_path, session, depth + 1, job_name)
 
-    if len(unique_sub_deps) > 3:  # Parallel safe: callers use singleton, not session refs
+    if len(unique_sub_deps) > 1:  # Parallel safe: callers use singleton, not session refs. Threshold >1 so any multi-dep notebook parallelizes.
         # Parallel: first batch-check which deps already exist (one cluster call),
         # then run Opus migrations in parallel for the ones that need it.
         tprint(f"{indent}[dep] Batch-checking {len(unique_sub_deps)} sub-deps...")
@@ -9649,20 +9687,39 @@ else:
                 needs_migration.append((dp, None))
 
         skipped = len(unique_sub_deps) - len(needs_migration)
-        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration (serial)...")
+        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration "
+               f"(parallel, sem={ensure_migrated._semaphore._value})...")
 
-        for dp, dpar in needs_migration:
+        # Run Opus dep-migrations concurrently, bounded by the module-level
+        # semaphore (5) inside _migrate_one_dep. Each dep is idempotent
+        # (writes to a unique output path); shared-state writes are keyed
+        # by unique normalized path so no race on _migration_cache /
+        # dep_path_map. Exceptions per dep are caught locally so one flaky
+        # dep does not cancel siblings (asyncio.gather without
+        # return_exceptions=True would otherwise propagate the first
+        # exception and cancel the rest).
+        async def _run_one_dep(dp, dpar):
             try:
-                dep_path, dep_normalized, migrated_dep = await _migrate_one_dep(dp, dpar)
-                if migrated_dep:
-                    dep_path_map[dep_path] = migrated_dep
-                    dep_path_map[dep_normalized] = migrated_dep
-                    if dep_path.endswith(".ipynb"):
-                        dep_path_map[dep_path[:-6]] = migrated_dep
-                    if not dep_path.startswith("/Workspace/"):
-                        dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+                return await _migrate_one_dep(dp, dpar)
             except Exception as e:
-                tprint(f"{indent}[dep] Dep migration failed: {e}")
+                tprint(f"{indent}[dep] Dep migration failed for {dp}: {e}")
+                return None
+
+        results = await asyncio.gather(
+            *[_run_one_dep(dp, dpar) for dp, dpar in needs_migration]
+        )
+
+        for _r in results:
+            if _r is None:
+                continue
+            dep_path, dep_normalized, migrated_dep = _r
+            if migrated_dep:
+                dep_path_map[dep_path] = migrated_dep
+                dep_path_map[dep_normalized] = migrated_dep
+                if dep_path.endswith(".ipynb"):
+                    dep_path_map[dep_path[:-6]] = migrated_dep
+                if not dep_path.startswith("/Workspace/"):
+                    dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
     else:
         # Serial for deeper levels or single deps
         for dep_path, dep_params in unique_sub_deps:
@@ -10330,9 +10387,10 @@ else:
     job_report += f"- Tasks: {len(job['tasks'])}\n"
     job_report += f"- Parameters: {json.dumps(parameters)}\n\n"
     job_report += "## Task Results\n\n"
-    job_report += "| Task | Status | OK | Failed | Fixed |\n|------|--------|-----|--------|-------|\n"
+    job_report += "| Task | Status | OK | Failed | Fixed | Tokens |\n|------|--------|-----|--------|-------|--------|\n"
 
     failed_notes = []  # collect error notes for summary
+    _job_total_tokens = 0
     for task in job["tasks"]:
         tk = task["task_key"]
         r = task_results.get(tk, {})
@@ -10340,11 +10398,18 @@ else:
         ok = r.get("ok", "-")
         fail = r.get("failed", "-")
         fix = r.get("fixed", "-")
-        job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} |\n"
+        _task_tokens = r.get("tokens", 0) or 0
+        _job_total_tokens += _task_tokens
+        job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} | {_task_tokens:,} |\n"
         # Collect per-cell failure notes for this task
         for cr in r.get("cell_results", []):
             if cr.get("note") and cr.get("status") == "error":
                 failed_notes.append(f"- **{tk}** cell {cr['cell']}: {cr['note']}")
+
+    # Grand total tokens across all tasks. Uses combined input+output count as
+    # tracked in existing tally (see total_tokens accumulator in process_notebook).
+    job_report += f"\n**Total tokens across all tasks:** {_job_total_tokens:,} "
+    job_report += "(sum of input+output; cost estimate = tokens × Opus rate).\n"
 
     # Errors & warnings section (surfaces notes that would otherwise be silent)
     if failed_notes:

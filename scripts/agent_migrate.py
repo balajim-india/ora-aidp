@@ -2382,6 +2382,23 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     messages = [{"role": "user", "content": user_content}]
     total_usage = {"input": 0, "output": 0}
 
+    # Anthropic prompt caching — CELL_MIGRATE_PROMPT is ~70k chars (~17k tokens),
+    # OCI_PATH_TOOLS is ~20k chars — well above the 2048-token cache threshold for
+    # Opus. Caching cuts ~90% of input-token cost on multi-round fix loops that
+    # resend the same system+tools every round. Output is byte-identical to
+    # non-cached (Anthropic API only reuses internal KV; no model behavior change).
+    # cache_control on the last tool applies to the running prefix through that
+    # point — marks system + all tools as cacheable.
+    _cached_system = [{
+        "type": "text",
+        "text": system,
+        "cache_control": {"type": "ephemeral"},
+    }]
+    _cached_tools = [
+        ({**t, "cache_control": {"type": "ephemeral"}} if i == len(OCI_PATH_TOOLS) - 1 else t)
+        for i, t in enumerate(OCI_PATH_TOOLS)
+    ]
+
     loop = asyncio.get_event_loop()
 
     for round_num in range(max_tool_rounds + 1):
@@ -2394,9 +2411,9 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                 model="claude-opus-4-8",
                 max_tokens=max_tokens,
                 timeout=600,
-                system=system,
+                system=_cached_system,
                 messages=messages,
-                tools=OCI_PATH_TOOLS,
+                tools=_cached_tools,
                 thinking={"type": "adaptive"},
             ), log_fn=_log)
         except Exception as _api_exc:
@@ -2410,9 +2427,9 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                             model="claude-opus-4-8",
                             max_tokens=max_tokens,
                             timeout=600,
-                            system=system,
+                            system=_cached_system,
                             messages=messages,
-                            tools=OCI_PATH_TOOLS,
+                            tools=_cached_tools,
                             thinking={"type": "adaptive"},
                         ), log_fn=_log)
                     except Exception as _retry_exc:
@@ -2549,7 +2566,7 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         model="claude-opus-4-8",
         max_tokens=_final_max,
         timeout=600,
-        system=system,
+        system=_cached_system,
         messages=messages,
         thinking={"type": "adaptive"},
         # No tools - forces text response

@@ -956,16 +956,35 @@ def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) ->
         dbx_name = f"dbx_job_{root_job_id}"
     workflow_name = sanitize_workflow_name(dbx_name, prefix)
 
-    # Cluster summary
+    # Cluster summary + per-cluster DBX→AIDP shape mapping decisions.
+    # We run convert_dbx_cluster() up-front here (pure Python, no writes) so
+    # the operator can review the shape mapping in --dry-run BEFORE any AIDP
+    # cluster is created. Same decisions are re-printed at real create time
+    # in phase3, so the two logs tie together.
     cluster_msgs = []
+    cluster_shape_mappings: List[str] = []
     if root_job and root_job.job_def:
         for jc in (root_job.job_def.get("settings") or root_job.job_def).get("job_clusters", []) or []:
-            cluster_msgs.append(
-                sanitize_cluster_name(
-                    jc.get("cluster_name") or (jc.get("new_cluster") or {}).get("cluster_name") or jc.get("job_cluster_key", "?"),
-                    prefix,
+            _display = (jc.get("cluster_name")
+                        or (jc.get("new_cluster") or {}).get("cluster_name")
+                        or jc.get("job_cluster_key", "?"))
+            cluster_msgs.append(sanitize_cluster_name(_display, prefix))
+            # Compute the shape mapping for this job_cluster. Wrapped in
+            # try/except so a malformed DBX cluster spec can't crash pre-flight
+            # (the real phase3 create would surface the error clearly there).
+            try:
+                from .cluster_converter import convert_dbx_cluster
+                _conv = convert_dbx_cluster(
+                    new_cluster=jc.get("new_cluster") or {},
+                    cluster_display_name=_display,
+                    prefix=prefix,
                 )
-            )
+                for _line in _conv.shape_mapping_log_lines:
+                    cluster_shape_mappings.append(f"[{_display}] {_line}")
+            except Exception as _e:
+                cluster_shape_mappings.append(
+                    f"[{_display}] shape mapping failed to compute: "
+                    f"{type(_e).__name__}: {_e}")
 
     notebooks_real = sum(
         1 for n in graph.notebooks.values() if n.role == "task" and n.export_error is None
@@ -995,6 +1014,7 @@ def pre_flight(graph: Graph, target_base: str, prefix: str, root_job_id: str) ->
         target_base=target_base,
         workflow_name=workflow_name,
         cluster_summary=cluster_msgs,
+        cluster_shape_mappings=cluster_shape_mappings,
         notebooks_real=notebooks_real,
         notebooks_failed=notebooks_failed,
         run_dep_real=run_dep_real,

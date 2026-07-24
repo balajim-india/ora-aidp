@@ -73,7 +73,7 @@ for _pyc in _glob.glob(os.path.join(_scripts_dir, "__pycache__", "build_dag.cpyt
     except OSError:
         pass
 
-from aidp_executor import AIDPSession
+from aidp_executor import AIDPSession, get_oci_signer
 
 # build_dag_from_workflow and build_dag are imported lazily inside main()
 # (only when --job-key is used, not when --manifest is given).
@@ -522,9 +522,13 @@ async def main():
             # FUSE page-cache still serving old cluster_session.py that pre-dates
             # ClusterSession. Fetch the current content from OCI Object Storage
             # via the AIDP downloadFileMeta API (bypasses FUSE entirely) and exec().
+            # Note: get_oci_signer is imported at module level (line ~76); the previous
+            # inline `from aidp_executor import get_oci_signer` here was redundant and
+            # caused a closure-scope NameError in the nested _check_recommended_spark_config
+            # (Python bound `get_oci_signer` to main()'s local scope but never assigned it
+            # in the non-recovery path).
             import types
             import requests as _req_cs
-            from aidp_executor import get_oci_signer
             _cfg_cs, _sig_cs = get_oci_signer(args.oci_profile)
             _dl_url = (
                 f"{args.aidp_base}/dataLakes/{args.lake_ocid}"

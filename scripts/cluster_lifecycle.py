@@ -653,7 +653,15 @@ async def _discover_local_modules(session, notebook_paths: list, candidates: set
     )
     from aidp_executor import format_outputs
     try:
-        result = await session.execute(code, timeout=180)
+        # Timeout raised from 180s to 600s. Reason: os.walk() over
+        # /Workspace/... FUSE mount does one HTTP roundtrip per readdir on
+        # AIDP. Deep or wide workspace trees can legit take >3 min. The
+        # previous 180s timeout was hit during Sigmoid v3 migration and
+        # triggered a fresh-session cascade (kernel-still-busy → ping fail
+        # → recycle → verification fail → state loss). 600s gives realistic
+        # legit walks room to finish; genuinely hung scans still surface,
+        # just later.
+        result = await session.execute(code, timeout=600)
     except Exception as e:
         print(f"[cluster-lifecycle] local-module scan failed: {e}", flush=True)
         return set(), set(), []

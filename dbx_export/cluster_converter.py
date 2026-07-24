@@ -189,6 +189,15 @@ _RESERVED_CONF_KEYS = {
     "spark.driver.port",
     "spark.driver.bindaddress",
     "spark.executor.id",
+    # DBX Maven/Ivy install controls — AIDP reserves these because Maven
+    # package install goes through the cluster-libraries API instead. Empirical:
+    # spark.jars.packages proven reserved (SPARK_CONFIGURATION_PROPERTY_RESERVED
+    # observed 2026-07-24). The rest of the family are added together because
+    # they are pointless without spark.jars.packages and typically paired.
+    "spark.jars.packages",
+    "spark.jars.repositories",
+    "spark.jars.ivysettings",
+    "spark.jars.excludes",
 }
 
 # Substrings matched (case-insensitive) against Spark conf keys.

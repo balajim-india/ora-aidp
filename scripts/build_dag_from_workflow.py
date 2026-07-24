@@ -471,10 +471,12 @@ async def main():
                         help="Output file for manifest (default: stdout)")
     parser.add_argument("--validate-only", action="store_true",
                         help="Only validate notebooks exist and print task graph")
-    parser.add_argument("--target-base", default="/Workspace/ai_dbx_exported",
+    parser.add_argument("--target-base", default=None,
                         help="AIDP export base the notebooks were migrated to. Nested "
-                             "deps are re-rooted and validated under <target-base>/notebooks "
-                             "(default: %(default)s)")
+                             "deps are re-rooted and validated under <target-base>/notebooks. "
+                             "If omitted, auto-derived from the first task's notebook path "
+                             "in the workflow (regex: ^(/Workspace/.*?)/notebooks/). "
+                             "Fails loud if derivation fails.")
     # AIDP environment
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None,
                         help="AIDP data lake OCID (required)")
@@ -483,12 +485,6 @@ async def main():
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
                         help="OCI config profile (default: %(default)s)")
     args = parser.parse_args()
-
-    # Derive the export base prefix that nested deps are re-rooted under.
-    _tb = args.target_base.rstrip("/")
-    if not _tb.startswith("/Workspace"):
-        _tb = "/Workspace/" + _tb.lstrip("/")
-    base_prefix = _tb + "/notebooks"
 
     # ── Step 1: Fetch job definition from AIDP API ──
     print(f"Fetching job definition: {args.job_key}")
@@ -504,6 +500,33 @@ async def main():
     if not tasks:
         print("ERROR: No notebook tasks found in job definition")
         sys.exit(1)
+
+    # ── Derive the export base prefix that nested deps are re-rooted under. ──
+    # If --target-base was not provided, auto-derive from the first task's
+    # notebook path. The path is expected to have shape
+    #     /Workspace/<export-base>/notebooks/<user-tree>/<file>.ipynb
+    # so we capture everything up to (but excluding) /notebooks/.
+    if args.target_base is None:
+        import re as _re
+        _base = None
+        for _t in tasks:
+            _p = _t.get("notebook_path", "")
+            _m = _re.match(r'^(/Workspace/.*?)/notebooks/', _p)
+            if _m:
+                _base = _m.group(1)
+                break
+        if not _base:
+            print(f"ERROR: Cannot auto-derive --target-base from workflow task "
+                  f"notebook paths (regex ^(/Workspace/.*?)/notebooks/ did not match). "
+                  f"Pass --target-base explicitly. Sample task path: "
+                  f"{tasks[0].get('notebook_path', '?')!r}")
+            sys.exit(1)
+        args.target_base = _base
+        print(f"Auto-derived --target-base: {_base}")
+    _tb = args.target_base.rstrip("/")
+    if not _tb.startswith("/Workspace"):
+        _tb = "/Workspace/" + _tb.lstrip("/")
+    base_prefix = _tb + "/notebooks"
 
     print(f"Found {len(tasks)} notebook task(s):")
     for t in tasks:

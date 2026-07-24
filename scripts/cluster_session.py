@@ -157,7 +157,10 @@ class ClusterSession:
         self._running = True
         self._last_recycle = time.time()
 
-        # Start stateless pool (3 concurrent sessions)
+        # Start stateless pool. NOTE: class default is size=3 (see StatelessPool.__init__),
+        # but we intentionally use size=1 here to reduce concurrent WS load on the cluster —
+        # a single pool session serializes file I/O + path checks alongside the main
+        # kernel session. Bump only after validating cluster stability under higher concurrency.
         pool_prefix = kwargs.get("session_name", "aidp_pool").replace("aidp_mig_", "aidp_pool_")
         self._pool = StatelessPool(cluster_id=cluster_id, size=1, session_prefix=pool_prefix)
         await self._pool.start()
@@ -427,8 +430,19 @@ with builtins.open('{remote_path}', 'r') as f:
                             "print('pong')", timeout=30, first_byte_timeout=25,
                             status_busy_timeout=None)
                     if result.get("status") != "ok":
-                        print(f"[cluster] Health ping failed ({result.get('status')}), recycling...")
-                        needs_recycle = True
+                        # Smart-skip: if iopub was recently active (a long cell
+                        # producing output), the kernel is legit busy and the ping
+                        # queued behind it — recycling here would destroy state.
+                        # Only recycle if iopub has been silent AND ping failed.
+                        _since_recv = time.time() - self._session._last_recv_time
+                        if self._session._ws_alive and _since_recv < 60:
+                            print(f"[cluster] Health ping timed out but iopub fresh "
+                                  f"({_since_recv:.0f}s since last message) — kernel "
+                                  f"likely busy with a long cell, skipping recycle")
+                        else:
+                            print(f"[cluster] Health ping failed ({result.get('status')}), "
+                                  f"iopub stale {_since_recv:.0f}s — recycling...")
+                            needs_recycle = True
                 except Exception as e:
                     print(f"[cluster] Ping error: {e}, recycling...")
                     needs_recycle = True
