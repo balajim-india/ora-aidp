@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
+from .node_type_catalog import ShapeResolution, format_mapping_log_line, resolve_shape
 
 # ─── BEGIN: recommended-spark-config (baked into every AIDP cluster we create) ─
 # Introduced 2026-07-20 for Navi migration.
@@ -152,9 +153,10 @@ def rewrite_init_script(
     partial_export = commented > 0 and surviving_logical > 0
     return "\n".join(new_lines), replacements, became_no_op, partial_export
 
-# Defaults that mirror the reference notebook's dbc-config.
-AIDP_DEFAULT_DRIVER_SHAPE = "amd.generic"
-AIDP_DEFAULT_WORKER_SHAPE = "amd.generic"
+# Every DBX node_type_id flows through node_type_catalog.resolve_shape() which
+# picks arm.generic / amd.generic / intel.generic / gpu.a10 based on the DBX
+# node's architecture family, with a documented AMD fallback for unknowns.
+# See dbx_export/node_type_catalog.py for the catalog + resolution rules.
 AIDP_SPARK_VERSION = "3.5.0"
 
 # ─── Spark conf / env-var filter ─────────────────────────────────────
@@ -239,24 +241,15 @@ def _filter_spark_dict(
         kept[k] = v
     return kept, dropped
 
-# DBX node_type_id → AIDP shape config (subset; extend as needed).
-# Per reference cell 14 — these are the navi-specific overrides.
-NODE_TYPE_MAPPING = {
-    "c-fleet.xlarge":   {"nodeType": "amd.generic", "ocpus": 2,  "memory": 8},
-    "c-fleet.2xlarge":  {"nodeType": "amd.generic", "ocpus": 4,  "memory": 16},
-    "c-fleet.4xlarge":  {"nodeType": "amd.generic", "ocpus": 8,  "memory": 32},
-    "c-fleet.8xlarge":  {"nodeType": "amd.generic", "ocpus": 16, "memory": 64},
-    "rg-fleet.xlarge":  {"nodeType": "amd.generic", "ocpus": 1,  "memory": 16},
-    "rg-fleet.2xlarge": {"nodeType": "amd.generic", "ocpus": 2,  "memory": 32},
-    "rg-fleet.4xlarge": {"nodeType": "amd.generic", "ocpus": 4,  "memory": 64},
-    "rg-fleet.8xlarge": {"nodeType": "amd.generic", "ocpus": 8,  "memory": 128},
-    "r-fleet.xlarge":   {"nodeType": "amd.generic", "ocpus": 2,  "memory": 16},
-    "r-fleet.2xlarge":  {"nodeType": "amd.generic", "ocpus": 4,  "memory": 32},
-    "r-fleet.4xlarge":  {"nodeType": "amd.generic", "ocpus": 8,  "memory": 64},
-    "r-fleet.8xlarge":  {"nodeType": "amd.generic", "ocpus": 16, "memory": 128},
-    "r-fleet.12xlarge": {"nodeType": "amd.generic", "ocpus": 24, "memory": 192},
-    "r-fleet.16xlarge": {"nodeType": "amd.generic", "ocpus": 32, "memory": 256},
-}
+# Legacy DBX node_type_id table removed 2026-07-24. All types now flow through
+# dbx_export/node_type_catalog.py::resolve_shape() which:
+#   - preserves architecture family (ARM → arm.generic, Intel → intel.generic,
+#     AMD → amd.generic, GPU → gpu.a10) instead of collapsing everything to AMD
+#   - preserves exact vCPU / memory from a 54-entry catalog derived from Navi's
+#     real compute-usage report
+#   - applies the correct OCPU formula per family (ARM: 1:1, x86/GPU: vCPU/2)
+#   - falls back with a family-suffix parser for unknown DBX types
+#   - flags ambiguous x86-fleet pools (Intel vs AMD undetectable) as WARN
 
 
 @dataclass
@@ -269,11 +262,23 @@ class ClusterConversion:
     library_refs: List[Dict[str, Any]] = field(default_factory=list)  # raw lib entries
     dropped_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
     dropped_env: List[Tuple[str, Any, str]] = field(default_factory=list)
+    # Per-role shape mapping decisions (populated by convert_dbx_cluster). Each
+    # entry is a rendered log line describing "DBX <type> (<arch>, N vCPU / M GB)
+    # → AIDP <shape> (K OCPU / M GB) [reason]". Consumed by the phase3 create
+    # path to print operator-facing log lines and to include in the JSON report.
+    shape_mapping_log_lines: List[str] = field(default_factory=list)
+    driver_shape_res: Optional[ShapeResolution] = None
+    worker_shape_res: Optional[ShapeResolution] = None
 
 
-def _shape_config(node_type_id: str) -> Dict[str, int]:
-    cfg = NODE_TYPE_MAPPING.get(node_type_id or "", {"ocpus": 2, "memory": 16})
-    return {"ocpus": cfg["ocpus"], "memoryInGBs": cfg["memory"]}
+def _shape_config(res: ShapeResolution) -> Dict[str, int]:
+    """AIDP driver/worker ShapeConfig from a resolved catalog entry.
+    GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0."""
+    return {
+        "ocpus": res.ocpus,
+        "gpus": res.gpus,
+        "memoryInGBs": res.memory_gb,
+    }
 
 
 def convert_dbx_cluster(
@@ -293,6 +298,17 @@ def convert_dbx_cluster(
     driver_type = new_cluster.get("driver_node_type_id") or new_cluster.get("node_type_id")
     worker_type = new_cluster.get("node_type_id")
 
+    # Resolve driver + worker shapes via the DBX-node catalog. Each resolution
+    # preserves arch family (ARM/Intel/AMD/GPU), exact vCPU/memory when the DBX
+    # type is catalogued, and produces a log line describing the decision for
+    # the operator to review before running the migrated workflow.
+    driver_res = resolve_shape(driver_type)
+    worker_res = resolve_shape(worker_type)
+    shape_log_lines = [
+        format_mapping_log_line("driver", driver_res),
+        format_mapping_log_line("worker", worker_res),
+    ]
+
     name = sanitizer.sanitize_cluster_name(cluster_display_name, prefix)
 
     spark_conf, dropped_conf = _filter_spark_dict(new_cluster.get("spark_conf"), is_env=False)
@@ -310,15 +326,15 @@ def convert_dbx_cluster(
     aidp_payload: Dict[str, Any] = {
         "displayName": name,
         "description": f"Exported from DBX cluster: {cluster_display_name}",
-        "nodeType": AIDP_DEFAULT_DRIVER_SHAPE,
+        "nodeType": driver_res.aidp_shape,
         "driverConfig": {
-            "driverNodeType": AIDP_DEFAULT_DRIVER_SHAPE,
-            "driverShape": AIDP_DEFAULT_DRIVER_SHAPE,
-            "driverShapeConfig": _shape_config(driver_type),
+            "driverNodeType": driver_res.aidp_shape,
+            "driverShape": driver_res.aidp_shape,
+            "driverShapeConfig": _shape_config(driver_res),
         },
         "workerConfig": {
-            "workerShape": AIDP_DEFAULT_WORKER_SHAPE,
-            "workerShapeConfig": _shape_config(worker_type),
+            "workerShape": worker_res.aidp_shape,
+            "workerShapeConfig": _shape_config(worker_res),
             "minWorkerCount": int(min_workers),
             "maxWorkerCount": int(max_workers),
         },
@@ -354,6 +370,9 @@ def convert_dbx_cluster(
         library_refs=library_refs,
         dropped_conf=dropped_conf,
         dropped_env=dropped_env,
+        shape_mapping_log_lines=shape_log_lines,
+        driver_shape_res=driver_res,
+        worker_shape_res=worker_res,
     )
 
 

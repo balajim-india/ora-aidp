@@ -468,6 +468,52 @@ def phase2_upload_files(
     return uri_to_aidp, cluster_file_failed
 
 
+# ─── Phase 3 helpers ───────────────────────────────────────────────
+
+
+def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
+    """Wrap aidp.create_cluster with an intel.generic → amd.generic fallback.
+
+    Rationale: `intel.generic` is unverified against AIDP at code-write time
+    (no Intel clusters exist in the workspace we probed to verify shape names;
+    docs mention Intel as a supported family but don't spell the shape string).
+    If AIDP rejects the create with "shape is not supported" AND the payload
+    used intel.generic, retry with amd.generic per the "when unsure, assume
+    AMD" fallback rule. WARN loudly so operators know the fallback fired.
+
+    Any other create failure propagates unchanged (fail-loud).
+    """
+    try:
+        return aidp.create_cluster(payload)
+    except AidpApiError as e:
+        msg = str(e).lower()
+        used_intel = (
+            payload.get("driverConfig", {}).get("driverShape") == "intel.generic"
+            or payload.get("workerConfig", {}).get("workerShape") == "intel.generic"
+        )
+        if used_intel and "shape is not supported" in msg:
+            # Fallback to amd.generic
+            replaced = []
+            for cfg_key, shape_key in (("driverConfig", "driverShape"),
+                                       ("workerConfig", "workerShape")):
+                if payload.get(cfg_key, {}).get(shape_key) == "intel.generic":
+                    payload[cfg_key][shape_key] = "amd.generic"
+                    replaced.append(f"{cfg_key}.{shape_key}")
+            if "nodeType" in payload and payload["nodeType"] == "intel.generic":
+                payload["nodeType"] = "amd.generic"
+                replaced.append("nodeType")
+            tprint_fn(f"    [shape][WARN] AIDP rejected intel.generic — retrying "
+                      f"with amd.generic (replaced: {', '.join(replaced)}). "
+                      f"Compute stays x86-class but architecture family "
+                      f"differs — review if Intel-specific perf mattered.")
+            report.errors.append(
+                f"shape-fallback: intel.generic → amd.generic ({', '.join(replaced)}) "
+                f"on cluster displayName={payload.get('displayName')!r}"
+            )
+            return aidp.create_cluster(payload)
+        raise
+
+
 # ─── Phase 3 — Cluster + Workflow ──────────────────────────────────
 
 
@@ -535,6 +581,26 @@ def phase3_create_clusters_and_workflows(
                 cluster_display_name=cluster_display,
                 prefix=prefix,
             )
+            # Print the driver + worker shape-mapping decisions so operators
+            # see DBX → AIDP node-type conversion before the cluster is created.
+            # Ambiguous/family-suffix mappings are prefixed [shape][WARN] by
+            # format_mapping_log_line().
+            for _line in conv.shape_mapping_log_lines:
+                tprint(f"    {_line}")
+            # Record in report.errors with INFO prefix so consumers can filter
+            # informational shape-mappings from real errors.
+            for _res, _role in ((conv.driver_shape_res, "driver"),
+                                (conv.worker_shape_res, "worker")):
+                if _res is None:
+                    continue
+                _severity = "WARN" if (_res.ambiguous or _res.resolution != "catalog") else "INFO"
+                report.errors.append(
+                    f"{_severity} shape-mapping: {jc_key}/{_role}: "
+                    f"{_res.dbx_node_type or '(none)'} ({_res.dbx_arch}, "
+                    f"{_res.dbx_vcpu}vCPU/{_res.dbx_mem_gb}GB) → "
+                    f"{_res.aidp_shape} ({_res.ocpus}OCPU/{_res.memory_gb}GB) "
+                    f"[{_res.resolution}{'; ambiguous' if _res.ambiguous else ''}]"
+                )
             for k, v, why in conv.dropped_env + conv.dropped_conf:
                 tprint(f"    [drop] {k}={v}  ({why})")
             # Drop init script refs whose content became a no-op after
@@ -562,7 +628,9 @@ def phase3_create_clusters_and_workflows(
                 _aidp_path = uri_to_aidp.get(_uri, "<not uploaded>")
                 tprint(f"    [lib-from-init] adding {_node.kind} to cluster libraries: {_aidp_path}")
             try:
-                created = aidp.create_cluster(conv.aidp_payload)
+                created = _create_cluster_with_intel_fallback(
+                    aidp, conv.aidp_payload, tprint, report,
+                )
                 aidp_key = created.get("key")
                 dbx_key_to_aidp_key[jc_key] = aidp_key
                 cluster_status_msgs.append(f"{jc_key} → CREATED {target_cluster_name} ({aidp_key})")
@@ -623,11 +691,15 @@ def phase3_create_clusters_and_workflows(
                 cluster_display_name=cluster_display,
                 prefix=prefix,
             )
+            for _line in conv.shape_mapping_log_lines:
+                tprint(f"    {_line}")
             for k, v, why in conv.dropped_env + conv.dropped_conf:
                 tprint(f"    [drop] {k}={v}  ({why})")
             attach_init_scripts(conv, uri_to_aidp)
             try:
-                created = aidp.create_cluster(conv.aidp_payload)
+                created = _create_cluster_with_intel_fallback(
+                    aidp, conv.aidp_payload, tprint, report,
+                )
                 aidp_key = created.get("key")
                 dbx_existing_to_aidp_key[existing_id] = aidp_key
                 cluster_status_msgs.append(
