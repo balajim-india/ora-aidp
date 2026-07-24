@@ -9626,18 +9626,27 @@ else:
             seen.add(dep_path)
             unique_sub_deps.append((dep_path, dep_params))
 
-    # Migrate sub-deps (parallel for code-only, with semaphore)
+    # Migrate sub-deps (parallel for code-only)
     dep_path_map = {}
-    _dep_semaphore = getattr(ensure_migrated, '_semaphore', None)
-    if _dep_semaphore is None:
-        ensure_migrated._semaphore = asyncio.Semaphore(5)
-        _dep_semaphore = ensure_migrated._semaphore
-
+    # Historically a module-level Semaphore(5) wrapped _migrate_one_dep to bound
+    # concurrent Opus dep migrations. That was WRONG for a recursive walk: the
+    # permit was held for the ENTIRE recursive descent, so when the outer level
+    # took N permits and recursed, grandchildren blocked forever waiting for a
+    # permit the ancestors were holding while THEY waited for the same
+    # grandchildren. Deadlock at fanout >= sem_size at any level (5 concurrent
+    # parents each recursing into 1+ children with only 5 permits total).
+    #
+    # Fix: don't hold ANY semaphore across recursion here. Opus API bursts are
+    # naturally bounded by:
+    #   - the Anthropic 429-retry loop in agent_migrate.call_opus_with_tools
+    #   - ClusterSession's asyncio.Lock serializing WS execute() calls
+    #   - realistic dep-tree shapes (Sigmoid: level-0 fanout 2-3, depth <= 2)
+    # A proper Opus-call-site semaphore (bounding across the whole tree, not
+    # just this level) is tracked as a follow-up.
     async def _migrate_one_dep(dep_path, dep_params):
-        async with _dep_semaphore:
-            dep_normalized = normalize_nb_path(dep_path)
-            return dep_path, dep_normalized, await ensure_migrated(
-                dep_path, session, depth + 1, job_name)
+        dep_normalized = normalize_nb_path(dep_path)
+        return dep_path, dep_normalized, await ensure_migrated(
+            dep_path, session, depth + 1, job_name)
 
     if len(unique_sub_deps) > 1:  # Parallel safe: callers use singleton, not session refs. Threshold >1 so any multi-dep notebook parallelizes.
         # Parallel: first batch-check which deps already exist (one cluster call),
@@ -9688,16 +9697,14 @@ else:
 
         skipped = len(unique_sub_deps) - len(needs_migration)
         tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration "
-               f"(parallel, sem={ensure_migrated._semaphore._value})...")
+               f"(parallel, unbounded — Opus bursts throttled by 429 retry)...")
 
-        # Run Opus dep-migrations concurrently, bounded by the module-level
-        # semaphore (5) inside _migrate_one_dep. Each dep is idempotent
-        # (writes to a unique output path); shared-state writes are keyed
-        # by unique normalized path so no race on _migration_cache /
-        # dep_path_map. Exceptions per dep are caught locally so one flaky
-        # dep does not cancel siblings (asyncio.gather without
-        # return_exceptions=True would otherwise propagate the first
-        # exception and cancel the rest).
+        # Run Opus dep-migrations concurrently. Each dep is idempotent (writes
+        # to a unique output path); shared-state writes are keyed by unique
+        # normalized path so no race on _migration_cache / dep_path_map.
+        # Exceptions per dep are caught locally so one flaky dep does not
+        # cancel siblings (asyncio.gather without return_exceptions=True
+        # would otherwise propagate the first exception and cancel the rest).
         async def _run_one_dep(dp, dpar):
             try:
                 return await _migrate_one_dep(dp, dpar)
