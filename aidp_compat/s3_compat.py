@@ -1,15 +1,28 @@
 """
 AIDP S3 Compat - Route S3 object reads/writes through OCI Object Storage.
-Translates S3 bucket names to OCI using the bucket mapping CSV.
+Translates S3 bucket names to OCI using the bucket mapping JSON.
 """
 import os
-import csv
+import json
 from typing import Optional
 
-# Path to bucket mapping (relative to this file's package location or absolute)
+# Path to bucket mapping. Authoritative source is
+# `config/oci_bucket_tenancy_mapping.json` at the repo root — a flat map of
+#   {bucket_name: namespace}
+# where bucket_name is either the S3 bucket (kept identical on OCI) or the
+# OCI-prefixed form `oci-<s3_bucket>` (the convention used when the OCI
+# migration prepended "oci-" to avoid collisions with S3-only buckets).
+# `_load_mapping()` normalises both forms so callers can look up by the
+# ORIGINAL S3 bucket name and receive `(oci_bucket, namespace)`.
+#
+# Historical note: earlier this file read
+# `reports/s3_to_oci_bucket_mapping.csv` with columns (s3_bucket, oci_bucket,
+# oci_namespace). That CSV was retired when the mapping moved to JSON but the
+# reader was never updated — resulting in a silently empty mapping and every
+# read/write raising KeyError. This module now reads the JSON directly.
 _MAPPING_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "reports", "s3_to_oci_bucket_mapping.csv"
+    "config", "oci_bucket_tenancy_mapping.json"
 )
 
 _bucket_map: Optional[dict] = None
@@ -24,47 +37,100 @@ _AIDP_OCI_CONFIG_PROFILE = os.environ.get("OCI_CONFIG_PROFILE", "DEFAULT")
 
 
 def _load_mapping() -> dict:
-    """Load S3->OCI bucket mapping from CSV. Cached after first load."""
+    """Load S3 → OCI bucket mapping from JSON. Cached after first load.
+
+    JSON shape (flat map, verbatim from `config/oci_bucket_tenancy_mapping.json`):
+        {"<bucket_name>": "<oci_namespace>", ...}
+
+    Loaded WITHOUT normalisation — every entry is stored under its raw key
+    (which is the OCI bucket name). Name-convention resolution happens at
+    LOOKUP time inside `_translate_bucket`, which tries multiple candidate
+    keys for a given S3 bucket. This keeps the loader simple and lets us
+    handle multiple naming conventions (see `_translate_bucket` docstring).
+
+    Silent-failure paths (return empty map, KeyError surfaces downstream):
+      - File missing on disk
+      - File is not valid JSON
+      - File is JSON but not a dict at top level
+    """
     global _bucket_map
     if _bucket_map is not None:
         return _bucket_map
     _bucket_map = {}
     if not os.path.exists(_MAPPING_FILE):
         return _bucket_map
-    with open(_MAPPING_FILE, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            # CSV columns: s3_bucket, oci_bucket, oci_namespace
-            s3_bucket = row.get("s3_bucket", "").strip()
-            oci_bucket = row.get("oci_bucket", "").strip()
-            namespace = row.get("oci_namespace", "").strip()
-            if s3_bucket:
-                _bucket_map[s3_bucket] = {
-                    "oci_bucket": oci_bucket,
-                    "namespace": namespace,
-                }
+    with open(_MAPPING_FILE, encoding="utf-8") as f:
+        try:
+            raw = json.load(f)
+        except json.JSONDecodeError:
+            return _bucket_map
+    if not isinstance(raw, dict):
+        return _bucket_map
+    for key, namespace in raw.items():
+        key = str(key).strip()
+        namespace = str(namespace).strip() if namespace is not None else ""
+        if key and namespace:
+            _bucket_map[key] = {"oci_bucket": key, "namespace": namespace}
     return _bucket_map
+
+
+# Candidate-generator: given an S3 bucket name in customer code, produce the
+# ordered list of lookup keys to try against the mapping. Ordered from most
+# specific (exact) to convention-suffix / convention-prefix. First hit wins.
+#
+# Naming conventions observed in the mapping file (verified 2026-07-25):
+#   - Direct: bucket name kept identical (e.g. `prithvi-v2-bucket`).
+#   - Prefix rename: `oci-<s3name>` — 143 entries. e.g.
+#       S3 `blizzard-ml-aggregator-store-navi-prod`
+#       OCI `oci-blizzard-ml-aggregator-store-navi-prod`
+#   - Suffix rename: `<s3name>-oci` — 6 entries. e.g.
+#       S3 `navi-ds-data-store`
+#       OCI `navi-ds-data-store-oci`
+# The candidate order below is chosen so a direct-name hit ALWAYS wins over
+# a convention-rename — otherwise a customer bucket happening to share a
+# name with a prefix/suffix'd bucket would misroute.
+def _translate_candidates(s3_bucket: str):
+    """Return the ordered list of candidate keys to try for a given S3 name."""
+    return [
+        s3_bucket,                     # direct — highest priority
+        f"oci-{s3_bucket}",            # prefix rename (most common)
+        f"{s3_bucket}-oci",            # suffix rename (less common)
+    ]
 
 
 def _translate_bucket(s3_bucket: str) -> tuple:
     """Translate an S3 bucket name to (oci_bucket, namespace).
 
+    Tries multiple candidate keys against the mapping (see
+    `_translate_candidates`) so callers can use their ORIGINAL S3 bucket
+    name transparently regardless of whether the OCI-side rename applied a
+    prefix (`oci-<name>`) or suffix (`<name>-oci`).
+
     Returns:
-        (oci_bucket_name, namespace) tuple
+        (oci_bucket_name, namespace) — the ACTUAL OCI bucket name (may
+        include the naming convention prefix/suffix) and its namespace.
 
     Raises:
-        KeyError: If bucket not found in mapping
+        KeyError: no candidate resolved. Message includes the exact
+        candidates that were tried so the operator can see what needs to be
+        added to the mapping file.
     """
     mapping = _load_mapping()
-    if s3_bucket not in mapping:
-        known = list(mapping.keys())
-        suffix = "..." if len(known) > 10 else ""
-        raise KeyError(
-            f"S3 bucket '{s3_bucket}' not found in OCI bucket mapping. "
-            f"Known buckets: {known[:10]}{suffix}"
-        )
-    entry = mapping[s3_bucket]
-    return entry["oci_bucket"], entry["namespace"]
+    for candidate in _translate_candidates(s3_bucket):
+        if candidate in mapping:
+            entry = mapping[candidate]
+            return entry["oci_bucket"], entry["namespace"]
+    # No hit — surface every candidate that was tried so the operator can
+    # act (either extend the JSON with a new entry OR add a new naming
+    # convention to _translate_candidates).
+    tried = _translate_candidates(s3_bucket)
+    raise KeyError(
+        f"S3 bucket {s3_bucket!r} not found in OCI bucket mapping. "
+        f"Tried candidate keys (none matched): {tried}. "
+        f"Add an entry to `config/oci_bucket_tenancy_mapping.json` or "
+        f"extend the candidate list in aidp_compat.s3_compat._translate_"
+        f"candidates if a new naming convention is in use."
+    )
 
 
 def _get_oci_client():

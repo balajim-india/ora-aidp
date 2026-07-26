@@ -579,6 +579,103 @@ DATA_UNAVAIL / MIGRATED_NOT_VALIDATED. That preserves migration honesty.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FORBIDDEN — DO NOT USE `run_on_cluster` TO SCAN THE AIDP WORKSPACE:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+The `run_on_cluster` tool executes arbitrary code on the SAME kernel that
+runs migrated cells. If you submit a long-running / recursive filesystem
+walk, TWO bad things happen:
+
+  1. Your tool call times out at 1200s. The Python-side wait is abandoned,
+     but the kernel KEEPS EXECUTING the operation.
+  2. Every subsequent execute_request (guard cell, verify cell, next fix
+     round) queues BEHIND that still-running operation and appears to hang
+     with `got_first_byte=False` for hours. The cluster eventually
+     auto-terminates before making any progress. Real-world impact
+     observed: Navi AutoFL 2026-07-25 wasted 1.5 hours on a stuck kernel
+     because run_on_cluster invoked `grep -rl <pat> /Workspace/*`.
+
+The AIDP `/Workspace` directory is FUSE-mounted. Every `readdir()` call
+performs one HTTP round-trip to the AIDP workspace API. A recursive walk
+across even a modest subtree (thousands of notebooks × several dirs deep)
+takes tens of minutes to hours — LONGER than the 1200s tool timeout.
+
+STRICTLY FORBIDDEN inside `run_on_cluster` code:
+- `subprocess.run(["grep", "-r"/"-R"/"-rl"/"-rn", ..., "/Workspace/..."])`
+- `subprocess.run(["find", "/Workspace/...", ...])`
+- `subprocess.run(["ls", "-R", "/Workspace/..."])`
+- `os.walk("/Workspace/...")` — Python-side recursive walk
+- `pathlib.Path("/Workspace/...").rglob(pattern)` / `.glob("**/…")`
+- `glob.glob("/Workspace/**", recursive=True)`
+- Any recursive traversal, ANY depth, ANY subtree of /Workspace
+
+STRICTLY FORBIDDEN even inside a Spark UDF or Pandas apply invoked via
+`run_on_cluster` — the traversal still happens on the driver's FUSE mount.
+
+Use these BOUNDED alternatives (all safe — single HTTP roundtrip each):
+- `explore_path` tool with a SPECIFIC path → single readdir, bounded
+- `read_notebook_source` tool with a KNOWN notebook path → single fetch
+- `search_catalog` tool → catalog lookup, does NOT touch /Workspace
+- Single-file grep only:
+    `subprocess.run(["grep", "-c", "pattern",
+                     "/Workspace/known/single/path.ipynb"])`
+- If you need to check a specific file exists: `os.path.exists("/Workspace/known/path")` — one syscall, one HTTP roundtrip. Fine.
+
+If a diagnostic requires "search across notebooks", DO NOT do it —
+emit `make_note` describing what you'd have needed to know, and let the
+outer flow mark the cell for user review.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+NAMESPACE HYGIENE — `run_on_cluster` SHARES THE CUSTOMER KERNEL:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Every top-level assignment / `import ... as X` inside your `run_on_cluster`
+code PERSISTS into the same global namespace where the customer's cells
+run next. Rebinding a name that later cells (or the AIDP kernel prologue)
+expect POISONS the session for every subsequent cell in this task AND
+every downstream task using the same session.
+
+Real-world impact observed (Navi AutoFL 2026-07-26): a Task-06 diagnostic
+`import aidp_compat.s3_compat as sc` rebound `sc` from PySpark's
+`SparkContext` to the `aidp_compat.s3_compat` module. Every subsequent
+cell (Task 06 cells 5–16 + all of Task 07) failed on the AIDP-injected
+`sc.setJobGroup(...)` prologue with:
+    AttributeError: module 'aidp_compat.s3_compat' has no attribute 'setJobGroup'
+
+Principle (not a list to memorize — the rule): anything you bind in
+`run_on_cluster` code persists into the customer's session. Assume any
+short/common Python name is already in use by:
+  - the PySpark / Spark kernel bootstrap (e.g. `sc`, `spark`, `sqlContext`,
+    `sql`)
+  - the migration `aidp_compat` bootstrap (e.g. `dbutils`, `oidlUtils`,
+    `displayHTML`, `translate_path`, `display`)
+  - the customer's earlier cells (any function, class, or variable defined
+    in a cell already executed)
+
+REQUIRED for every binding you introduce in `run_on_cluster`:
+- Prefix with `_` and add a call-site suffix that is unique enough to not
+  collide with prior probes: `_probe_s3_map`, `_scmp`, `_x_bkt`, `_dbg_i`.
+- NEVER use bare `sc`, `spark`, `sqlContext`, `dbutils`, `oidlUtils`, `sql`,
+  `df`, `data`, `result`, `x`, `i`, `n`, `s`, `m`, `k`, `v`, `f`, `d`,
+  `nb`, `path`, `p`, `key` — every one of these has burned a real session.
+- Prefer wrapping the probe in a function so bindings are function-local:
+    def _probe():
+        import aidp_compat.s3_compat as _scmp
+        return _scmp._load_mapping()
+    print(_probe())
+  A function's locals never leak into the shared namespace.
+
+If you MUST introspect a module, do it inline without a binding:
+  print([n for n in dir(__import__('aidp_compat.s3_compat', fromlist=['*']))
+         if not n.startswith('_')])
+
+Do NOT try to "restore" a rebound name at the end of your probe —
+concurrent cells / next-round retries may already have executed against
+the poisoned state (this is exactly what happened in the AutoFL incident).
+Not rebinding in the first place is the only safe posture.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
 /tmp/ WRITE PATHS ON AIDP — PROACTIVE PER-RUN UNIQUE FOLDER (also handles
 `PermissionError: [Errno 13]` on a `/tmp/<filename>` write):
 
@@ -1885,16 +1982,122 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
-        # Block recursive filesystem scans — these hang indefinitely on FUSE-mounted
-        # /Workspace and /aidp. Opus falls back to these when read_notebook_source fails.
+        # ─── Fix 7a (2026-07-25): hard code guardrail against FUSE-recursive scans ─
+        #
+        # These patterns are known to hang for tens of minutes on AIDP's FUSE-mounted
+        # /Workspace (each readdir → one HTTP roundtrip). When a scan runs longer
+        # than the 1200s tool timeout AND the AIDP kernel-interrupt endpoint returns
+        # 404 (which it does on Mumbai lake as of 2026-07-25), the kernel-side
+        # subprocess KEEPS RUNNING even after we abandon the Python-side wait. All
+        # subsequent execute_requests queue behind it and appear to hang for hours;
+        # in the worst case the kernel is degraded until the cluster is restarted.
+        #
+        # Fix 5a (FIX_PROMPT guardrails) is advisory — Opus can violate. This is a
+        # hard block: if the submitted code contains any of the patterns below, we
+        # REFUSE to send it to the kernel and return a structured error to Opus.
+        # Opus's next round sees the block reason and picks a bounded alternative.
+        #
+        # Real-world impact this prevents (Navi AutoFL, 2026-07-25):
+        #   Opus fix-loop submitted:
+        #     subprocess.run("grep -rln 'APP_SOURCE_NAME' /Workspace/ 2>/dev/null | head -40",
+        #                    shell=True, capture_output=True, text=True)
+        #   That ran for 20+ minutes, tool timed out, kernel stayed busy on the grep
+        #   for another 60+ minutes. Cluster kernel was degraded for the rest of the
+        #   session — every subsequent operation was 5–30× slower than normal.
+        #
+        # SCOPE: we only block patterns that combine (a) a recursive traversal
+        # primitive with (b) a target under /Workspace or /aidp (both FUSE mounts).
+        # Single-file, single-directory-listing, and local /tmp/ scans are allowed.
+        #
+        # False-positive avoidance: strip `#`-commented lines before matching so
+        # a comment mentioning "grep -r /Workspace" doesn't block a legit cell.
         import re as _re_scan
-        if _re_scan.search(r'glob\.glob\s*\([^)]*recursive\s*=\s*True', code) and \
-           _re_scan.search(r'["\']/(Workspace|aidp)', code):
+
+        # Strip Python comment lines before pattern matching so a commented-out
+        # forbidden call in a docstring or note doesn't produce a false BLOCKED.
+        _active_code = "\n".join(
+            ln for ln in (code or "").splitlines()
+            if ln.strip() and not ln.strip().lstrip().startswith("#")
+        )
+
+        # Existing rules (kept — targeted at the specific forms we saw earlier).
+        if _re_scan.search(r'glob\.glob\s*\([^)]*recursive\s*=\s*True', _active_code) and \
+           _re_scan.search(r'["\']/(Workspace|aidp)', _active_code):
             return ("BLOCKED: Recursive glob on /Workspace or /aidp hangs indefinitely (FUSE mount). "
                     "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
-        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp))', code):
+        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp))', _active_code):
             return ("BLOCKED: os.walk on /Workspace or /aidp hangs indefinitely (FUSE mount). "
                     "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
+
+        # Fix 7a additions — subprocess-based recursive scans:
+        #
+        # These use a COARSE two-part match rather than trying to correlate flag
+        # + target within one regex. The tighter regex approach failed on realistic
+        # shell/argv forms because quoted patterns sit BETWEEN the flag and the
+        # target (e.g. `grep -rln 'PATTERN' /Workspace/`), so a "no-quotes-between"
+        # regex misses the exact case that hit us. Coarse two-part is more robust:
+        #
+        #   Part A: the code mentions the tool with a recursive flag
+        #     (grep -r/-R/-rl/-rn, find, ls -R)
+        #   Part B: the code mentions /Workspace or /aidp as a path
+        #
+        # Both TRUE anywhere in the submitted code → block. In principle this can
+        # over-flag if someone submits code that mentions grep -r AND separately
+        # mentions /Workspace in a totally unrelated context, but that combination
+        # inside a single `run_on_cluster` call is not a normal use case — Opus
+        # either does the walk or doesn't. Erring toward false-positive keeps
+        # this simple + prevents kernel damage.
+        _mentions_workspace_path = bool(
+            _re_scan.search(r'/(Workspace|aidp)\b', _active_code)
+        )
+
+        # 1. `grep -r` / `-R` / `-rl` / `-rn` (any -r variant) — combined with
+        #    a /Workspace mention. Matches argv AND shell forms uniformly.
+        if _mentions_workspace_path and _re_scan.search(
+            r'\bgrep\b[^\n]*?(?:-[rR]|["\']-[rR])[rRlLnN]*\b', _active_code,
+        ):
+            return ("BLOCKED: recursive grep (grep -r / -R / -rl / -rn) with a /Workspace or "
+                    "/aidp path mentioned anywhere in the submitted code — hangs the kernel "
+                    "indefinitely (FUSE mount, each readdir = one HTTP roundtrip). "
+                    "Use single-file grep — e.g. subprocess.run(['grep','-c','pattern', "
+                    "'/Workspace/known/single/file.ipynb']) — or the `explore_path` tool with a "
+                    "specific path, or `read_notebook_source` when you know the file. "
+                    "See FIX_PROMPT rules for the full list of banned patterns.")
+
+        # 2. `find` command combined with a /Workspace mention.
+        if _mentions_workspace_path and _re_scan.search(r'\bfind\b', _active_code):
+            return ("BLOCKED: `find` combined with a /Workspace or /aidp path mention — walks "
+                    "the FUSE tree same as `grep -r`, hangs the kernel. Use "
+                    "`os.path.exists(specific_path)` for existence checks or `explore_path` "
+                    "with a bounded directory.")
+
+        # 3. `ls -R` combined with a /Workspace mention.
+        if _mentions_workspace_path and _re_scan.search(r'\bls\b[^\n]*?-R[a-zA-Z]*\b', _active_code):
+            return ("BLOCKED: `ls -R` combined with a /Workspace or /aidp path mention — same "
+                    "FUSE-recursive hang. Use `os.listdir(specific_dir)` for a single directory "
+                    "or `explore_path` for a targeted lookup.")
+
+        # 4. pathlib.Path(...).rglob(...) — recursive glob at pathlib level.
+        #    Any use of .rglob is unsafe on FUSE regardless of target because the
+        #    "**" semantics walks the entire tree. Guard even without an explicit
+        #    /Workspace reference — Opus sometimes constructs the path via variable.
+        if _re_scan.search(r'\.rglob\s*\(', _active_code):
+            return ("BLOCKED: `.rglob()` recursively walks the filesystem — hangs on "
+                    "FUSE-mounted /Workspace or /aidp. Use `Path(specific_dir).glob('*')` (single "
+                    "level, NOT `**`) or `explore_path` for bounded traversal.")
+
+        # 5. pathlib .glob('**/...') — recursive glob explicit form.
+        if _re_scan.search(r"""\.glob\s*\(\s*["'][^"']*\*\*""", _active_code):
+            return ("BLOCKED: `.glob('**/...')` recursively walks the filesystem — hangs on "
+                    "FUSE-mounted /Workspace or /aidp. Use `.glob('*')` (single level) or "
+                    "`explore_path` for bounded traversal.")
+
+        # 6. `glob.glob('/Workspace/**', ...)` explicit-** form (complements the
+        #    existing recursive=True check above, which requires the keyword arg).
+        if _re_scan.search(r'''glob\.glob\s*\(\s*["'][^"']*/(Workspace|aidp)[^"']*\*\*''', _active_code):
+            return ("BLOCKED: `glob.glob('/Workspace/**', ...)` recursively walks the "
+                    "FUSE mount and hangs indefinitely. Use a bounded, single-level pattern or "
+                    "`explore_path` with a specific directory.")
         # Track any pip install commands
         for pkg in extract_pip_packages(code):
             _installed_packages.add(pkg)

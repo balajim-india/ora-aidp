@@ -399,6 +399,14 @@ class AIDPSession:
         self._ws_alive = False
         self._last_recv_time = 0
         self._listener_generation = 0
+        # Fix 5c v2 (2026-07-25): remember when AIDP's REST kernel-interrupt
+        # endpoint has already returned 404 for this session — subsequent
+        # timeouts will skip the interrupt HTTP call entirely, reducing log
+        # noise. AIDP doesn't currently expose the Jupyter-standard
+        # /kernels/{id}/interrupt endpoint (verified 2026-07-25 on Mumbai lake).
+        # Once we implement WS control-channel interrupt (Fix 7b follow-up),
+        # this flag becomes obsolete.
+        self._interrupt_unsupported = False
 
     async def connect(self):
         """Create a notebook session and connect the WebSocket."""
@@ -906,6 +914,85 @@ class AIDPSession:
             print(f"[WS] timeout msg_id={msg_id[:8]} elapsed={elapsed:.0f}s timeout={timeout}s")
             self._pending.pop(msg_id, None)
             self._outputs.pop(msg_id, None)
+            # ─── Fix 5c (2026-07-25): interrupt kernel on timeout ─────────────
+            # Historical bug: when execute() times out, we abandon the Python-side
+            # wait and return an error, BUT the kernel keeps executing the cell.
+            # Any subsequent execute_request queues behind that still-running
+            # operation and appears to hang with got_first_byte=False for hours.
+            # Real incident: Navi AutoFL 2026-07-25 lost 1.5 hours to this after
+            # an Opus run_on_cluster invocation submitted `grep -rl /Workspace/*`
+            # (a FUSE-recursive walk) that ran for 20+ min. The tool call timed
+            # out at 1200s; the grep kept running; the next guard cell queued
+            # behind it and never got its first byte. Cluster eventually
+            # auto-terminated instead of making progress.
+            #
+            # Fix: on timeout, actively send a Jupyter interrupt to the kernel
+            # BEFORE returning. This forces the kernel to abort the current cell
+            # (raising KeyboardInterrupt in Python, kill signal to any subprocess
+            # it spawned) and become responsive to the next execute request.
+            #
+            # Endpoint: POST /notebook/api/kernels/{kernel_id}/interrupt is the
+            # Jupyter-standard interrupt path. AIDP exposes the standard Jupyter
+            # notebook API under /workspaces/{ws}/notebook/api/... so this URL
+            # matches the pattern used elsewhere in this file (e.g. session
+            # creation at /notebook/api/sessions).
+            #
+            # Failure modes (all handled by try/except):
+            #   - Endpoint 404 (unsupported on this AIDP build): log and return
+            #     the timeout error as before — no worse than pre-fix.
+            #   - Network error / signer failure: log and return timeout error.
+            #   - Kernel already dead: interrupt POST fails, doesn't matter.
+            #
+            # Regression risk: none in the happy path (timeout is already an
+            # error condition, we only add work on that path). Existing callers
+            # see the same error return value; they only see the kernel actually
+            # become available for the next call afterwards.
+            # Fix 5c v2 (2026-07-25): skip the interrupt HTTP call if a prior
+            # timeout already discovered the endpoint returns 404 on this
+            # AIDP build. Reduces log noise (every 30s pool-session timeout
+            # was logging a 404) without changing behavior (the interrupt
+            # didn't do anything useful anyway when unsupported).
+            # Once WS control-channel interrupt lands (Fix 7b), this gets
+            # replaced with a real interrupt path that doesn't 404.
+            if self.kernel_id and self.signer and not self._interrupt_unsupported:
+                try:
+                    interrupt_url = (
+                        f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
+                        f"/workspaces/{self.workspace_id}/notebook/api/kernels/"
+                        f"{self.kernel_id}/interrupt"
+                    )
+                    r = requests.post(interrupt_url, auth=self.signer, timeout=15)
+                    if r.status_code in (200, 202, 204):
+                        print(f"[WS] kernel interrupt sent msg_id={msg_id[:8]} "
+                              f"kernel={self.kernel_id[:8]} HTTP {r.status_code}")
+                    elif r.status_code == 404:
+                        # Endpoint not available on this AIDP build. Log ONCE
+                        # (with context) and set flag so future timeouts don't
+                        # re-log the same 404. Original error return unchanged.
+                        print(f"[WS] kernel interrupt endpoint returned 404 — "
+                              f"AIDP build does not expose /kernels/{{id}}/interrupt. "
+                              f"Disabling further interrupt attempts for this session "
+                              f"(msg_id={msg_id[:8]}). Runaway cells rely on Fix 5a "
+                              f"(Opus prompt guardrail) and cluster-lifecycle recycle.")
+                        self._interrupt_unsupported = True
+                    else:
+                        # Other non-2xx (5xx, auth, etc.) — log body for debug,
+                        # do NOT flip the unsupported flag (transient error).
+                        print(f"[WS] kernel interrupt HTTP {r.status_code} "
+                              f"msg_id={msg_id[:8]} — subsequent execute may hang. "
+                              f"body: {r.text[:200]}")
+                    # Give the kernel a couple seconds to abort the running op
+                    # before the caller submits the next request. Empirically
+                    # Python interrupts propagate in <1s; subprocess kills take
+                    # a bit longer as SIGINT/SIGTERM/SIGKILL cascade. Skip the
+                    # sleep when we already know interrupt is unsupported —
+                    # no point waiting for something that didn't happen.
+                    if not self._interrupt_unsupported:
+                        time.sleep(2)
+                except Exception as _int_err:
+                    # Interrupt is best-effort. Log but return the timeout error.
+                    print(f"[WS] kernel interrupt attempt failed msg_id={msg_id[:8]}: "
+                          f"{type(_int_err).__name__}: {str(_int_err)[:200]}")
             return {"status": "error", "outputs": [{"type": "error",
                      "ename": "TimeoutError",
                      "evalue": f"Execution timed out after {timeout}s"}]}

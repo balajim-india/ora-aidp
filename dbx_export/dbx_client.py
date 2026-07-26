@@ -666,6 +666,57 @@ class DbxClient:
 
     # ─── Workspace file (binary) — for JARs in /Workspace/ ────────────
 
+    # ─── Fix 7i (2026-07-25): workspace folder listing ────────────────
+    def list_workspace_folder(self, dbx_path: str) -> List[Dict[str, Any]]:
+        """List items in a Databricks workspace folder.
+
+        Returns a list of dicts with `path` and `object_type` (NOTEBOOK, FILE,
+        DIRECTORY, REPO, LIBRARY, ...). Empty list if the folder doesn't exist
+        or is inaccessible — the caller can no-op cleanly.
+
+        Used by the dependency resolver to discover SIBLING .py module files
+        that live next to a notebook (e.g. HelperFunctions/constants.py which
+        HelperFunctions.ipynb star-imports). Those files aren't reachable via
+        %run scanning, so we list the notebook's parent folder and export any
+        .py we find. Cheap: one HTTP call per unique folder.
+        """
+        api_path = _export_api_path(dbx_path)
+        url = f"{self.config.base_url('2.0')}/workspace/list"
+        try:
+            r = requests.get(url, params={"path": api_path}, **self.config.http_kwargs(),
+                             timeout=60)
+        except requests.exceptions.RequestException as e:
+            # A network hiccup here shouldn't abort the whole export — the
+            # notebook itself already exported successfully. Log and return
+            # empty so processing continues.
+            print(f"[dbx_export] WARN: list_workspace_folder({dbx_path}) network "
+                  f"error: {e} — treating folder as empty")
+            return []
+        if r.status_code == 404:
+            # Folder doesn't exist (perhaps the notebook's parent path doesn't
+            # exist as a listable folder — happens for /Repos entries under
+            # certain workspace layouts). Not an error for our purposes.
+            return []
+        if r.status_code != 200:
+            print(f"[dbx_export] WARN: list_workspace_folder({dbx_path}) HTTP "
+                  f"{r.status_code}: {r.text[:200]} — treating as empty")
+            return []
+        try:
+            body = r.json()
+        except ValueError:
+            print(f"[dbx_export] WARN: list_workspace_folder({dbx_path}) non-JSON "
+                  f"body — treating as empty")
+            return []
+        objects = body.get("objects", []) or []
+        # Normalise: each entry MUST have `path` and `object_type`; drop others
+        # so callers can't accidentally read stale fields.
+        return [
+            {"path": o.get("path", ""), "object_type": o.get("object_type", "")}
+            for o in objects
+            if o.get("path")
+        ]
+
+
     def export_workspace_file(self, dbx_path: str) -> bytes:
         """Export a non-notebook file from the DBX workspace (jar, sh, etc.).
 

@@ -552,6 +552,29 @@ class DependencyResolver:
             if not node.is_notebook:
                 continue
 
+            # ── Fix 7i (2026-07-25): discover sibling .py modules ────────
+            # A notebook can reference a Python module that lives NEXT TO IT
+            # on disk (star-import: `from HelperFunctions.constants import *`
+            # or a fully-qualified `import` where the top segment is a
+            # workspace-folder name). Those .py files are NOT reachable via
+            # %run scanning — %run is for other NOTEBOOKS, not Python modules.
+            # Without this discovery step, dbx_export silently drops them,
+            # and at migration time the star-import fails on the AIDP cluster
+            # (module not on sys.path) — producing NameErrors on any symbol
+            # the module was supposed to provide. Root cause of the Navi
+            # AutoFL APP_SOURCE_NAME cascade 2026-07-25.
+            #
+            # Strategy: for each notebook, list its parent DBX folder and
+            # enqueue any FILE-type .py sibling as a new "py_sibling" node.
+            # It gets exported through the same utility path as
+            # workspace-referenced .py files (is_notebook=False), uploaded
+            # to AIDP as-is by phase2_upload_notebooks, and lands next to
+            # the notebook on AIDP so Python's implicit-import (workspace
+            # folder on sys.path) finds it.
+            new_siblings = self._discover_sibling_py_modules(g, node, p)
+            for _sp in new_siblings:
+                nb_queue.append(_sp)
+
             for target in extract_run_targets(node.nb_dict, p, log=self.log):
                 # %run children of a git-backed notebook are typically also
                 # in the same repo — inherit the parent's git context. BUT
@@ -612,6 +635,123 @@ class DependencyResolver:
         return g
 
     # ─── Enqueue helpers ─────────────────────────────────────────────
+
+    def _discover_sibling_py_modules(
+        self, g: Graph, notebook_node: NotebookNode, dbx_path: str,
+    ) -> List[str]:
+        """List the notebook's parent folder and enqueue any .py sibling files.
+
+        Returns the list of newly-enqueued sibling paths so the caller can
+        push them onto the BFS queue. Existing entries (already in
+        g.notebooks) get a `referenced_by` update but aren't re-queued.
+
+        Sibling files are enqueued as NotebookNode with role="py_sibling"
+        so the BFS export step handles them via the existing utility path
+        (export_notebook returns is_notebook=False for a plain .py; the
+        upload step in phase2_upload_notebooks routes to aidp.upload_file
+        preserving the .py extension).
+
+        Failures listing the folder are non-fatal: a missing folder or a
+        network hiccup just yields an empty list, and the notebook itself
+        exports normally. Log so the operator can spot a pattern.
+
+        Path resolution:
+          - Git-backed nodes: parent folder in the GitHub repo. Use
+            `list_github_dir` (already cached). Sibling DBX paths are
+            constructed by replacing the notebook's basename with the .py
+            filename — inheriting the notebook's parent path and git owner/
+            repo/branch context.
+          - Workspace-only nodes: parent folder in the workspace API. Use
+            the new `list_workspace_folder` on DbxClient. Sibling DBX paths
+            come directly from the API response.
+        """
+        if "/" not in dbx_path:
+            return []
+        parent_path = dbx_path.rsplit("/", 1)[0]
+        # Root-level notebooks would list the whole workspace root — skip.
+        # `""` from workspace-root split; `"/"` from a single-slash prefix.
+        if not parent_path or parent_path == "/":
+            return []
+
+        # Cache scan-per-parent — some notebook folders host many notebooks,
+        # and each would re-list the same folder without this guard.
+        if not hasattr(self, "_sibling_parent_scanned"):
+            self._sibling_parent_scanned = set()
+        # Cache key includes git context so a git-backed and workspace-backed
+        # notebook that happen to share a parent path (edge case) both scan.
+        cache_key = (
+            parent_path,
+            notebook_node.git_owner,
+            notebook_node.git_repo,
+            notebook_node.git_branch,
+        )
+        if cache_key in self._sibling_parent_scanned:
+            return []
+        self._sibling_parent_scanned.add(cache_key)
+
+        py_sibling_paths: List[str] = []
+
+        if notebook_node.git_owner and notebook_node.git_repo:
+            # Git listing — `list_github_dir` returns {stem: filename}. Take
+            # every filename whose full form ends in .py.
+            try:
+                entries = self.dbx.list_github_dir(
+                    notebook_node.git_owner, notebook_node.git_repo,
+                    parent_path, notebook_node.git_branch or "main",
+                )
+            except DbxExportError as e:
+                self.log(f"  [sibling-scan] git list failed for {parent_path}: {e}")
+                return []
+            for stem, filename in entries.items():
+                if filename.endswith(".py"):
+                    # Sibling DBX path = parent + / + stem (no extension —
+                    # matches how DBX addresses notebooks; export step will
+                    # add the .py bytes verbatim).
+                    py_sibling_paths.append(f"{parent_path}/{stem}")
+        else:
+            # Workspace listing — API returns {path, object_type} pairs.
+            try:
+                entries = self.dbx.list_workspace_folder(parent_path)
+            except DbxExportError as e:
+                self.log(f"  [sibling-scan] workspace list failed for {parent_path}: {e}")
+                return []
+            except Exception as e:
+                # Defensive: any other client-side error (network, etc.) shouldn't
+                # abort the whole export. Log and skip discovery for this folder.
+                self.log(f"  [sibling-scan] workspace list error for {parent_path}: {e}")
+                return []
+            for entry in entries:
+                obj_type = entry.get("object_type", "")
+                sibling_path = entry.get("path", "")
+                # DBX FILE type with a .py extension is a Python source
+                # module. NOTEBOOK type on a .py path (rare) is a converted
+                # SOURCE-format notebook and gets handled via the %run graph
+                # already, so skip it here to avoid duplicates.
+                if obj_type == "FILE" and sibling_path.endswith(".py"):
+                    py_sibling_paths.append(sibling_path)
+
+        newly_enqueued: List[str] = []
+        for sp in py_sibling_paths:
+            if sp in g.notebooks:
+                # Already known (referenced elsewhere). Just annotate the
+                # ref so audit trails show the sibling relationship.
+                g.notebooks[sp].referenced_by.append(f"sibling-of:{dbx_path}")
+                continue
+            node = NotebookNode(
+                dbx_path=sp,
+                role="py_sibling",
+                referenced_by=[f"sibling-of:{dbx_path}"],
+                git_owner=notebook_node.git_owner,
+                git_repo=notebook_node.git_repo,
+                git_branch=notebook_node.git_branch,
+                # is_notebook defaults to True but will be overwritten by
+                # export step to False for plain .py — that's fine.
+            )
+            g.notebooks[sp] = node
+            newly_enqueued.append(sp)
+            self.log(f"  [sibling] {sp} (sibling of {dbx_path.rsplit('/', 1)[-1]})")
+
+        return newly_enqueued
 
     def _enqueue_notebook(
         self,

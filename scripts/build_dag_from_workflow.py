@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import uuid
 
@@ -106,6 +107,63 @@ def _get_region(lake_ocid):
     parts = lake_ocid.split(".")
     region_code = parts[3] if len(parts) > 3 else "bom"
     return REGION_MAP.get(region_code, "ap-mumbai-1")
+
+
+def fetch_run_parameters(workspace_id, run_key, lake_ocid=DEFAULT_LAKE_OCID,
+                         oci_profile=DEFAULT_OCI_PROFILE):
+    """Fetch job-run parameters from AIDP.
+
+    GET /workspaces/{ws}/jobRuns/{run_key}
+    Returns dict: {parameter_name: value_str}. Empty dict on any error
+    (fail-soft — allows DAG build to continue with placeholder params).
+
+    Fix 6 (2026-07-25) — used by --params-from-run: extract the exact
+    parameter values a prior successful production run received at trigger
+    time. This closes the gap identified during Navi AutoFL migration
+    (2026-07-25) where the workflow spec had no static task parameters
+    but the notebooks read 11 widgets that only an external orchestrator
+    populated at trigger time. Without those values, migration wastes
+    hours retrying widgets that can never be resolved.
+
+    The parameters returned come from the run's top-level `parameters`
+    field — same one populated by the trigger caller (Airflow /
+    external notebook / API call). Task-level parameters (usually empty
+    for this pattern) are NOT merged in; if you need them, they're
+    already captured by extract_tasks_from_job() into task.parameters.
+    """
+    if not run_key:
+        return {}
+    config, signer = get_oci_signer(oci_profile)
+    region = _get_region(lake_ocid)
+    base_url = f"https://aidp.{region}.oci.oraclecloud.com/20240831"
+    # NOTE: `jobRuns` endpoint (verified 2026-07-25) — the alternative
+    # /jobs/{key}/runs/{run_key} returns 404 for cross-workflow runs
+    # (a run may belong to a workflow different from the one you're
+    # currently migrating; jobRuns is workflow-agnostic).
+    url = f"{base_url}/dataLakes/{lake_ocid}/workspaces/{workspace_id}/jobRuns/{run_key}"
+    try:
+        resp = http_requests.get(
+            url, auth=signer, headers={"Content-Type": "application/json"},
+            timeout=60,
+        )
+    except Exception as _fetch_err:
+        print(f"WARNING: fetch_run_parameters({run_key}) network error: "
+              f"{type(_fetch_err).__name__}: {_fetch_err}")
+        return {}
+    if resp.status_code != 200:
+        print(f"WARNING: fetch_run_parameters({run_key}) HTTP {resp.status_code}: "
+              f"{resp.text[:200]}")
+        return {}
+    d = resp.json()
+    params = {}
+    for p in d.get("parameters", []) or []:
+        if not isinstance(p, dict):
+            continue
+        name = p.get("name") or p.get("key")
+        value = p.get("value")
+        if name is not None:
+            params[str(name)] = "" if value is None else str(value)
+    return params
 
 
 def extract_tasks_from_job(job_data):
@@ -332,6 +390,149 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
     return run_deps
 
 
+# ─── Fix 4 (2026-07-25): widget/parameter observability ──────────────────
+#
+# Rationale: complements the runtime fail-fast in job_migrate.py's
+# process_notebook (Fix 5b). Here we surface the SAME information at
+# DAG-build time so operators can see BEFORE launching migration:
+#   - Which widgets each task's notebook reads
+#   - Which of those have call-site defaults (safe if unresolved)
+#   - Which are dynamic (widgets.get(var_name) — unresolvable statically)
+#   - Which have declared defaults from in-source widgets.text(K, D)
+#
+# Regex constants MIRROR the ones in scripts/job_migrate.py's
+# extract_widget_reads_and_decls() — kept in sync manually. The
+# alternative (importing job_migrate.py) drags heavy dependencies
+# into the DAG builder start-up; a small duplication of ~10 regex
+# lines is the pragmatic trade-off.
+
+_WIDGET_READ_RE_QUOTED = re.compile(
+    # Matches: dbutils.widgets.get("X") | .get('X')
+    #          oidlUtils.notebook.get_parameters().get("X"|'X')
+    #          oidlUtils.parameters.getParameter("X"|'X')
+    r'''(?:dbutils\.widgets\.get|'''
+    r'''oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get|'''
+    r'''oidlUtils\.parameters\.getParameter)\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1'''
+)
+_WIDGET_READ_HAS_DEFAULT_RE = re.compile(
+    # Same match + a comma after the name (2-arg form) → has default at call site
+    r'''(?:oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get|'''
+    r'''oidlUtils\.parameters\.getParameter)\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,'''
+)
+_WIDGET_DECL_RE = re.compile(
+    # dbutils.widgets.{text|dropdown|combobox|multiselect}("K", "default", ...)
+    r'''dbutils\.widgets\.(?:text|dropdown|combobox|multiselect)\s*\(\s*'''
+    r'''(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,\s*(['"])([^'"]*)\3'''
+)
+_WIDGET_READ_DYNAMIC_RE = re.compile(
+    # Matches: dbutils.widgets.get(var_name) or f"prefix_{env}" — non-quoted arg
+    r'''(?:dbutils\.widgets\.get|'''
+    r'''oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get|'''
+    r'''oidlUtils\.parameters\.getParameter)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|f['"])'''
+)
+
+
+def _strip_line_comments(src):
+    """Strip `#`-prefixed comment lines so a commented widget call is not
+    treated as an active read. Mirrors _active_lines() in job_migrate.py."""
+    if not src:
+        return ""
+    return "\n".join(
+        ln for ln in src.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    )
+
+
+async def extract_widget_reads_from_notebook(session, aidp_path):
+    """Read a notebook from the cluster, extract widget reads + declarations.
+
+    Returns:
+      {
+        "reads": [{"name": str, "has_call_site_default": bool}],
+        "declarations": {name: default},
+        "dynamic": [str],   # unresolvable dynamic accesses
+      }
+
+    Uses the same cluster session as the rest of the DAG builder — one
+    file read per notebook. Fail-soft: any error returns empty dicts so
+    a bad notebook doesn't crash the whole DAG build.
+    """
+    try:
+        code = (
+            "import json, builtins\n"
+            f"with builtins.open({aidp_path!r}) as _f: print(_f.read())\n"
+        )
+        result = await run(session, code, timeout=60)
+        raw = unwrap(result.get("outputs", []))
+        nb = json.loads(raw)
+    except Exception as _e:
+        return {"reads": [], "declarations": {}, "dynamic": [], "error": str(_e)[:120]}
+
+    reads_names = set()             # names read WITHOUT call-site default
+    reads_with_default = set()      # names read WITH call-site default
+    declarations = {}
+    dynamic = set()
+
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = cell.get("source", "")
+        if isinstance(src, list):
+            src = "".join(src)
+        active = _strip_line_comments(src)
+        if not active.strip():
+            continue
+
+        # Widget declarations satisfy later reads within this notebook
+        for m in _WIDGET_DECL_RE.finditer(active):
+            declarations[m.group(2)] = m.group(4)
+
+        # Reads with a call-site default first (subset of all reads)
+        for m in _WIDGET_READ_HAS_DEFAULT_RE.finditer(active):
+            reads_with_default.add(m.group(2))
+
+        # All reads (with or without default). Overlap handled below.
+        for m in _WIDGET_READ_RE_QUOTED.finditer(active):
+            reads_names.add(m.group(2))
+
+        # Dynamic (variable / f-string arg) — unresolvable statically
+        for m in _WIDGET_READ_DYNAMIC_RE.finditer(active):
+            snippet = m.group(1)
+            if snippet.startswith(("'", '"')):
+                continue  # already handled by quoted regex
+            dynamic.add(snippet)
+
+    # Assemble reads list: distinguish those with/without call-site default
+    reads_list = []
+    for name in sorted(reads_names):
+        reads_list.append({
+            "name": name,
+            "has_call_site_default": name in reads_with_default,
+        })
+
+    return {
+        "reads": reads_list,
+        "declarations": declarations,      # in-source widgets.text(K, D)
+        "dynamic": sorted(dynamic),        # unresolvable dynamic reads
+    }
+
+
+async def discover_widget_reads_for_tasks(session, tasks):
+    """For each task notebook, populate widget_reads via extraction.
+
+    Runs sequentially through the tasks to keep cluster-read load
+    predictable (each task = one small file read).
+    Returns {task_key: widget_info_dict}.
+    """
+    result = {}
+    for t in tasks:
+        info = await extract_widget_reads_from_notebook(
+            session, t["notebook_path"]
+        )
+        result[t["task_key"]] = info
+    return result
+
+
 # ─── DAG Building ───────────────────────────────────────────────────
 
 def build_execution_layers(tasks):
@@ -368,10 +569,28 @@ def build_execution_layers(tasks):
     return layers
 
 
-def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix=""):
+def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix="",
+                   widget_reads=None, run_parameters=None):
     """Build manifest compatible with job_migrate.py.
 
     Uses the AIDP workflow's task structure + %run deps.
+
+    Fix 4 (2026-07-25): if `widget_reads` (from discover_widget_reads_for_tasks)
+    is provided, attach `widget_reads`, `widget_declarations`, `dynamic_widget_reads`
+    to each task entry. This is purely additive: existing manifest consumers
+    ignore unknown fields (all use `.get(K, default)` on task entries).
+
+    Fix 6 (2026-07-25): if `run_parameters` (from --params-from-run) is provided,
+    populate the DAG's `jobs[0].parameters` field with the union of:
+      - All widget names read by any task (from widget_reads) — with values
+        from run_parameters when the name matches, else empty string
+      - All entries in run_parameters (some runs pass extra params not read
+        as widgets — e.g. flow-control variables read by scala cells or
+        used only in shell scripts we didn't parse)
+    Widgets that already have a call-site default OR an in-source declaration
+    with default are SKIPPED — those are already safe without a caller value.
+    A parallel `parameters_meta` dict records the source of each parameter
+    for audit trail (run vs empty-placeholder vs workflow-static).
     """
     task_entries = []
     for task in tasks:
@@ -399,6 +618,19 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix=""):
         if key in run_deps:
             task_entry["run_deps"] = run_deps[key]
 
+        # Fix 4: attach widget info if the discovery phase ran
+        if widget_reads and key in widget_reads:
+            _wi = widget_reads[key]
+            # Only attach non-empty fields to keep manifest tidy
+            if _wi.get("reads"):
+                task_entry["widget_reads"] = _wi["reads"]
+            if _wi.get("declarations"):
+                task_entry["widget_declarations"] = _wi["declarations"]
+            if _wi.get("dynamic"):
+                task_entry["dynamic_widget_reads"] = _wi["dynamic"]
+            if _wi.get("error"):
+                task_entry["widget_reads_error"] = _wi["error"]
+
         task_entries.append(task_entry)
 
     # Derive root from common prefix of all notebook paths
@@ -420,6 +652,72 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix=""):
         if isinstance(p, dict):
             job_params[p.get("key", p.get("name", ""))] = p.get("value", "")
 
+    # ── Fix 6 (2026-07-25): auto-populate widget/run params ──────────────
+    # If --params-from-run was provided (run_parameters non-empty), OR if we
+    # discovered widget reads (widget_reads populated), aggregate them here.
+    # Result: jobs[0].parameters contains every param name the operator MIGHT
+    # need to provide, either with a real value (from the prior run) or an
+    # empty-string placeholder they can override in the DAG file.
+    #
+    # A `parameters_meta` audit trail records the origin of each param:
+    #   - "run:<run_key>"  → value came from --params-from-run
+    #   - "empty:widget"   → widget name discovered but no run value; empty placeholder
+    #   - "workflow"       → from the workflow spec's job.parameters (static)
+    # Existing DAG consumers only read `parameters`; they never look at
+    # `parameters_meta`, so this is purely additive.
+    parameters_meta: Dict[str, Dict[str, Any]] = {}
+    for k, v in job_params.items():
+        parameters_meta[k] = {"source": "workflow", "widget": False, "value_present": True}
+
+    _run_params = run_parameters or {}
+    # Names of widgets that are ALREADY SAFE (no external value needed):
+    #   - call-site default: get_parameters().get("K", default) — Python
+    #     supplies its own fallback
+    #   - in-source declaration: dbutils.widgets.text("K", "default")
+    _widget_names_safe_without_value: set = set()
+    _widget_names_needing_value: set = set()
+    if widget_reads:
+        for _key, _wi in widget_reads.items():
+            for _r in _wi.get("reads", []) or []:
+                _wname = _r.get("name")
+                if not _wname:
+                    continue
+                if _r.get("has_call_site_default"):
+                    _widget_names_safe_without_value.add(_wname)
+                else:
+                    _widget_names_needing_value.add(_wname)
+            for _dname in (_wi.get("declarations") or {}):
+                _widget_names_safe_without_value.add(_dname)
+    # A widget can appear in BOTH sets across different tasks (e.g. one task
+    # calls .get("K", default), another calls .get("K")). Treat it as needing
+    # a value — the strict caller wins. This avoids false-safe assumptions.
+    _widget_names_needing_value |= (_widget_names_needing_value - _widget_names_safe_without_value)
+
+    # 1) Populate widget names that need a value
+    for _wname in sorted(_widget_names_needing_value):
+        if _wname in job_params:
+            # workflow spec already provided it; leave workflow value + meta
+            continue
+        if _wname in _run_params:
+            job_params[_wname] = _run_params[_wname]
+            parameters_meta[_wname] = {"source": "run", "widget": True, "value_present": True}
+        else:
+            # No value known — empty-string placeholder so operator sees the
+            # name in the DAG and can override in-file.
+            job_params[_wname] = ""
+            parameters_meta[_wname] = {"source": "empty:widget", "widget": True, "value_present": False}
+
+    # 2) Include any run params that WEREN'T detected as widget reads.
+    #    Reason: some params are consumed in ways we don't statically parse
+    #    (Scala cells, shell scripts, spark.conf lookups). Better to include
+    #    than to silently drop — extra keys in manifest_params.json are
+    #    harmless if no one reads them.
+    for _rname, _rvalue in _run_params.items():
+        if _rname in job_params:
+            continue  # already populated above
+        job_params[_rname] = _rvalue
+        parameters_meta[_rname] = {"source": "run", "widget": False, "value_present": True}
+
     # Default cluster from jobClusters (first cluster if multiple)
     job_clusters = job_data.get("jobClusters", [])
     default_cluster = None
@@ -437,6 +735,11 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix=""):
         "parameters": job_params,
         "execution_layers": layers,
     }
+    # Attach parameters_meta only if we actually populated any (i.e. widget
+    # reads or --params-from-run gave us content). Empty dict adds noise for
+    # legacy workflows with no widgets and no run params.
+    if parameters_meta:
+        job_entry["parameters_meta"] = parameters_meta
     if default_cluster:
         job_entry["default_cluster"] = default_cluster
 
@@ -477,6 +780,17 @@ async def main():
                              "If omitted, auto-derived from the first task's notebook path "
                              "in the workflow (regex: ^(/Workspace/.*?)/notebooks/). "
                              "Fails loud if derivation fails.")
+    parser.add_argument("--params-from-run", default=None, metavar="RUN_KEY",
+                        help="Fix 6: fetch the `parameters` from a prior successful AIDP job "
+                             "run and populate the DAG's jobs[0].parameters with those "
+                             "values. Also adds every widget name read by any task "
+                             "(from widget_reads discovery) — with an empty-string "
+                             "placeholder if no matching run value — so the operator can "
+                             "see the full set of overridable params directly in the DAG. "
+                             "Use when the workflow trigger receives params from an "
+                             "external orchestrator (Airflow / notebook.run) instead of "
+                             "from static task base_parameters. RUN_KEY = the AIDP job run "
+                             "UUID (GET /jobRuns/{RUN_KEY}).")
     # AIDP environment
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None,
                         help="AIDP data lake OCID (required)")
@@ -557,6 +871,19 @@ async def main():
     print("\nScanning %run dependencies...")
     run_deps = await discover_run_deps_for_tasks(session, tasks, base_prefix)
 
+    # ── Step 4b (Fix 4): scan each task notebook for widget/parameter reads ──
+    # This surfaces widget dependencies BEFORE migration starts. Reads that
+    # can't be resolved from base_parameters, workflow parameters, --param
+    # CLI, or in-source widgets.text() defaults would otherwise cause the
+    # migrated notebook to fail on eval(None) / NameError cascades at run
+    # time (per Navi AutoFL 2026-07-25 root-cause analysis).
+    # Attached to each task entry in the manifest; consumers use .get(...) so
+    # this is a purely additive schema change.
+    print("\nScanning widget parameter reads...")
+    widget_reads = await discover_widget_reads_for_tasks(session, tasks)
+    _total_widgets = sum(len(v.get("reads", [])) for v in widget_reads.values())
+    print(f"Widget reads: {_total_widgets} total across {len(tasks)} task(s)")
+
     await session.close()
 
     # Check for missing external deps
@@ -570,6 +897,27 @@ async def main():
         print("\nJob cannot proceed — all %run dependencies must exist.")
         print("Upload the missing notebooks to the workspace and retry.")
         sys.exit(1)
+
+    # ── Step 4c (Fix 6): fetch parameters from a prior successful run ──
+    # Called when --params-from-run <RUN_KEY> is provided. Populates every
+    # widget name (from Fix 4 extraction) with the value that run received
+    # from its external trigger, closing the gap where the workflow spec
+    # itself has no static params.
+    run_parameters = {}
+    if args.params_from_run:
+        print(f"\nFetching parameters from run: {args.params_from_run}")
+        run_parameters = fetch_run_parameters(
+            args.workspace_id, args.params_from_run,
+            lake_ocid=args.lake_ocid, oci_profile=args.oci_profile,
+        )
+        if run_parameters:
+            print(f"Run parameters found: {len(run_parameters)} key(s): "
+                  f"{sorted(run_parameters.keys())}")
+        else:
+            print(f"WARNING: no parameters retrieved from run "
+                  f"{args.params_from_run} — the manifest's parameters will "
+                  f"still be populated from widget-read names (with empty "
+                  f"placeholders), but you'll need to fill in values manually.")
 
     # ── Step 5: Build execution layers ──
     layers = build_execution_layers(tasks)
@@ -594,7 +942,9 @@ async def main():
         return
 
     # ── Step 6: Build and write manifest ──
-    manifest = build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix)
+    manifest = build_manifest(job_name, tasks, layers, run_deps, job_data,
+                              base_prefix, widget_reads=widget_reads,
+                              run_parameters=run_parameters)
 
     total_tasks = len(manifest["jobs"][0]["tasks"])
     print(f"\nJob: {job_name}")

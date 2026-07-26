@@ -167,10 +167,23 @@ AIDP_SPARK_VERSION = "3.5.0"
 # hadoop configs, custom listener classes whose JARs we haven't exported, etc.
 # We drop anything matching the patterns below and report what was dropped.
 
-# Env-var keys to drop outright.
+# Env-var keys to drop outright. Every entry here is a DBX-runtime artifact
+# (not customer workload tuning) — the customer didn't "tune" these for their
+# job, DBX just injects them into the cluster spec as part of its runtime
+# bootstrap. Porting them silently to AIDP creates confusing dead-freight at
+# best and JVM/Python-path mismatches at worst.
 _DROP_ENV_KEYS = {
     "PYSPARK_PYTHON",          # /databricks/python3/bin/python3 — wrong on AIDP
     "PYSPARK_DRIVER_PYTHON",
+    # Databricks Java runtime selector — DBX bootstrap reads this to pick
+    # /databricks/jdk/<jname>/ on the runtime image (e.g. zulu11-ca-amd64 =
+    # Azul Zulu OpenJDK 11 AMD64). AIDP has no such mechanism; setting JNAME
+    # on the AIDP cluster is at best dead-freight, and at worst a downstream
+    # shell script may grep for JNAME and pick a wrong JVM path.
+    # Observed on Navi AutoFL export 2026-07-25: JNAME=zulu11-ca-amd64 landed
+    # in sparkEnvVariables and did nothing useful. Filed as an unconditional
+    # drop because it's a DBX artifact, not customer tuning.
+    "JNAME",
 }
 
 # Spark properties AIDP reserves for internal use. Overriding any of them fails
@@ -198,6 +211,55 @@ _RESERVED_CONF_KEYS = {
     "spark.jars.repositories",
     "spark.jars.ivysettings",
     "spark.jars.excludes",
+}
+
+# ABSOLUTE MEMORY-SIZING KEYS — DROP UNCONDITIONALLY.
+# These specify raw byte/gigabyte values (spark.executor.memory=30g etc.) that
+# were tuned for the DBX cluster's specific shape (e.g. r-fleet.4xlarge with
+# 16 vCPU / 128 GB). Copying them to AIDP is unsafe because:
+#   1. AIDP shape is typically different (e.g. amd.generic 8 OCPU / 128 GB
+#      driver, 4 OCPU / 64 GB workers). Absolute values sized for DBX
+#      oversubscribe the smaller AIDP worker (30g executor + 11g overhead
+#      = 41g on a 64GB worker leaves too little for OS/YARN reserve).
+#   2. AIDP already sizes executor/driver memory from driverShapeConfig /
+#      workerShapeConfig, with overhead as a percentage via
+#      spark.executor.memoryOverheadFactor / spark.driver.memoryOverheadFactor
+#      (both set to 0.2 in RECOMMENDED_SPARK_CONFIG). Those percentages scale
+#      correctly to any shape; the absolute values don't.
+#   3. spark.driver.maxResultSize=0 (unlimited) is a DBX default that removes
+#      the runaway-collect() protection. AIDP has a sane default cap.
+# These are DBX-shape ARTIFACTS, not workload tuning — the customer picked a
+# DBX INSTANCE TYPE; the memory numbers followed automatically. Dropping them
+# lets AIDP's shape-based sizing apply cleanly.
+# Observed on Navi AutoFL export 2026-07-25 where the DBX absolute values
+# would have oversubscribed the AIDP 64GB worker.
+# NOTE: keys are stored LOWERCASED so membership tests can use `k.lower()`.
+_DROP_ABSOLUTE_MEMORY_KEYS = {
+    "spark.executor.memory",
+    "spark.executor.memoryoverhead",
+    "spark.driver.memory",
+    "spark.driver.memoryoverhead",
+    "spark.driver.maxresultsize",
+}
+
+# JVM extra-options — DROP UNCONDITIONALLY.
+# spark.executor.extraJavaOptions / spark.driver.extraJavaOptions carry
+# JVM tuning flags (e.g. -XX:G1HeapRegionSize=32m, -XX:+UseG1GC,
+# -Djava.io.tmpdir=/local_disk0/tmp). Every value here is DBX-runtime
+# provenance: DBX ships specific flags for their JDK build and their
+# node hardware. Porting them to AIDP's different JVM/hardware has
+# undefined impact and is very hard to reason about after the fact:
+#   - A flag that's benign on DBX Zulu 11 might interact badly with
+#     AIDP's JDK version or GC tuning.
+#   - DBX-specific paths (/databricks/, /local_disk0/) fail on AIDP.
+# Better to drop entirely. If the operator has a genuine AIDP-side
+# JVM tuning need, they can add it explicitly post-migration.
+# Observed on Navi AutoFL: -XX:G1HeapRegionSize=32m appeared in
+# spark.executor.extraJavaOptions; benign in isolation but no way to
+# verify it's safe with AIDP's G1GC defaults.
+_DROP_JVM_OPT_KEYS = {
+    "spark.executor.extrajavaoptions",
+    "spark.driver.extrajavaoptions",
 }
 
 # Substrings matched (case-insensitive) against Spark conf keys.
@@ -235,10 +297,130 @@ _POSITIVE_INT_CONF_KEYS = {
 # intent to AIDP's platform-native Adaptive Query Execution. This preserves the
 # customer's tuning on the target platform instead of silently losing it.
 _ADAPTIVE_INTENT_VALUES = {"auto", "adaptive", "dynamic"}
-_ADAPTIVE_QUERY_EXEC_CONF: Dict[str, str] = {
-    "spark.sql.adaptive.enabled": "true",
-    "spark.sql.adaptive.coalescePartitions.enabled": "true",
-}
+# HISTORICAL NOTE: this dict used to inject
+#     "spark.sql.adaptive.enabled": "true",
+#     "spark.sql.adaptive.coalescePartitions.enabled": "true"
+# but BOTH of those keys default to "true" on Spark 3.2+, and AIDP runs Spark
+# 3.5. Injecting them explicitly is a no-op that just clutters the effective
+# cluster config and makes it harder to see what was actually customer-tuned
+# vs platform default. The size-tuning AQE keys
+# (spark.sql.adaptive.advisoryPartitionSizeInBytes,
+#  spark.sql.adaptive.coalescePartitions.minPartitionSize) DO differ from
+# platform defaults and live in RECOMMENDED_SPARK_CONFIG at the top of the
+# module — they still apply unconditionally.
+#
+# We keep _ADAPTIVE_QUERY_EXEC_CONF as an (intentionally empty) dict + the
+# translation code path so the operator log still shows the "auto → AQE"
+# intent was recognized. The behavior is unchanged since AIDP has AQE on by
+# default.
+_ADAPTIVE_QUERY_EXEC_CONF: Dict[str, str] = {}
+
+
+# ─── Value-type inference + validation helpers (auto-heal support) ──────────
+#
+# These helpers back the three-tier RECOMMENDED_SPARK_CONFIG merge in
+# convert_dbx_cluster(): given our RECOMMENDED value for a key, infer what
+# TYPE the customer's DBX value should also have, and check whether it does.
+# If not, we can attempt cleanup or fall back to the recommended default.
+#
+# Only used for auto-heal — no other call sites in the module. If auto-heal
+# is ever reverted, these three helpers can be removed together.
+
+# Spark "size" values are digits + a required magnitude letter (k/m/g/t),
+# optionally followed by "b" (bytes suffix, e.g. "512mb"). We REQUIRE the
+# magnitude letter — a plain "50000" is not a size, it's a raw int (e.g.
+# spark.sql.execution.arrow.maxRecordsPerBatch = 50000 is a record count).
+# Case-insensitive to accept "512M" / "1G" the same as "512m" / "1g".
+_SIZE_VALUE_REGEX = re.compile(r"^\d+[kmgtKMGT](?:b|B)?$")
+
+
+def _infer_recommended_value_type(rec_v: Any) -> str:
+    """Classify a RECOMMENDED_SPARK_CONFIG default value into one of five
+    types so we can validate the customer's DBX value against the same shape.
+    Returns: 'bool' | 'size' | 'int' | 'float' | 'string'.
+
+    Check order is deliberate:
+      - 'bool' first (literal 'true'/'false' would fail every downstream regex
+        anyway, but explicit ordering makes the code easier to follow).
+      - 'size' before 'int' because our size values have a required unit letter
+        that a pure-int check would reject anyway; ordering here just makes the
+        classification unambiguous when reading the function.
+      - 'int' before 'float' because int(x) accepts a strict subset of what
+        float(x) accepts; we want the tighter type when it applies.
+      - 'string' as the catch-all for anything we can't parse (class names,
+        arbitrary tokens). No validation applies to string type.
+    """
+    s = str(rec_v).strip()
+    if s.lower() in ("true", "false"):
+        return "bool"
+    if _SIZE_VALUE_REGEX.match(s):
+        return "size"
+    try:
+        int(s)
+        return "int"
+    except (ValueError, TypeError):
+        pass
+    try:
+        float(s)
+        return "float"
+    except (ValueError, TypeError):
+        pass
+    return "string"
+
+
+def _matches_expected_type(v: Any, expected_type: str) -> bool:
+    """True iff the value `v` is a well-formed instance of `expected_type`.
+
+    Deliberately does NOT normalize: 'TRUE' and 'true' both return True but
+    the caller keeps the original casing. Reason: some downstream Spark/JVM
+    parsers historically checked case-sensitively; auto-normalizing risks
+    breaking a customer who deliberately typed 'TRUE'. The auto-heal path is
+    for MALFORMED values, not for cosmetic casing.
+    """
+    s = str(v).strip()
+    if expected_type == "bool":
+        return s.lower() in ("true", "false")
+    if expected_type == "size":
+        return bool(_SIZE_VALUE_REGEX.match(s))
+    if expected_type == "int":
+        try:
+            int(s)
+            return True
+        except (ValueError, TypeError):
+            return False
+    if expected_type == "float":
+        try:
+            float(s)
+            return True
+        except (ValueError, TypeError):
+            return False
+    # 'string' — no validation possible; any non-empty is accepted.
+    return bool(s)
+
+
+def _cleanup_light_value(v: Any) -> str:
+    """Strip whitespace + leading '=' from a value string.
+
+    DELIBERATELY NARROW. Targeting only the observed corruption pattern:
+        spark.sql.execution.arrow.maxRecordsPerBatch = "= 128"
+    Some source (DBX admin typo or upstream data corruption) prepended
+    '= ' to a value that would otherwise be a valid int. We strip that
+    prefix + any surrounding whitespace and re-validate.
+
+    We deliberately do NOT do:
+      - Quote stripping ('"512m"' → '512m'): risks unwrapping an intentional
+        quoted string.
+      - Comma / bracket stripping: risks discarding structural chars in
+        list-shaped values (rare but possible for some Spark keys).
+      - Case normalization: handled implicitly by _matches_expected_type
+        without mutating the value (see rationale there).
+    """
+    s = str(v).strip()
+    # Drop any prefix of the form "= " or "=" (repeated in case of "== 128").
+    # `.lstrip("=").lstrip()` handles both compact "=128" and spaced "= 128".
+    while s.startswith("="):
+        s = s[1:].lstrip()
+    return s
 
 
 def _filter_spark_dict(
@@ -264,6 +446,19 @@ def _filter_spark_dict(
         if not is_env and kl in _RESERVED_CONF_KEYS:
             dropped.append((k, v, "AIDP-reserved Spark property (internal use)"))
             continue
+        if not is_env and kl in _DROP_ABSOLUTE_MEMORY_KEYS:
+            # Absolute memory values are DBX-shape artifacts, not workload tuning.
+            # AIDP sizes executor/driver memory from driverShapeConfig/workerShapeConfig,
+            # with overhead as a percentage (memoryOverheadFactor=0.2 in RECOMMENDED).
+            # See _DROP_ABSOLUTE_MEMORY_KEYS definition for full rationale.
+            dropped.append((k, v, "absolute memory value (AIDP sizes from shape config + memoryOverheadFactor)"))
+            continue
+        if not is_env and kl in _DROP_JVM_OPT_KEYS:
+            # JVM extra flags carry DBX-runtime provenance (their JDK, their hardware).
+            # Porting to AIDP has undefined impact. Operator can re-add explicitly if needed.
+            # See _DROP_JVM_OPT_KEYS definition for full rationale.
+            dropped.append((k, v, "DBX-runtime JVM extra flags (undefined impact on AIDP)"))
+            continue
         if not is_env and any(s in kl for s in _DROP_CONF_KEY_SUBSTRINGS):
             dropped.append((k, v, "DBX/cloud-specific conf key"))
             continue
@@ -277,10 +472,18 @@ def _filter_spark_dict(
                 if vl.strip().lower() in _ADAPTIVE_INTENT_VALUES:
                     for _ak, _av in _ADAPTIVE_QUERY_EXEC_CONF.items():
                         kept.setdefault(_ak, _av)
+                    # If _ADAPTIVE_QUERY_EXEC_CONF is empty (Spark 3.2+ defaults
+                    # both AQE toggles to true — see comment on the constant),
+                    # the translation is effectively a no-op recognition: AIDP's
+                    # platform default already delivers the customer's intent.
+                    _injected = (
+                        ', '.join(_ADAPTIVE_QUERY_EXEC_CONF)
+                        if _ADAPTIVE_QUERY_EXEC_CONF
+                        else "AIDP Spark 3.5 defaults enable AQE — no explicit override needed"
+                    )
                     translated.append((
                         k, v,
-                        f"'{vl}' → Adaptive Query Execution "
-                        f"({', '.join(_ADAPTIVE_QUERY_EXEC_CONF)})"))
+                        f"'{vl}' → Adaptive Query Execution ({_injected})"))
                 else:
                     dropped.append((k, v, "non-positive-integer value with no AIDP equivalent"))
                 continue
@@ -368,14 +571,68 @@ def convert_dbx_cluster(
     spark_env, dropped_env, _ = _filter_spark_dict(
         new_cluster.get("spark_env_vars"), is_env=True)
 
-    # ─── BEGIN: recommended-spark-config (merge missing defaults) ─────────
-    # Add PyArrow / OCI / KryoSerializer defaults for AIDP-side performance.
-    # DBX-provided values take precedence (setdefault only fills missing keys).
-    # See RECOMMENDED_SPARK_CONFIG constant at top of module for full rationale
-    # and revert instructions.
-    for _k, _v in RECOMMENDED_SPARK_CONFIG.items():
-        spark_conf.setdefault(_k, _v)
-    # ─── END: recommended-spark-config ────────────────────────────────────
+    # ─── BEGIN: recommended-spark-config merge + auto-heal ─────────────────
+    # Three-tier rule per RECOMMENDED_SPARK_CONFIG key:
+    #   (1) Missing on customer's DBX cluster       → use RECOMMENDED default
+    #   (2) Present & VALID for the expected type   → keep customer value verbatim
+    #                                                 (customer knows their workload)
+    #   (3) Present but MALFORMED                   → try light cleanup (strip
+    #       whitespace + leading '='); if cleaned value passes validation, use
+    #       cleaned; if still invalid, use RECOMMENDED default and record the
+    #       override in `translated_conf` (surfaces in operator log).
+    #
+    # Motivation — Navi AutoFL export 2026-07-25 shipped
+    #     spark.sql.execution.arrow.maxRecordsPerBatch = "= 128"
+    # (literal string with leading "= "). Spark can't parse that as int at
+    # runtime; the cluster spec passed dbx_export verbatim because our filter
+    # doesn't inspect values against expected types. Rather than mask the
+    # corruption or crash the migration, we clean the value if we can and fall
+    # back to a sensible default if we can't.
+    #
+    # SCOPE: auto-heal only fires for keys in RECOMMENDED_SPARK_CONFIG. For
+    # non-RECOMMENDED keys we don't know the expected value type, so we can't
+    # validate — they pass through verbatim (existing behavior).
+    for _k, _rec_v in RECOMMENDED_SPARK_CONFIG.items():
+        # Case (1): customer didn't set → RECOMMENDED default fills in.
+        if _k not in spark_conf:
+            spark_conf[_k] = _rec_v
+            continue
+
+        _expected_type = _infer_recommended_value_type(_rec_v)
+        _customer_v = spark_conf[_k]
+
+        # String type has no format we can validate against — customer
+        # value wins verbatim regardless of what it looks like.
+        if _expected_type == "string":
+            continue
+
+        # Try the customer value AS-IS first — preserves any legit tuning
+        # including case variants (e.g. "TRUE" for a bool key stays "TRUE"
+        # because some downstream parsers may care; we don't normalize).
+        if _matches_expected_type(_customer_v, _expected_type):
+            continue
+
+        # Value failed validation. Attempt narrow cleanup: strip whitespace
+        # and leading "=" (the specific corruption pattern observed).
+        _cleaned = _cleanup_light_value(_customer_v)
+        if _cleaned != str(_customer_v) and _matches_expected_type(_cleaned, _expected_type):
+            translated_conf.append((
+                _k, _customer_v,
+                f"malformed {_expected_type} value {_customer_v!r} auto-cleaned → {_cleaned!r}",
+            ))
+            spark_conf[_k] = _cleaned
+            continue
+
+        # Cleanup didn't recover a valid value. Drop the customer's bad
+        # value and fall back to RECOMMENDED. Recorded prominently so the
+        # operator sees the correction wasn't invisible.
+        translated_conf.append((
+            _k, _customer_v,
+            f"unfixable {_expected_type} value {_customer_v!r} replaced with "
+            f"AIDP recommended {_rec_v!r}",
+        ))
+        spark_conf[_k] = _rec_v
+    # ─── END: recommended-spark-config merge + auto-heal ──────────────────
 
     aidp_payload: Dict[str, Any] = {
         "displayName": name,

@@ -50,7 +50,7 @@ dbutils = DBUtils()
 
 # Single source of truth for the aidp_compat version. Both setup.py (build)
 # and scripts/cluster_lifecycle.py (target wheel path resolution) read this.
-__version__ = "0.5.4"
+__version__ = "0.5.5"
 __all__ = [
     "dbutils",
     "DBUtils",

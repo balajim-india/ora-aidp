@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from datetime import datetime
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import placeholder as ph_mod
 from . import sanitizer
@@ -32,7 +33,6 @@ from .auth import (
     get_oci_signer,
 )
 from .cluster_converter import (
-    attach_init_scripts,
     build_library_install_items,
     convert_dbx_cluster,
 )
@@ -132,6 +132,144 @@ def phase1_fetch_files(dbx: DbxClient, graph: Graph) -> None:
             node.fetch_error = e.reason
             node.error_detail = e.detail
             tprint(f"  [file-fetch-fail] {uri}: {e.reason}")
+
+
+# ─── Fix 7c (2026-07-25): extract pip deps from notebook %pip cells ──
+#
+# Rationale — Navi AutoFL 2026-07-25 continuation:
+#   DBX cluster spec has hand-curated requirements files (e.g. the ref cluster
+#   b2f3e53c has /Workspace/dbc/initScript/AutoFL_Feature_Generation_NTL_
+#   requirement.txt listing brotli, matplotlib, tqdm, slack_sdk, etc.). Our
+#   dbx_export ALREADY captures cluster library.requirements entries (see
+#   _classify_library_entry in dependency_resolver.py). What it MISSED was
+#   notebooks that self-install via `%pip install X` inside a cell — those
+#   packages aren't in the cluster spec but ARE needed at runtime.
+#
+#   Without this fix, `%pip install` inside a cell fires DURING the
+#   migration run, which:
+#     (a) Fails on AIDP (no outbound internet from cluster → pip errors)
+#     (b) OR gets intercepted by our Fix 7f auto-install-on-ModuleNotFoundError
+#         handler that installs via cluster-libraries API AFTER the cell
+#         has already failed — expensive round trips and race conditions
+#         with the running kernel (brotli C-extension case).
+#
+# What this does:
+#   1. Scan every exported notebook for `%pip install X ...` and
+#      `!pip install X ...` lines (skips magic-only lines like %run).
+#   2. Aggregate unique package specs (handles version pins, extras, alt
+#      syntax; skips flags like `-r` / `--upgrade`).
+#   3. Synthesise a FileNode with kind="requirements" containing the
+#      aggregated requirements.txt bytes. Registers under a synthetic
+#      URI so phase2_upload_files uploads it and phase3 attaches it as a
+#      cluster library (WORKSPACE_FILE requirements install).
+#
+# Effect on AutoFL: matplotlib / brotli / tqdm / slack_sdk get bundled
+# into the workflow's synthetic requirements file at export time, uploaded
+# to AIDP, and attached as a WORKSPACE_FILE library on the fresh cluster.
+# When the notebook's %pip cell fires at runtime, the packages are already
+# installed → no-op → no failed install / no fix-loop churn.
+
+_PIP_MAGIC_RE = re.compile(
+    r'''^\s*(?:%|!)pip\s+install\s+(.+?)$''',
+    re.MULTILINE,
+)
+
+
+def _parse_pip_install_line(args_text: str) -> List[str]:
+    """Parse a pip install command's arguments into package specs.
+
+    Handles:
+      - `matplotlib brotli tqdm` → 3 specs
+      - `matplotlib==3.7.0 brotli` → 2 specs
+      - `-r reqs.txt matplotlib` → 1 spec (matplotlib; -r skipped)
+      - `--upgrade pip matplotlib` → 1 spec (matplotlib; --upgrade skipped)
+
+    Returns list of raw package specs (with version pins if present). Caller
+    dedupes and emits.
+    """
+    specs = []
+    tokens = args_text.strip().split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("-"):
+            # Flag; skip. `-r file.txt` swallows the next token as its arg.
+            if tok in ("-r", "--requirement", "-e", "--editable",
+                       "-c", "--constraint", "-f", "--find-links",
+                       "-i", "--index-url", "--extra-index-url"):
+                i += 2
+                continue
+            i += 1
+            continue
+        # Trailing shell operators / semicolons / comments cut the spec off.
+        if tok.startswith("#") or tok in (";", "&&", "||"):
+            break
+        specs.append(tok)
+        i += 1
+    return specs
+
+
+def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str) -> Optional[str]:
+    """Scan notebooks for `%pip install` / `!pip install` and emit a
+    synthetic requirements FileNode. Returns the synthetic URI if created,
+    None if no pip installs were found.
+
+    The URI is a fixed identifier — later phases key on it to distinguish
+    the generated file from workspace-referenced ones.
+    """
+    from dbx_export.dependency_resolver import FileNode
+
+    seen_specs: Set[str] = set()
+    referenced_by: List[str] = []
+
+    for dbx_path, nb_node in graph.notebooks.items():
+        if not nb_node.is_notebook or nb_node.nb_dict is None:
+            continue
+        for i, cell in enumerate(nb_node.nb_dict.get("cells", [])):
+            if cell.get("cell_type") != "code":
+                continue
+            src = cell.get("source", "")
+            if isinstance(src, list):
+                src = "".join(src)
+            for m in _PIP_MAGIC_RE.finditer(src):
+                specs = _parse_pip_install_line(m.group(1))
+                for spec in specs:
+                    if spec and spec not in seen_specs:
+                        seen_specs.add(spec)
+                        referenced_by.append(f"{dbx_path}:cell{i}")
+
+    if not seen_specs:
+        return None
+
+    # Synthetic URI — unique per root job. Uses a path form so
+    # `posixpath.basename` produces a clean filename (colons in the URI
+    # would land inside the destination filename on AIDP → API quirks).
+    # The `/dbx_export_generated/` prefix disambiguates from workspace refs.
+    _safe_job = re.sub(r'[^A-Za-z0-9_.-]', '_', str(root_job_id))
+    synthetic_uri = f"/dbx_export_generated/pip_deps_{_safe_job}.txt"
+    # Sorted so re-runs produce byte-identical content (deterministic upload).
+    lines = [
+        "# Auto-generated by dbx_export Fix 7c (2026-07-25).",
+        f"# Aggregated %pip install specs from workflow {root_job_id}.",
+        "# Regenerated on every export — edit the source notebooks, not this file.",
+        "",
+    ] + sorted(seen_specs)
+    content = ("\n".join(lines) + "\n").encode("utf-8")
+
+    graph.files[synthetic_uri] = FileNode(
+        dbx_source=synthetic_uri,
+        kind="requirements",
+        referenced_by=referenced_by[:20],  # cap to keep report readable
+        content=content,       # pre-populated → phase1_fetch_files skips it
+        fetch_error=None,
+    )
+    tprint(f"[Fix 7c] extracted {len(seen_specs)} unique %pip install spec(s) "
+           f"across {len(referenced_by)} notebook cell reference(s)")
+    for _s in sorted(seen_specs)[:10]:
+        tprint(f"           - {_s}")
+    if len(seen_specs) > 10:
+        tprint(f"           ... and {len(seen_specs) - 10} more")
+    return synthetic_uri
 
 
 def phase1_discover_init_script_artifacts(dbx: DbxClient, graph: Graph) -> None:
@@ -692,7 +830,26 @@ def phase3_create_clusters_and_workflows(
                 u for u in conv.init_script_refs
                 if not (u in graph.files and graph.files[u].skip_attach)
             ]
-            attach_init_scripts(conv, uri_to_aidp)
+            # ─── Init scripts: UPLOAD + LOG, but do NOT attach to cluster ───
+            # Rationale: init scripts are highly environment-specific (S3 paths,
+            # DBX-only /databricks/... targets, custom bootstrap steps) and
+            # frequently fail on the target AIDP environment even after our
+            # in-script rewrites. Historically attaching them made the freshly
+            # created AIDP cluster go straight to FAILED state on init-script
+            # error (observed on Navi AutoFL export 2026-07-25 where
+            # copy_resources_from_s3.sh exited code 1 and blocked all migration).
+            # We now upload the scripts under <target-base>/init_scripts/ so the
+            # operator can review + attach manually if needed, but leave the
+            # cluster payload's clusterRuntimeConfig.initScripts = [] so cluster
+            # creation is decoupled from init-script correctness.
+            # See also: attach_init_scripts() still exists in cluster_converter.py
+            # for callers that opt in explicitly (none in-tree at the moment).
+            if conv.init_script_refs:
+                tprint(f"    [init-scripts] {len(conv.init_script_refs)} script(s) uploaded to workspace but NOT attached to cluster")
+                tprint(f"    [init-scripts] (environment-specific; review at target path and attach manually if needed)")
+                for _uri in conv.init_script_refs:
+                    _aidp = uri_to_aidp.get(_uri, "<not uploaded>")
+                    tprint(f"    [init-scripts]   {_uri} -> {_aidp}")
             # Add init-script-discovered JARs/wheels to the cluster's libraries
             # so they get installed via the AIDP libraries API (the DBX-only
             # `cp ... /databricks/jars/` lines are commented out by the init
@@ -710,6 +867,20 @@ def phase3_create_clusters_and_workflows(
                 conv.library_refs.append({_node.kind: _uri})
                 _aidp_path = uri_to_aidp.get(_uri, "<not uploaded>")
                 tprint(f"    [lib-from-init] adding {_node.kind} to cluster libraries: {_aidp_path}")
+            # Fix 7c: attach the synthetic requirements FileNode (generated
+            # from notebook %pip install cells) to this cluster so its packages
+            # are pre-installed at provision time — before ANY notebook cell
+            # runs. Same shape as the init-script-driven lib pull above.
+            # The URI prefix `/dbx_export_generated/pip_deps_` is the marker
+            # (see discover_notebook_pip_deps for how the URI is constructed).
+            for _uri, _node in graph.files.items():
+                if _node.kind != "requirements" or _uri in _existing_lib_uris:
+                    continue
+                if not _uri.startswith("/dbx_export_generated/pip_deps_"):
+                    continue
+                conv.library_refs.append({"requirements": _uri})
+                _aidp_path = uri_to_aidp.get(_uri, "<not uploaded>")
+                tprint(f"    [lib-from-notebook-pip] adding requirements to cluster libraries: {_aidp_path}")
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
@@ -726,6 +897,53 @@ def phase3_create_clusters_and_workflows(
                     except AidpApiError as e:
                         tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
                         report.errors.append(f"library-install: {aidp_key}: {e}")
+
+                # ── Fix 7k (2026-07-25): install baseline migration-tool libs ──
+                # Every freshly-created cluster needs the migration-tool's
+                # baseline JARs and its default_requirements.txt pip set.
+                # Historically these were only installed when `job_migrate` (or
+                # `job_migrate_from_workflow`) ran — via
+                # `cluster_lifecycle.ensure_baseline_jars_installed()`. That
+                # meant every fresh cluster came up without them; the operator
+                # had to either invoke setup separately or wait for the
+                # migration-start hook. Fix 7k moves the install to
+                # cluster-creation time so a dbx_export cluster is READY
+                # immediately.
+                #
+                # Idempotency: `cluster_lifecycle.ensure_baseline_jars_installed`
+                # at migration start still runs — it checks current status and
+                # SKIPs if the baseline is already INSTALLED/RESOLVED/
+                # INSTALL_ON_RESTART. So no duplicate installs.
+                #
+                # Path constants are duplicated from
+                # `scripts/cluster_lifecycle.py::BASELINE_JARS` + `::AIDP_COMPAT_
+                # DEPS_DIR + /default_requirements.txt` — same values, kept in
+                # sync manually because `scripts/` isn't a Python package
+                # (no __init__.py) so cross-module import from dbx_export
+                # would require sys.path manipulation. If the source ever
+                # changes, update both spots. The runtime install is
+                # idempotent, so a drift is self-correcting on next migration
+                # run.
+                _BASELINE_TOOL_LIBS = [
+                    "/Workspace/migration-dependencies/jars/hudi-spark3.5-bundle_2.12-0.15.0-3975ca4.jar",
+                    "/Workspace/migration-dependencies/jars/scala-logging_2.12-3.9.5.jar",
+                    "/Workspace/migration-dependencies/default_requirements.txt",
+                ]
+                if aidp_key:
+                    _baseline_items = [
+                        {"operation": "INSTALL", "type": "WORKSPACE_FILE", "path": p}
+                        for p in _BASELINE_TOOL_LIBS
+                    ]
+                    try:
+                        aidp.install_cluster_libraries(aidp_key, _baseline_items)
+                        tprint(f"    [baseline] tool baseline libs installed on {aidp_key}: "
+                               f"{len(_baseline_items)} items ({', '.join(p.rsplit('/', 1)[-1] for p in _BASELINE_TOOL_LIBS)})")
+                    except AidpApiError as e:
+                        # Non-fatal — migration-start hook
+                        # (ensure_baseline_jars_installed) will retry. But log
+                        # loudly so the operator can spot a systemic issue.
+                        tprint(f"    [baseline] [WARN] baseline lib install on {aidp_key} failed: {e}")
+                        report.errors.append(f"baseline-lib-install: {aidp_key}: {e}")
             except AidpApiError as e:
                 cluster_create_failed = True
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
@@ -779,7 +997,16 @@ def phase3_create_clusters_and_workflows(
                 tprint(f"    {_line}")
             # PR #31: nuanced drop reporting (translate / WARN-drop / [drop]).
             _report_dropped_conf(conv, aidp_workflow_name, report)
-            attach_init_scripts(conv, uri_to_aidp)
+            # ─── Init scripts: UPLOAD + LOG, but do NOT attach to cluster ───
+            # (mirror of the same treatment for job_clusters above — see that
+            # site for full rationale. Same principle: environment-specific,
+            # operator reviews before attaching manually.)
+            if conv.init_script_refs:
+                tprint(f"    [init-scripts] {len(conv.init_script_refs)} script(s) uploaded to workspace but NOT attached to cluster")
+                tprint(f"    [init-scripts] (environment-specific; review at target path and attach manually if needed)")
+                for _uri in conv.init_script_refs:
+                    _aidp = uri_to_aidp.get(_uri, "<not uploaded>")
+                    tprint(f"    [init-scripts]   {_uri} -> {_aidp}")
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
@@ -1159,6 +1386,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     tprint("Phase 1: fetching library/init-script files…")
     phase1_fetch_files(dbx, graph)
     phase1_discover_init_script_artifacts(dbx, graph)
+
+    # Fix 7c: extract %pip install specs from every notebook and bundle into
+    # a synthetic requirements FileNode. Ensures pip deps declared inside
+    # notebooks (not in the cluster spec) get installed at cluster provision
+    # time instead of racing against %pip execution mid-migration. See the
+    # docstring on `discover_notebook_pip_deps` for the failure mode this
+    # prevents (Navi AutoFL brotli / matplotlib runtime-install churn).
+    discover_notebook_pip_deps(graph, target_base, str(args.job_id))
 
     # ─── Pre-flight ────────────────────────────────────────────────
     plan_text = pre_flight(graph, target_base, args.prefix, str(args.job_id))

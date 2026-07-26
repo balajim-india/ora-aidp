@@ -806,8 +806,15 @@ py_imports = {py_json}
 sc_imports = {sc_json}
 results = {{"python": {{}}, "scala": {{}}}}
 
-# Dedupe Python imports to their top-level package — submodules
-# (slack_sdk.errors, slack_sdk.webhook) all resolve to the same install.
+# Fix 7j (2026-07-25): keep BOTH the top-level dedup (for install decisions —
+# submodules like slack_sdk.errors share the same pip package as slack_sdk)
+# AND the FULL dotted list (for submodule-presence checks). Without the full
+# list, `from HelperFunctions.constants import *` passes the top-level check
+# because `HelperFunctions` folder exists as a workspace package — but the
+# `.constants` submodule is missing, and the notebook fails at runtime with
+# ModuleNotFoundError. That's the Navi AutoFL APP_SOURCE_NAME cascade root
+# cause: sibling constants.py wasn't exported (Fix 7i in dbx_export).
+py_imports_full = sorted(set(py_imports))
 py_imports = sorted({{m.split(".")[0] for m in py_imports}})
 
 # Step 1: Check Python imports, collect missing
@@ -851,6 +858,46 @@ for mod in missing_py:
         results["python"][mod] = {{"available": False, "error": str(e)[:200]}}
     except Exception as e:
         results["python"][mod] = {{"available": False, "error": str(e)[:200]}}
+
+# Step 4: (Fix 7j 2026-07-25) submodule-presence check.
+# For every FULL dotted import like `pkg.sub.leaf`, try to import the full
+# path. If the top-level succeeded but the full path fails, the submodule
+# is MISSING (e.g. `HelperFunctions.constants` — the folder was exported
+# but the .py wasn't). We can't auto-install submodules (they'd come from
+# the same package as the top-level), so this is a hard-fail signal for
+# the operator to act on: export the missing sibling .py OR provide the
+# submodule via requirements.txt.
+# Skips: single-segment names (already handled by top-level step) and
+# entries whose top-level failed (submodule failure is implied by parent
+# failure; no need to re-report).
+for full in py_imports_full:
+    if "." not in full:
+        continue
+    top = full.split(".")[0]
+    # If top-level failed OR was never checked (available), the submodule
+    # status is implied — skip to avoid noisy duplicate entries.
+    if top in results["python"] and not results["python"][top].get("available", True):
+        continue
+    try:
+        importlib.import_module(full)
+    except ImportError as e:
+        # Distinguish "submodule doesn't exist" from "top-level is fine but
+        # this specific leaf isn't shipped". Reporter treats it as a hard
+        # miss requiring an upstream fix.
+        results["python"][full] = {{
+            "available": False,
+            "submodule_missing": True,
+            "error": str(e)[:200],
+        }}
+    except Exception as e:
+        # Other import-time errors (module runs code at import time and
+        # raises) — surface them separately since they're a different
+        # class of failure.
+        results["python"][full] = {{
+            "available": False,
+            "import_error": True,
+            "error": str(e)[:200],
+        }}
 
 # Scala/JVM classes — no auto-install possible. Class.forName cannot resolve
 # wildcard/group imports or Scala type aliases (e.g. DataFrame = Dataset[Row]),
@@ -1003,6 +1050,15 @@ def generate_report(refs: dict, table_results: dict, oci_results: dict,
                 report["summary"]["libs_installed"] += 1
             if info.get("error"):
                 entry["error"] = info["error"]
+            # Fix 7j: surface submodule-specific failure kind so operator sees
+            # `mod` failed because the SUBMODULE isn't installed (a different
+            # class of miss than "package X not on cluster") — needs an
+            # upstream fix (export the sibling .py, or ship as part of the
+            # package), not a pip install of X.
+            if info.get("submodule_missing"):
+                entry["submodule_missing"] = True
+            if info.get("import_error"):
+                entry["import_error"] = True
             nb_report["libraries"].append(entry)
             if not info.get("available"):
                 report["summary"]["libs_missing"] += 1
