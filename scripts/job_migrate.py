@@ -3483,94 +3483,299 @@ _PATH_READ_RE = re.compile(
 #     (not function DEFINITIONS — those live inside `def send_slack(...):`
 #     bodies and are indented, so the "module-scope only" filter naturally
 #     excludes them). The detector below matches the call-site literal.
-_SLACK_EXECUTE_RE = re.compile(
+# Fix 7o (Ahmed PR-34 review, 2026-07-27): split slack-execution matching into
+# two tiers to eliminate false positives on non-slack `.send(` / `.api_call(`
+# calls (Kafka producer.send, requests session.send, socket.send, smtp.send,
+# multiprocessing.Connection.send). See _has_slack_evidence() below.
+#
+# TIER 1 — unambiguously Slack, safe to match anywhere:
+#   .chat_postMessage(...)   — slack_sdk WebClient method (exclusive name)
+#   hooks.slack.com          — Slack's incoming-webhook URL host
+#   WebhookClient(...).send  — chained on slack_sdk's WebhookClient literal
+#   send_slack(...)          — customer helper (literal name)
+#   slack_alert(...)         — customer helper (literal name)
+_SLACK_TIER1_RE = re.compile(
     r"""
-    \.(?:chat_postMessage|chat_postmessage|api_call|post_message|send)\s*\(  # slack_sdk method call
-    |hooks\.slack\.com                                                       # raw webhook URL
-    |WebhookClient\s*\([^)]*\)\s*\.send                                       # chained webhook.send
-    |\bsend_slack\s*\(                                                       # customer helper call
-    |\bslack_alert\s*\(                                                      # customer helper call
+    \.chat_postMessage\s*\(
+    |\.chat_postmessage\s*\(
+    |hooks\.slack\.com
+    |WebhookClient\s*\([^)]*\)\s*\.send
+    |\bsend_slack\s*\(
+    |\bslack_alert\s*\(
     """,
     re.VERBOSE,
 )
 
+# TIER 2 — ambiguous (`.send(`, `.api_call(`, `.post_message(`) — these are
+# common method names outside Slack (Kafka producer.send, requests
+# session.send, sockets, SMTP, multiprocessing). Only apply INSIDE cells that
+# already have unambiguous Slack evidence (see _has_slack_evidence).
+_SLACK_TIER2_RE = re.compile(
+    r"""
+    \.api_call\s*\(
+    |\.post_message\s*\(
+    |\.send\s*\(
+    """,
+    re.VERBOSE,
+)
 
-def _neutralize_slack_execution(source: str) -> Tuple[str, int]:
-    """Comment out MODULE-SCOPE slack API CALLS; keep imports + def/class + everything else.
+# Cell-level Slack-evidence markers. Case-insensitive substring match on the
+# active (comment-stripped) source, plus a case-sensitive Slack-ID regex.
+# If none of these fire, the cell is NOT doing Slack work — don't run tier-2
+# patterns on it (a Kafka pipeline cell must never be silently commented out).
+_SLACK_EVIDENCE_MARKERS = (
+    "slack_sdk", "hooks.slack.com", "webclient", "webhookclient",
+    "slackclient", "chat_postmessage", "send_slack", "slack_alert",
+)
+# Slack channel IDs shape: `C` + 8-10 upper alphanumerics (real Slack channel
+# IDs are 9-11 chars total). Restricted to the `channel=` context so we don't
+# false-positive on marketing/analytics uppercase constants like `"CAMPAIGNS"`
+# or `"COFFEE_ORDER"`. Additional digit-count check in `_has_slack_evidence`
+# rejects all-letter identifiers (real Slack IDs contain digits).
+_SLACK_ID_RE = re.compile(r'channel\s*=\s*["\']C[A-Z0-9]{8,10}["\']|@U[A-Z0-9]{8,10}')
+# Match `# comment` at end of a code line — used to strip inline comments
+# from the active-source view in `_has_slack_evidence`. `#` inside string
+# literals is not a comment, but we take a conservative shortcut: only
+# strip when the `#` is preceded by an even number of unescaped quotes
+# (i.e. NOT currently inside a string). Handled inline in the loop below.
+
+
+def _has_slack_evidence(source: str) -> bool:
+    """Return True if the cell has any signal it's actually doing Slack work.
+
+    Strips BOTH whole-line comments AND trailing inline comments before the
+    substring test — otherwise a code line like
+        `producer.send(topic, msg)  # replaced slack_sdk with SNS`
+    would keep the substring `slack_sdk` in the active view and wrongly
+    trigger tier-2 comment-out of a Kafka call (Ahmed PR-34 review Defect 1).
+
+    Slack channel IDs additionally must contain at least 2 digits — real IDs
+    like `C0123456789` do; customer marketing constants like `"CAMPAIGNS"` /
+    `"CATEGORY1"` don't (Ahmed PR-34 review Defect 2).
+    """
+    if not source:
+        return False
+    # Strip whole-line comments first (via _active_lines), then trailing
+    # inline `# ...` comments per line. Quote-awareness is intentionally
+    # crude — false-negatives here are safe (they only downgrade tier-2 →
+    # tier-1); false-positives (what we're eliminating) are the bug.
+    stripped_lines = []
+    for line in _active_lines(source).splitlines():
+        h = line.find('#')
+        while h != -1:
+            before = line[:h]
+            # crude quote-count: even ⇒ `#` is outside a string ⇒ start of comment
+            if before.count("'") % 2 == 0 and before.count('"') % 2 == 0:
+                line = before.rstrip()
+                break
+            h = line.find('#', h + 1)
+        stripped_lines.append(line)
+    active = "\n".join(stripped_lines).lower()
+    if any(m in active for m in _SLACK_EVIDENCE_MARKERS):
+        return True
+    # Slack-ID heuristic — require ≥2 digits in the candidate to weed out
+    # pure-letter uppercase identifiers.
+    for m in _SLACK_ID_RE.finditer(source):
+        matched_txt = m.group(0)
+        # Extract just the ID portion for the digit count. The regex matches
+        # either `channel="C..."` or `@U...` — grab the trailing token.
+        digits = sum(1 for c in matched_txt if c.isdigit())
+        if digits >= 2:
+            return True
+    return False
+
+
+# Fix 7o'' (Ahmed PR-34 review Defect 3): tier-2 receiver-proximity check.
+# A cell with mixed content — `from slack_sdk import WebClient` at the top
+# AND `producer = KafkaProducer(...); producer.send(topic, msg)` at module
+# scope — passes `_has_slack_evidence` (slack import triggers evidence) but
+# the Kafka `.send(` must NOT be commented. Solution: only comment tier-2
+# matches when the receiver of the `.send(` / `.api_call(` etc. is either
+# (a) bound to a slack-client constructor in this cell, or
+# (b) has a name that hints at slack (`slack_client`, `webhook`, etc.).
+_SLACK_CLIENT_BINDING_RE = re.compile(
+    r'^\s*([A-Za-z_]\w*)\s*=\s*(?:WebClient|WebhookClient|SlackClient|Slack)\s*\(',
+    re.MULTILINE,
+)
+_SLACK_RECEIVER_HINT_RE = re.compile(r'(slack|webhook|hook)', re.IGNORECASE)
+
+
+def _get_receiver_before(line: str, dot_or_match_start: int) -> Optional[str]:
+    """Given a line like `producer.send(topic, msg)` and the offset of the
+    matching `.send`'s `.`, return the identifier immediately before it
+    (`producer`). Returns None if no identifier precedes the dot."""
+    j = dot_or_match_start - 1
+    while j >= 0 and (line[j].isalnum() or line[j] == '_'):
+        j -= 1
+    return line[j + 1:dot_or_match_start] if (j + 1) < dot_or_match_start else None
+
+
+def _neutralize_slack_execution(source: str, include_generic: bool = False) -> Tuple[str, int]:
+    """Comment out MODULE-SCOPE slack API CALLS (single- OR multi-line); keep
+    imports + def/class + everything else.
+
+    Args:
+      source: cell source text.
+      include_generic: when True, also match the ambiguous tier-2 patterns
+        (`.send(`, `.api_call(`, `.post_message(`). Callers should set this
+        to `_has_slack_evidence(source)` — see the AutoFL 2026-07-26 fallout
+        where Kafka `producer.send(topic, msg)` would have been silently
+        commented out if tier-2 fired ungated.
 
     Returns (modified_source, num_lines_commented). If 0 lines commented, the
     source is unchanged (still fine to pass through the migration pipeline).
 
-    Scope-tracking rule: a line is considered MODULE-SCOPE if it is NOT inside
-    a `def`, `async def`, or `class` block. We track scope by simple
-    indentation:
-      - Enter a block when a non-blank line matches `^(async )?def |^class `.
-      - Leave the block when a subsequent non-blank line has indentation <=
-        the block's own indent.
-    (Nested defs still count as "inside a block" — indent stays > 0.)
+    Multi-line handling (Ahmed Blocker 2 on `010adf65`): when a match line is
+    the header of a multi-line call, the balanced-paren span is commented as
+    a group. Otherwise a `client.chat_postMessage(\\n    channel="C...",\\n    text=msg)`
+    would end up with only the header commented and the args dangling on the
+    next line — SyntaxError for the whole cell.
 
-    Lines matching `^(from |import )` are NEVER commented, even at module
-    scope — imports are inherently safe (they never fire network I/O by
-    themselves). The whole point of this fix is to preserve them.
+    Scope-tracking rule: a line is MODULE-SCOPE if it is NOT inside a
+    `def`, `async def`, or `class` block. Block boundaries tracked by
+    indentation. Imports (`from …`, `import …`) NEVER commented — imports
+    are inherently safe (they never fire network I/O by themselves). This
+    preserves e.g. `from HelperFunctions.constants import *` in a cell that
+    also does `from slack_sdk import WebClient` (the AutoFL APP_SOURCE_NAME
+    cascade root cause).
     """
     if not source:
         return source, 0
-    # Preserve trailing newline / EOL structure so callers that read cells as
-    # a list of lines still see the same shape.
+
     _trailing_newline = source.endswith('\n')
     lines = source.splitlines()
     output: List[str] = []
     inside_block = False
     block_indent = -1
-    commented = 0
+    commented_lines = 0
+    i = 0
+    annotation = "  # Oracle tool modification: slack execution neutralised (import/def preserved)"
 
-    for line in lines:
+    # Pre-compute the set of variable names bound to a Slack-client constructor
+    # in THIS cell — used by the tier-2 receiver-proximity check below.
+    _slack_client_names = {m.group(1) for m in _SLACK_CLIENT_BINDING_RE.finditer(source)}
+
+    while i < len(lines):
+        line = lines[i]
         stripped = line.strip()
         indent = len(line) - len(line.lstrip())
 
         if not stripped:
             output.append(line)
+            i += 1
             continue
 
         # Track block boundaries by indentation.
         if inside_block and indent <= block_indent:
             inside_block = False
             block_indent = -1
-        if not inside_block:
-            # Entering a def/class block?
-            if re.match(r'^\s*(async\s+def|def|class)\s+\w', line):
-                inside_block = True
-                block_indent = indent
-                output.append(line)
-                continue
+        if not inside_block and re.match(r'^\s*(async\s+def|def|class)\s+\w', line):
+            inside_block = True
+            block_indent = indent
+            output.append(line)
+            i += 1
+            continue
 
         # Never touch import lines even at module scope.
         if re.match(r'^\s*(from|import)\s+', line):
             output.append(line)
+            i += 1
             continue
 
-        # Never re-comment a line that's already commented. Otherwise a
-        # migration that runs twice (or a cell with historically-commented
-        # example code) would accumulate `# # ...` prefixes on every pass.
+        # Never re-comment an already-commented line — accumulating `# # ...`
+        # prefixes on every migration pass is a well-known regression pattern.
         if stripped.startswith('#'):
             output.append(line)
+            i += 1
             continue
 
-        # Only comment MODULE-SCOPE lines matching an execution pattern.
-        if not inside_block and _SLACK_EXECUTE_RE.search(line):
-            # Preserve leading indent so surrounding structure stays valid Python.
-            output.append(
-                (' ' * indent) + '# ' + line.lstrip()
-                + '  # Oracle tool modification: slack execution neutralised (import/def preserved)'
-            )
-            commented += 1
-        else:
+        # Match strategy: try TIER 1 unconditionally; try TIER 2 only if the
+        # caller says the cell has Slack evidence AND the receiver looks
+        # slack-related (see receiver-proximity block below).
+        match = _SLACK_TIER1_RE.search(line) if not inside_block else None
+        matched_tier = 1 if match else None
+        if match is None and include_generic and not inside_block:
+            match = _SLACK_TIER2_RE.search(line)
+            matched_tier = 2 if match else None
+
+        if match is None:
             output.append(line)
+            i += 1
+            continue
+
+        # Fix 7o'' (Ahmed PR-34 review Defect 3): for tier-2 matches, verify
+        # the receiver identifier (the token before the `.`) is either bound
+        # to a slack-client constructor in this cell OR has a slack-hint name
+        # (contains "slack" / "webhook" / "hook", case-insensitive). Blocks
+        # the mixed-cell case: slack import + Kafka producer.send in same
+        # cell — tier-2 would otherwise silently comment the Kafka call.
+        if matched_tier == 2:
+            receiver = _get_receiver_before(line, match.start())
+            _receiver_looks_slack = bool(
+                receiver
+                and (
+                    receiver in _slack_client_names
+                    or _SLACK_RECEIVER_HINT_RE.search(receiver)
+                )
+            )
+            if not _receiver_looks_slack:
+                output.append(line)
+                i += 1
+                continue
+
+        # Determine the paren the match opens (if any) — used to detect and
+        # comment multi-line spans.
+        # - patterns ending in `(` (e.g. `.chat_postMessage(`) — paren is at
+        #   match.end() - 1
+        # - `hooks.slack.com` — no paren; single-line comment
+        # - `WebhookClient(…).send` — paren is the FIRST `(` after match.end()
+        matched_txt = line[match.start():match.end()]
+        paren_pos_on_line = -1
+        if matched_txt.endswith('('):
+            paren_pos_on_line = match.end() - 1
+        elif '.send' in matched_txt:
+            # Balanced scan should start at the paren of the outer .send( call
+            p = line.find('(', match.end())
+            if p >= 0:
+                paren_pos_on_line = p
+        # If no paren (URL literal), just comment this line.
+        if paren_pos_on_line == -1:
+            output.append((' ' * indent) + '# ' + line.lstrip() + annotation)
+            commented_lines += 1
+            i += 1
+            continue
+
+        # Multi-line balanced-paren scan. Build the "remaining" source starting
+        # at this line so char offsets on the line correspond 1:1 within
+        # `remaining_src` up to the first '\n'.
+        remaining_src = '\n'.join(lines[i:])
+        close_pos = _match_close_paren(remaining_src, paren_pos_on_line)
+        if close_pos == -1:
+            # Unbalanced (broken source); leave unchanged rather than mangle.
+            output.append(line)
+            i += 1
+            continue
+        # Map close_pos back to a line index within `lines`.
+        end_line_offset = remaining_src[:close_pos + 1].count('\n')
+        end_line_idx = i + end_line_offset
+
+        # Comment lines i..end_line_idx inclusive. Annotate only the first
+        # commented line so tracebacks remain readable.
+        for j in range(i, end_line_idx + 1):
+            target = lines[j]
+            t_stripped = target.lstrip()
+            t_indent = ' ' * (len(target) - len(t_stripped))
+            if j == i:
+                output.append(t_indent + '# ' + t_stripped + annotation)
+            else:
+                output.append(t_indent + '# ' + t_stripped)
+        commented_lines += (end_line_idx - i + 1)
+        i = end_line_idx + 1
 
     result = '\n'.join(output)
     if _trailing_newline and not result.endswith('\n'):
         result += '\n'
-    return result, commented
+    return result, commented_lines
 
 
 def _active_lines(src: str) -> str:
@@ -4246,6 +4451,16 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         # — Priority 1.5 (Fix 7s): DBX bare-absolute path — try `/Workspace/<raw>`
         #   lookup first, then redirect under MIGRATED_BASE. Prevents the raw
         #   `Users/foo/bar` form from being mis-anchored under the caller's dir.
+        #
+        # Fix 7s' (Ahmed PR-34 yellow, 2026-07-27): when dep_path_map lookup
+        # misses AND we fall through to the migrated_base anchor, a repo that
+        # legitimately contains a same-named RELATIVE subfolder (e.g. a Repos
+        # checkout with a top-level `Shared/utils/` directory) would silently
+        # resolve to the wrong tree. We can't cheaply do a filesystem-existence
+        # check here (would require a cluster round-trip per %run), so we log
+        # a WARN with both candidate paths so the operator sees the ambiguity
+        # in the run log and can override if the DBX-abs interpretation is
+        # wrong. The `tprint` line goes to /tmp/*.log via the module logger.
         if not is_relative and any(
                 raw.startswith(p) for p in _DBX_ABS_PREFIXES) and not raw.startswith("/"):
             dbx_abs = "/Workspace/" + raw
@@ -4256,8 +4471,20 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
                 normalized = normalize_nb_path(dbx_abs)
                 if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
                     normalized += ".ipynb"
-                return _emit(f"{migrated_base}/{normalized}",
-                             "DBX bare-abs → migrated_base")
+                _dbx_target = f"{migrated_base}/{normalized}"
+                _rel_target = (
+                    os.path.normpath(os.path.join(nb_migrated_dir, raw)).replace("\\", "/")
+                    if nb_migrated_dir else "<no caller-dir>"
+                )
+                tprint(
+                    f"[WARN][7s] Priority-1.5 fallback fired for %run {raw!r} "
+                    f"(no dep_path_map hit). Interpreting as DBX-absolute -> "
+                    f"{_dbx_target}. If the intended target is a caller-relative "
+                    f"subfolder named {raw.split('/', 1)[0]!r} (e.g. in a Repos "
+                    f"checkout), that would resolve to {_rel_target} instead — "
+                    f"override the raw path or extend the manifest."
+                )
+                return _emit(_dbx_target, "DBX bare-abs → migrated_base")
 
         # — Priority 2: Relative path resolution via nb_migrated_dir —
         if is_relative and nb_migrated_dir:
@@ -7434,9 +7661,17 @@ else:
             #
             # This preserves imports (fixes AutoFL's APP_SOURCE_NAME chain) while
             # still preventing accidental slack notifications during migration.
+            # Fix 7o' (Ahmed PR-34 review 2026-07-27): gate the ambiguous
+            # tier-2 patterns (`.send(` / `.api_call(` / `.post_message(`)
+            # behind cell-level Slack evidence. Without this gate a Kafka
+            # pipeline cell doing `producer.send(topic, msg)` at module
+            # scope would be silently commented out. Tier-1 patterns
+            # (chat_postMessage, hooks.slack.com, WebhookClient(...).send,
+            # send_slack, slack_alert) are Slack-exclusive and stay ungated.
+            _has_slack_ev = _has_slack_evidence(source)
             _stripped_neutralize_target = source
             _neutralized_source, _n_commented = _neutralize_slack_execution(
-                _stripped_neutralize_target
+                _stripped_neutralize_target, include_generic=_has_slack_ev
             )
             if _n_commented > 0:
                 # Replace the source going forward — deterministic + Opus + execute

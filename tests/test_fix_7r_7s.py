@@ -18,7 +18,7 @@ import os
 import re
 import sys
 import types
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(REPO, "scripts/job_migrate.py")
@@ -43,8 +43,16 @@ def _load_module():
         "_fix_notebook_run_timeout",
         "_tag_positional",
         "_get_kw_default",
+        "_active_lines",
+        "_neutralize_slack_execution",
+        "_has_slack_evidence",
+        "_get_receiver_before",
     }
-    wanted_names = {"_OLD_NB_BASES", "_DBX_ABS_PREFIXES", "_TV_SET_RE", "_TV_GET_RE"}
+    wanted_names = {
+        "_OLD_NB_BASES", "_DBX_ABS_PREFIXES", "_TV_SET_RE", "_TV_GET_RE",
+        "_SLACK_TIER1_RE", "_SLACK_TIER2_RE", "_SLACK_EVIDENCE_MARKERS",
+        "_SLACK_ID_RE", "_SLACK_CLIENT_BINDING_RE", "_SLACK_RECEIVER_HINT_RE",
+    }
 
     keep = []
     for node in tree.body:
@@ -62,6 +70,8 @@ def _load_module():
     mod.Optional = Optional
     mod.Dict = Dict
     mod.Any = Any
+    mod.List = List
+    mod.Tuple = Tuple
     mod.tprint = lambda *a, **k: None
     mod.EXPORT_BASE = ""
 
@@ -378,6 +388,375 @@ def test_7s_all_resolver_sites_have_dbx_check():
         "guard (Fix 7s regression risk):\n"
         + "\n".join(f"  line {ln}: {t}" for ln, t in findings)
     )
+
+
+# ═══════════════════════ Fix 7o: Slack neutralizer (Ahmed review) ═══════════════════════
+#
+# Blocker 1 (false-positive on non-slack .send/.api_call): tier-2 patterns
+# must NOT fire on cells that lack Slack evidence. A Kafka pipeline cell doing
+# `producer.send(topic, msg)` at module scope MUST be preserved verbatim.
+#
+# Blocker 2 (multi-line SyntaxError): a multi-line `client.chat_postMessage(\n
+# channel=..., text=msg)` must be commented as a balanced-paren SPAN, not just
+# the header. Header-only commenting leaves the args dangling and breaks Python
+# parsing for the whole cell.
+
+# ── Blocker 1: no evidence ⇒ tier-2 must NOT fire ──
+
+def test_7o_kafka_producer_send_not_commented():
+    """Kafka `producer.send(topic, msg)` at module scope must be preserved.
+    Cell has no Slack evidence → tier-2 `.send(` regex must NOT fire."""
+    src = (
+        "from kafka import KafkaProducer\n"
+        "producer = KafkaProducer(bootstrap_servers='broker:9092')\n"
+        "producer.send('my-topic', b'payload')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"Kafka producer.send wrongly commented ({n} lines): {out}"
+    assert "producer.send('my-topic', b'payload')" in out
+
+
+def test_7o_requests_session_send_not_commented():
+    src = (
+        "import requests\n"
+        "session = requests.Session()\n"
+        "prepared = session.prepare_request(requests.Request('GET', 'http://example.com'))\n"
+        "session.send(prepared)\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"requests session.send wrongly commented: {out}"
+
+
+def test_7o_socket_send_not_commented():
+    src = (
+        "import socket\n"
+        "sock = socket.socket()\n"
+        "sock.connect(('localhost', 5000))\n"
+        "sock.send(b'hello')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"socket.send wrongly commented: {out}"
+
+
+def test_7o_smtp_send_not_commented():
+    src = (
+        "import smtplib\n"
+        "smtp = smtplib.SMTP('localhost')\n"
+        "smtp.send('recipient@example.com', 'body')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"smtp.send wrongly commented: {out}"
+
+
+def test_7o_multiprocessing_conn_send_not_commented():
+    src = (
+        "from multiprocessing import Pipe\n"
+        "parent_conn, child_conn = Pipe()\n"
+        "parent_conn.send(42)\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"multiprocessing conn.send wrongly commented: {out}"
+
+
+def test_7o_api_call_not_commented_without_evidence():
+    """A generic `.api_call(` in customer code (e.g. a client library) must be
+    preserved when the cell has no Slack evidence."""
+    src = (
+        "from some_lib import Client\n"
+        "client = Client()\n"
+        "result = client.api_call('some_endpoint', payload)\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"generic .api_call wrongly commented: {out}"
+
+
+# ── With evidence, tier-2 SHOULD fire on the ambiguous patterns ──
+
+def test_7o_slack_client_send_IS_commented_with_evidence():
+    """When the cell has slack_sdk evidence, `.send(` on a webhook client is
+    slack-related and must be commented."""
+    src = (
+        "from slack_sdk.webhook import WebhookClient\n"
+        "webhook = WebhookClient('https://hooks.slack.com/services/T00/B00/xxx')\n"
+        "webhook.send(text='Migration started')\n"
+    )
+    assert M._has_slack_evidence(src) is True
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n >= 1
+    assert "# webhook.send(text='Migration started')" in out
+    assert "from slack_sdk.webhook import WebhookClient" in out  # import preserved
+
+
+def test_7o_slack_client_api_call_IS_commented_with_evidence():
+    src = (
+        "from slack_sdk import WebClient\n"
+        "client = WebClient(token='x')\n"
+        "client.api_call('chat.postMessage', channel='C0123456789', text='hi')\n"
+    )
+    assert M._has_slack_evidence(src) is True
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n >= 1
+    assert "# client.api_call(" in out
+
+
+# ── Tier-1 (unambiguously Slack) fires with or without evidence ──
+
+def test_7o_tier1_chat_postMessage_always_commented():
+    src = (
+        "client.chat_postMessage(channel='C0123456789', text='hi')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=False)  # no evidence
+    assert n == 1, f"tier-1 chat_postMessage must fire even ungated: {out}"
+    assert "# client.chat_postMessage(" in out
+
+
+def test_7o_tier1_hooks_slack_com_url_commented():
+    src = (
+        "import requests\n"
+        "requests.post('https://hooks.slack.com/services/T/B/X', json={'text': 'boot'})\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=False)
+    assert n >= 1
+    assert "import requests" in out
+
+
+# ── Blocker 2: multi-line balanced-paren comment ──
+
+def test_7o_blocker2_multiline_chat_postMessage_commented_as_span():
+    """A multi-line `chat_postMessage(...)` must be commented as a full span,
+    not just the header. Header-only leaves dangling args → SyntaxError."""
+    src = (
+        "client.chat_postMessage(\n"
+        "    channel='C0123456789',\n"
+        "    text='migration started',\n"
+        "    blocks=[{'type': 'section'}]\n"
+        ")\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=False)
+    assert n == 5, f"expected 5 commented lines (header + 3 args + closer), got {n}: {out}"
+    # Every non-blank output line should now be commented
+    non_blank = [ln for ln in out.splitlines() if ln.strip()]
+    for ln in non_blank:
+        assert ln.lstrip().startswith("#"), f"uncommented line in multi-line span: {ln!r}"
+    # Rewritten source must parse as valid Python (no dangling args)
+    try:
+        compile(out, "<test>", "exec")
+    except SyntaxError as e:
+        assert False, f"multi-line comment produced SyntaxError: {e}\n{out}"
+
+
+def test_7o_blocker2_nested_parens_in_args():
+    """`chat_postMessage(channel=get_channel(x))` — nested paren must not fool
+    the balanced scan."""
+    src = (
+        "client.chat_postMessage(\n"
+        "    channel=get_channel('daily'),\n"
+        "    text=format_alert(fl_version, spade_version)\n"
+        ")\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=False)
+    assert n == 4
+    try:
+        compile(out, "<test>", "exec")
+    except SyntaxError as e:
+        assert False, f"nested-paren case broke: {e}\n{out}"
+
+
+# ── Existing safety guarantees still hold ──
+
+def test_7o_imports_and_defs_preserved_with_slack_import():
+    """The AutoFL cascade case: `from HelperFunctions.constants import *` in
+    the same cell as `from slack_sdk import WebClient` must NOT be lost."""
+    src = (
+        "from HelperFunctions.constants import *\n"
+        "from slack_sdk import WebClient\n"
+        "import json\n"
+        "def format_alert(v, s): return f'{v}/{s}'\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0, f"cell with imports+def only must not be commented: {out}"
+    assert "from HelperFunctions.constants import *" in out
+    assert "from slack_sdk import WebClient" in out
+    assert "def format_alert" in out
+
+
+def test_7o_calls_inside_def_body_not_commented():
+    """A slack call INSIDE a def body is lazy — never fires at import time.
+    Must be preserved verbatim (the function may never be called at all)."""
+    src = (
+        "def trigger_alert():\n"
+        "    client.chat_postMessage(channel='C01234ABCDE', text='hi')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n == 0, f"def-body slack call wrongly commented: {out}"
+
+
+def test_7o_evidence_gate_detects_slack_sdk_import():
+    assert M._has_slack_evidence("from slack_sdk import WebClient") is True
+
+
+def test_7o_evidence_gate_detects_hooks_slack_com():
+    assert M._has_slack_evidence("url = 'https://hooks.slack.com/services/X'") is True
+
+
+def test_7o_evidence_gate_detects_channel_id():
+    assert M._has_slack_evidence("send_msg(channel='C01234ABCDE', text='x')") is True
+
+
+def test_7o_evidence_gate_rejects_bare_slack_word_in_comment():
+    """`# talk to slack` in a comment must NOT trigger evidence — that would
+    re-introduce the classifier-false-positive bug."""
+    assert M._has_slack_evidence("# talk to slack later\nx = 1") is False
+
+
+def test_7o_idempotent_second_pass():
+    src = "client.chat_postMessage(channel='C01234ABCDE', text='hi')\n"
+    out1, _ = M._neutralize_slack_execution(src, include_generic=False)
+    out2, n2 = M._neutralize_slack_execution(out1, include_generic=False)
+    assert n2 == 0, "second pass must not re-comment already-commented lines"
+    assert out1 == out2
+
+
+# ── Ahmed PR-34 review DEFECT regressions ──
+
+def test_7o_defect1_inline_comment_no_false_evidence():
+    """Defect 1: a Kafka `producer.send()` line with an INLINE comment
+    mentioning "slack_sdk" (e.g. `# replaced slack_sdk with SNS`) must NOT
+    trigger Slack evidence. Previously _active_lines only stripped whole-line
+    comments — inline `#`-suffixed comments leaked through."""
+    src = (
+        "from kafka import KafkaProducer\n"
+        "producer = KafkaProducer(bootstrap_servers='b:9092')\n"
+        "producer.send('topic', b'x')  # replaced slack_sdk with SNS\n"
+    )
+    assert M._has_slack_evidence(src) is False, (
+        "inline comment mentioning 'slack_sdk' wrongly trips evidence"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=M._has_slack_evidence(src))
+    assert n == 0
+    assert "producer.send('topic', b'x')" in out
+
+
+def test_7o_defect2_slack_id_regex_rejects_all_letter_constants():
+    """Defect 2: `channel = "CAMPAIGNS"` (all-letter uppercase constant, no
+    digits) must NOT trigger Slack-ID evidence. Real Slack channel IDs contain
+    digits."""
+    for candidate in ["CAMPAIGNS", "COFFEE_ORDER", "CATEGORIES", "CAMPAIGN_A"]:
+        src = f'channel = "{candidate}"'
+        assert M._has_slack_evidence(src) is False, (
+            f"non-Slack constant '{candidate}' wrongly triggers evidence"
+        )
+
+
+def test_7o_defect2_slack_id_regex_accepts_real_channel_ids():
+    """Real Slack channel IDs (≥2 digits) still trigger."""
+    for candidate in ["C0123456789", "C01ABCDEF2", "C0BADCAT01"]:
+        src = f'channel = "{candidate}"'
+        assert M._has_slack_evidence(src) is True, (
+            f"real Slack ID '{candidate}' should trigger evidence"
+        )
+
+
+def test_7o_defect3_mixed_cell_kafka_send_preserved():
+    """Defect 3: a cell with BOTH `from slack_sdk import WebClient` AND
+    `producer.send(topic, msg)` at module scope — evidence is True (slack
+    import), but tier-2 must NOT comment the Kafka call because `producer`
+    isn't bound to a slack client and doesn't have a slack-hint name."""
+    src = (
+        "from slack_sdk import WebClient\n"
+        "from kafka import KafkaProducer\n"
+        "producer = KafkaProducer(bootstrap_servers='b:9092')\n"
+        "producer.send('topic', b'x')\n"
+    )
+    assert M._has_slack_evidence(src) is True  # gate opens because of slack import
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n == 0, f"mixed-cell Kafka producer.send wrongly commented: {out}"
+    assert "producer.send('topic', b'x')" in out
+    assert "from slack_sdk import WebClient" in out
+
+
+def test_7o_defect3_mixed_cell_slack_call_still_commented():
+    """In the same mixed cell, the SLACK client's call IS commented — receiver
+    is bound to WebClient so tier-2 fires on it."""
+    src = (
+        "from slack_sdk import WebClient\n"
+        "from kafka import KafkaProducer\n"
+        "producer = KafkaProducer(bootstrap_servers='b:9092')\n"
+        "slack_client = WebClient(token='x')\n"
+        "producer.send('topic', b'x')\n"
+        "slack_client.api_call('chat.postMessage', channel='C01234567', text='hi')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n >= 1
+    assert "producer.send('topic', b'x')" in out  # Kafka preserved
+    assert "# slack_client.api_call(" in out       # Slack call commented
+
+
+def test_7o_defect3_receiver_name_hint_alone_triggers_tier2():
+    """Even without an explicit `WebClient(...)` binding in this cell, if the
+    receiver name literally contains 'slack' / 'webhook', tier-2 fires."""
+    src = (
+        "# slack_sdk imported in a prior cell\n"
+        "from external import get_slack_client\n"  # evidence line
+        "slack_wh = get_slack_client()\n"
+        "slack_wh.send('hi')\n"
+    )
+    out, n = M._neutralize_slack_execution(src, include_generic=True)
+    assert n >= 1
+    assert "# slack_wh.send('hi')" in out
+
+
+# ═══════════════════════ Fix 7t: SKIP_MIGRATED batch-cache gate ═══════════════════════
+
+def test_7t_skip_migrated_gate_present():
+    """Structural: the batch-check cache-populate site (~line 10982) must be
+    gated on `SKIP_MIGRATED`. Fails if a future refactor removes the guard.
+    Ahmed's review confirmed the 3 in-scope cache sites now share the gate."""
+    with open(SRC) as f:
+        source = f.read()
+    # The three cache-population sites that MUST be SKIP_MIGRATED-gated
+    # (line 11047 is post-successful-migration and is intentionally ungated).
+    # We assert each populated site is inside an `if ... SKIP_MIGRATED` block.
+    # Simplest structural check: the batch-check line 10982 area has the guard.
+    assert 'if status == "VALID" and SKIP_MIGRATED:' in source, (
+        "Fix 7t regression: batch-check cache-populate not gated on SKIP_MIGRATED. "
+        "Without this, --no-skip-migrated silently reuses stale files from prior runs."
+    )
+    # Also check the other two gated sites still exist
+    assert 'if SKIP_MIGRATED:' in source, "Fix 7t: registry-hit gate removed"
+    assert 'and SKIP_MIGRATED:' in source, "Fix 7t: single-file-check gate removed"
+
+
+# ═══════════════════════ Fix 7u: Opus-skip on OCI PERMISSION ERROR ═══════════════════════
+
+def test_7u_oci_perm_short_circuit_present():
+    """Structural: Check-4 (Opus eval) must be gated on `_oci_perm_hit_now`.
+    Ahmed verified verification_issues resets per attempt — the gate must
+    also read from verification_issues each attempt to catch new hits."""
+    with open(SRC) as f:
+        source = f.read()
+    assert '_oci_perm_hit_now = any(' in source, (
+        "Fix 7u regression: OCI-perm-error early-exit gate missing"
+    )
+    # The Check-4 conditional must include the negation
+    assert 'not _oci_perm_hit_now' in source, (
+        "Fix 7u regression: Check-4 (Opus eval) not guarded by _oci_perm_hit_now — "
+        "Opus will burn 10+ tool rounds probing unfixable IAM errors"
+    )
+
+
+def test_7u_fatal_pattern_list_intact():
+    """The pattern list feeding _oci_perm_hit_now must include the four known
+    fatal-OCI signatures observed in v18."""
+    with open(SRC) as f:
+        source = f.read()
+    for pat in [
+        "NotAuthorizedOrNotFound",
+        "User does not have required privileges",
+        "BucketNotFound",
+        "GeneratePar operation in LakeSharing",
+    ]:
+        assert f'"{pat}"' in source, f"Fix 7u: fatal pattern '{pat}' removed"
 
 
 # ═══════════════════════════════════════════════════════════════════════
