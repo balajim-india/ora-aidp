@@ -142,6 +142,15 @@ def _resolve_run_target(raw: str, parent_dir: str) -> str:
     extension. Resolves relative paths against parent_dir.
 
     parent_dir is the canonical DBX-form directory of the notebook being scanned.
+
+    Divergence note (PR-34 review, 2026-07-27): a bare `Workspace/foo` input is
+    canonicalized here to `/foo` (leading Workspace/ segment is stripped, then
+    treated as absolute). This DISAGREES with job_migrate.py's `_fix_run`
+    post-PR-34 (caller-relative) and with build_dag._normalize_ws_path
+    (which prepends /Workspace/). The disagreement is intentional: this
+    function produces the canonical export target that DBX REST would return;
+    the other two functions are for different phases. If you change how bare
+    `Workspace/` is interpreted anywhere, review all three sites together.
     """
     target = raw.strip()
     target = _strip_quotes(target)

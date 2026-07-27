@@ -2,9 +2,13 @@
 
 Fix 7r  — `_rewrite_dbutils_api_renames` rewrites `from aidp_dbutils import _DBUtils`
           + companion `dbutils = _DBUtils(...)` init (paren-balanced multi-line safe).
-Fix 7s  — DBX bare-abs prefixes (Users/, Repos/, Shared/, Workspace/) are treated as
-          absolute (equivalent to /Workspace/<raw>), not relative. Applied to ALL
-          %run resolvers found in scripts/job_migrate.py (there are 6+).
+Fix 7s  — DBX bare-abs prefixes (Users/, Repos/, Shared/) are treated as absolute
+          (equivalent to /Workspace/<raw>), not relative. Applied to ALL %run
+          resolvers found in scripts/job_migrate.py (there are 6+).
+          PR-34 review, 2026-07-27: bare `Workspace/` was REMOVED from the set —
+          it's now treated as caller-relative to match vanilla DBX %run for
+          slash-less paths. See test_7s_bare_workspace_falls_through_to_relative
+          and test_7s_bare_workspace_resolved_target_is_caller_relative below.
 
 Runs offline — no cluster, no network. Every fix change should keep this suite green.
 
@@ -28,7 +32,7 @@ def _load_module():
     """Extract Fix 7r/7s helpers from job_migrate.py without executing the full
     module (which would drag in heavy runtime deps). Uses ast to keep only the
     functions/constants under test."""
-    with open(SRC) as f:
+    with open(SRC, encoding="utf-8") as f:
         tree = ast.parse(f.read())
 
     wanted_funcs = {
@@ -243,21 +247,37 @@ def test_7s_empty_depmap_priority_1_5():
 
 
 def test_7s_all_dbx_abs_prefixes():
-    """Every prefix in _DBX_ABS_PREFIXES must resolve as DBX-absolute (NOT get
-    prepended to the caller's dir). Uses the module's actual constant so the
-    test tracks the source of truth if the set changes.
+    """Every prefix in _DBX_ABS_PREFIXES must resolve as DBX-absolute:
+    (a) NOT prepended to the caller's dir, AND
+    (b) POSITIVELY resolved to `{migrated_base}/{prefix}some/path/notebook.ipynb`
+    (Priority-1.5 emit — anchored at migrated_base).
 
-    Historical note: PR-34 review (2026-07-27, Mounika) removed 'Workspace/'
-    from the set because Priority-1.5 doubled it to '/Workspace/Workspace/foo'
-    (normalize_nb_path strips only one leading /Workspace/). Real Navi grep
-    confirmed zero bare 'Workspace/' %run occurrences, so removal is safe.
-    See test_7s_bare_workspace_falls_through_to_relative below."""
+    Uses the module's actual constant so the test tracks the source of truth
+    if the set changes.
+
+    PR-34 deep-review (Ahmed, 2026-07-27): a purely negative assertion
+    (`X not in out`) would pass for a resolver returning garbage. Strengthened
+    to positive: the emitted target must match the expected migrated_base-anchored
+    path exactly.
+
+    Historical note: PR-34 (Mounika, 2026-07-27) removed 'Workspace/' from the
+    set. The initial commit rationale (path-doubling) was wrong — see the
+    corrected mechanism in the constant's comment block. What actually changes:
+    bare `Workspace/foo` now falls through to Priority-2 (caller-relative);
+    see test_7s_bare_workspace_resolved_target_is_caller_relative."""
     assert M._DBX_ABS_PREFIXES, "_DBX_ABS_PREFIXES unexpectedly empty"
     for prefix in M._DBX_ABS_PREFIXES:
         src = f"%run {prefix}some/path/notebook\n"
         out = M._rewrite_internal_paths(src, MIGRATED_BASE, ALL_UTILS_PATH, {})
+        # Negative: must NOT be caller-relative
         assert "HelperFunctions/" + prefix not in out, \
             f"{prefix} still mangled under caller dir: {out}"
+        # Positive: must be anchored at migrated_base (Priority-1.5 emit)
+        expected_target = f"{MIGRATED_BASE}/{prefix}some/path/notebook.ipynb"
+        assert expected_target in out, (
+            f"{prefix} did not resolve to migrated_base-anchored target. "
+            f"Expected {expected_target!r} in output; got: {out}"
+        )
 
 
 def test_7s_regression_relative_paths_still_work():
@@ -319,18 +339,27 @@ def test_7s_idempotent_second_pass():
 def test_7s_dbx_prefixes_constant_exists():
     """Every fix depends on `_DBX_ABS_PREFIXES` being available at module scope.
 
-    PR-34 review: 'Workspace/' was removed from this set to avoid path-doubling
-    in Priority-1.5 (dbx_abs = '/Workspace/' + raw would yield
-    '/Workspace/Workspace/foo', and normalize_nb_path only strips ONE
-    /Workspace/ leaving a spurious segment). Real-world grep of Navi
-    notebooks found zero bare 'Workspace/' %run targets, so the removal
-    is safe for the workload; if one ever appears it falls through to
-    Priority-2 relative-resolution (safer default for an ambiguous input)."""
+    PR-34 (Mounika + Ahmed deep-review, 2026-07-27): 'Workspace/' was removed
+    from this set. The initial commit rationale (path-doubling) was wrong; see
+    the constant's comment block for the corrected mechanism. What actually
+    changes: bare `Workspace/foo` moves from Priority-1.5 (migrated_base-anchor)
+    to Priority-2 (caller-relative). Grep of 82 Navi notebooks confirmed zero
+    bare 'Workspace/' %run occurrences, so the change is behaviorally safe for
+    the current workload.
+
+    Ordering note (Ahmed deep-review): the anti-regression assertion runs FIRST
+    so it triggers with a specific error message if 'Workspace/' is re-added,
+    rather than being masked by the set-equality assert below."""
     assert hasattr(M, "_DBX_ABS_PREFIXES")
+    # Anti-regression FIRST (before the set-equality). If someone re-adds
+    # 'Workspace/', this fails with a clear message rather than a generic
+    # set-mismatch diff.
+    assert "Workspace/" not in M._DBX_ABS_PREFIXES, (
+        "'Workspace/' is back in _DBX_ABS_PREFIXES — this resurrects the "
+        "PR-34 divergence between %run rewrite (Priority-2 caller-relative) "
+        "and _lookup_dep_map._norm (which still strips bare Workspace/)."
+    )
     assert set(M._DBX_ABS_PREFIXES) == {"Users/", "Repos/", "Shared/"}
-    # Explicit anti-regression: 'Workspace/' MUST NOT be in the set —
-    # if someone re-adds it they resurrect the path-doubling bug.
-    assert "Workspace/" not in M._DBX_ABS_PREFIXES
 
 
 def test_7s_bare_workspace_falls_through_to_relative():
@@ -353,24 +382,47 @@ def test_7s_bare_workspace_falls_through_to_relative():
         f"Expected relative resolution under caller dir; got: {out}"
 
 
-def test_7s_no_workspace_prefix_doubling_anywhere():
-    """Cover the exact failure mode Mounika described: `/Workspace/Workspace/…`
-    (double-Workspace) must NEVER appear in output for ANY input — not even a
-    bare `Workspace/foo` that we previously routed through the DBX-abs branch."""
-    inputs = [
-        "%run Workspace/foo\n",
-        "%run Workspace/nested/deep/thing\n",
-        "%run Users/x/y\n",                # sanity: legit DBX-abs, should NOT double
-        "%run /Workspace/GIT/nb\n",         # sanity: absolute, should NOT double
-        "%run ./sibling\n",                 # sanity: relative, should NOT double
-    ]
-    for src in inputs:
-        for base in (MIGRATED_BASE, ""):
-            out = M._rewrite_internal_paths(src, base, ALL_UTILS_PATH, {})
-            assert "/Workspace/Workspace/" not in out, (
-                f"Double-Workspace path-doubling for input {src!r} "
-                f"under migrated_base={base!r}: {out}"
-            )
+def test_7s_bare_workspace_resolved_target_is_caller_relative():
+    """PR-34 deep-review (Ahmed): the previous test asserted `/Workspace/Workspace/`
+    never appears in output — but that literal was unproducible in emitted output
+    regardless of whether `Workspace/` is in _DBX_ABS_PREFIXES (normalize_nb_path
+    strips one leading `/Workspace/` before Priority-1.5's emit). Verified by
+    mutation: re-adding `Workspace/` to the tuple still made the old test PASS.
+    So the old assertion was tautological — it protected against a bug the code
+    could not produce.
+
+    This replacement asserts the actual output-behavior distinction. The %run
+    LINE (not the [WARN][7s'] alt-target line, which contains both candidates
+    as informational) must match the caller-relative resolution and must NOT
+    match the pre-PR-34 migrated_base-anchored resolution.
+
+    Mutation-tested: re-adding `Workspace/` to _DBX_ABS_PREFIXES makes this
+    test FAIL — %run line reverts to `{MIGRATED_BASE}/Workspace/…` (Priority-1.5)."""
+    src = "%run Workspace/some_notebook\n"
+    out = M._rewrite_internal_paths(src, MIGRATED_BASE, ALL_UTILS_PATH, {})
+
+    # Extract the emitted %run line only — WARN log lines are not part of
+    # the rewritten source and shouldn't be conflated.
+    run_lines = [ln for ln in out.splitlines() if ln.lstrip().startswith("%run")]
+    assert run_lines, f"no %run line in rewriter output: {out!r}"
+    run_line = run_lines[0]
+
+    # Positive: %run line must contain the caller-relative target.
+    # ALL_UTILS_PATH lives under HelperFunctions/, so bare `Workspace/foo` becomes
+    # `{MIGRATED_BASE}/…/HelperFunctions/Workspace/some_notebook.ipynb`.
+    assert "HelperFunctions/Workspace/some_notebook.ipynb" in run_line, (
+        f"%run line did NOT resolve caller-relative — got: {run_line!r}"
+    )
+
+    # Negative: the pre-PR-34 (Priority-1.5) emit anchored bare `Workspace/foo`
+    # DIRECTLY at MIGRATED_BASE (no HelperFunctions/ segment). Its reappearance
+    # in the %run line would mean _DBX_ABS_PREFIXES has regressed.
+    pre_fix = f"{MIGRATED_BASE}/Workspace/some_notebook.ipynb"
+    assert pre_fix not in run_line, (
+        f"Pre-PR-34 migrated_base-anchored resolution reappeared in %run line "
+        f"— %run line: {run_line!r}. This means bare `Workspace/` is being "
+        f"treated as DBX-absolute again."
+    )
 
 
 def test_7s_bare_abs_detection_logic():
@@ -412,7 +464,7 @@ def test_7s_all_resolver_sites_have_dbx_check():
     BEFORE the relative-path join). A function-scoped check catches
     genuinely-missing coverage while allowing the natural code layout.
     """
-    with open(SRC) as f:
+    with open(SRC, encoding="utf-8") as f:
         source = f.read()
         lines = source.splitlines()
 
@@ -773,7 +825,7 @@ def test_7t_skip_migrated_gate_present():
     """Structural: the batch-check cache-populate site (~line 10982) must be
     gated on `SKIP_MIGRATED`. Fails if a future refactor removes the guard.
     Ahmed's review confirmed the 3 in-scope cache sites now share the gate."""
-    with open(SRC) as f:
+    with open(SRC, encoding="utf-8") as f:
         source = f.read()
     # The three cache-population sites that MUST be SKIP_MIGRATED-gated
     # (line 11047 is post-successful-migration and is intentionally ungated).
@@ -794,7 +846,7 @@ def test_7u_oci_perm_short_circuit_present():
     """Structural: Check-4 (Opus eval) must be gated on `_oci_perm_hit_now`.
     Ahmed verified verification_issues resets per attempt — the gate must
     also read from verification_issues each attempt to catch new hits."""
-    with open(SRC) as f:
+    with open(SRC, encoding="utf-8") as f:
         source = f.read()
     assert '_oci_perm_hit_now = any(' in source, (
         "Fix 7u regression: OCI-perm-error early-exit gate missing"
@@ -809,7 +861,7 @@ def test_7u_oci_perm_short_circuit_present():
 def test_7u_fatal_pattern_list_intact():
     """The pattern list feeding _oci_perm_hit_now must include the four known
     fatal-OCI signatures observed in v18."""
-    with open(SRC) as f:
+    with open(SRC, encoding="utf-8") as f:
         source = f.read()
     for pat in [
         "NotAuthorizedOrNotFound",

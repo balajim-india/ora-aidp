@@ -3285,9 +3285,11 @@ def _resolve_nbrun_child_path(raw_path: str, notebook_path: str,
     _rawp = raw_path
     if not _rawp.endswith(".ipynb"):
         _rawp += ".ipynb"
-    # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/, Workspace/)
-    # are shorthand for `/Workspace/<raw>`, NOT relative. Without this the
-    # join-with-dirname below produces `<parent_dir>/Users/foo/bar`.
+    # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) are shorthand
+    # for `/Workspace/<raw>`, NOT relative. Without this the join-with-dirname
+    # below produces `<parent_dir>/Users/foo/bar`. Note: bare `Workspace/foo` is
+    # NOT in _DBX_ABS_PREFIXES (PR-34, 2026-07-27) — it's treated as caller-
+    # relative to match vanilla DBX %run semantics for slash-less paths.
     if not _rawp.startswith("/") and any(
             _rawp.startswith(p) for p in _DBX_ABS_PREFIXES):
         _rawp = "/Workspace/" + _rawp
@@ -4328,16 +4330,25 @@ _OLD_NB_BASES = [
 # `%run Users/foo/bar` is misclassified as relative and anchored under the
 # calling notebook's directory — producing paths like
 # `<caller_dir>/Users/foo/bar` that no download resolver can find.
-# PR-34 review (Mounika, 2026-07-27): dropped "Workspace/" from this set.
-# Reason: Priority-1.5 does `dbx_abs = "/Workspace/" + raw`, and normalize_nb_path
-# strips only the FIRST `/Workspace/` — so a bare `%run Workspace/foo` would double
-# to `/Workspace/Workspace/foo` → target with spurious `Workspace/` segment.
-# The other three prefixes are legitimate bare-absolute forms actually observed in
-# real DBX notebooks (grep of 82 Navi notebooks: `Users/`=4, `Repos/`=0, `Shared/`=0,
-# `Workspace/`=0). Removing `Workspace/` avoids the path-doubling without losing any
-# real coverage. If a bare `Workspace/foo` occurs in the wild, it falls through to
-# Priority 2 (relative resolution) — safer default for the ambiguous input than
-# silently corrupting the target path.
+# PR-34 review (Mounika + Ahmed deep-review, 2026-07-27): "Workspace/" dropped.
+# Grep of 82 Navi notebooks: zero real occurrences of bare `%run Workspace/…`.
+#
+# Mechanism (corrected — the initial commit rationale claiming "path doubling"
+# was wrong): the removed Priority-1.5 branch built `/Workspace/Workspace/foo`
+# only as an INTERMEDIATE lookup key. normalize_nb_path (~11396) strips one
+# leading `/Workspace/` before the emit at ~4484, so pre-removal emitted target
+# was `{migrated_base}/Workspace/foo.ipynb` — no doubling ever reached the
+# output. Empirical trace: pre-7s and pre-PR-34 emit byte-identical paths.
+#
+# What the removal actually changes: bare `Workspace/foo` no longer matches
+# this tuple, so `is_relative=True` at ~4442 and control falls through to
+# Priority-2 (caller-relative anchoring). Emitted target for `%run Workspace/foo`
+# changes from `{migrated_base}/Workspace/foo.ipynb` (pre) to
+# `{caller_migrated_dir}/Workspace/foo.ipynb` (post) — matches vanilla DBX
+# %run semantics for slash-less paths and agrees with `_lookup_dep_map._norm`
+# (which strips a bare `Workspace/` segment on the lookup side) on dep_map hits.
+# On dep_map misses the two sides diverge — surfaced via [WARN][7s'] at the
+# Priority-2 emit for bare-`Workspace/` inputs.
 _DBX_ABS_PREFIXES = ("Users/", "Repos/", "Shared/")
 
 
@@ -4364,7 +4375,18 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
           3. Basename match — last path segment alone (catches bare-name %run
              where the notebook name is unique within the job)
         """
-        # Normalize for comparison: strip /Workspace/, ./, ../, spaces→underscores
+        # Normalize for comparison: strip /Workspace/, ./, ../, spaces->underscores
+        #
+        # PR-34 review (2026-07-27): This normalizer INTENTIONALLY strips a bare
+        # leading `Workspace/` segment so a raw `%run Workspace/foo` and an
+        # absolute `/Workspace/foo` collapse to the same lookup key. That makes
+        # dep_path_map hits robust regardless of how the caller wrote the path.
+        # Note this DIVERGES from _fix_run's Priority-2 branch (which anchors
+        # bare `Workspace/foo` under the caller's dir on a dep_map MISS). The
+        # divergence is deliberate: on a hit, the dep_map is authoritative and
+        # canonicalizes; on a miss, caller-relative matches vanilla DBX %run
+        # semantics for slash-less paths. Any change here must be paired with
+        # a matching change in Priority-2 or the two sides will disagree.
         def _norm(p):
             p = p.strip().replace(" ", "_")
             # Strip leading ./ and ../ segments — keep the meaningful suffix
@@ -4434,11 +4456,14 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         _parts = raw_full.split(None, 1)
         raw = _parts[0]
         trailing = (" " + _parts[1]) if len(_parts) > 1 else ""
-        # Fix 7s: A DBX bare-absolute path (`Users/…`, `Repos/…`, `Shared/…`,
-        # `Workspace/…`) is NOT relative in Databricks — it's shorthand for
-        # `/Workspace/<raw>`. Without excluding it here, `is_relative` fires
-        # and Priority 2 anchors it under the caller's dir, producing garbage
-        # like `<caller_dir>/Users/foo/bar`. Root cause of Task 01 v15 fail.
+        # Fix 7s: A DBX bare-absolute path (`Users/…`, `Repos/…`, `Shared/…`)
+        # is NOT relative in Databricks — it's shorthand for `/Workspace/<raw>`.
+        # Without excluding it here, `is_relative` fires and Priority 2 anchors
+        # it under the caller's dir, producing garbage like
+        # `<caller_dir>/Users/foo/bar`. Root cause of Task 01 v15 fail.
+        # PR-34, 2026-07-27: bare `Workspace/…` was REMOVED from _DBX_ABS_PREFIXES
+        # — it IS treated as relative now, matching vanilla DBX %run for
+        # slash-less paths (see the tuple's rationale block above).
         is_relative = not raw.startswith("/") and not any(
             raw.startswith(p) for p in _DBX_ABS_PREFIXES)
 
@@ -4507,6 +4532,27 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
             dep_hit2 = _lookup_dep_map(fixed)
             if dep_hit2:
                 return _emit(dep_hit2, "relative path → migrated dep path")
+            # PR-34 review (2026-07-27): if the raw path starts with a bare
+            # `Workspace/` segment, warn — this input is genuinely ambiguous.
+            # It could mean the folder literally named "Workspace/" under the
+            # caller's dir (what we emit here) OR the DBX Workspace root
+            # (what build_dag / dependency_resolver assume). No dep_map hit,
+            # so we can't disambiguate. Surface both candidates.
+            if raw.startswith("Workspace/"):
+                if migrated_base:
+                    _alt_norm = normalize_nb_path(raw)
+                    if not _alt_norm.endswith(".ipynb") and not _alt_norm.endswith(".py"):
+                        _alt_norm += ".ipynb"
+                    _alt_target = f"{migrated_base}/{_alt_norm}"
+                else:
+                    _alt_target = "<no migrated_base>"
+                tprint(
+                    f"[WARN][7s'] Priority-2 fired for %run {raw!r} with a bare "
+                    f"'Workspace/' prefix. Emitting caller-relative -> {fixed}. "
+                    f"If the intended target is the DBX Workspace root (i.e. "
+                    f"/Workspace/{raw}), that would resolve to {_alt_target} "
+                    f"instead — override the raw path or extend the manifest."
+                )
             return _emit(fixed, "relative path → full migrated path")
 
         # — Priority 3: Relative path with NO nb_migrated_dir — anchor at
@@ -4535,7 +4581,12 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         #   absolute that wasn't rewritten by Priority 4), redirect under
         #   MIGRATED_BASE. The backfill pass will migrate the underlying
         #   notebook if it's not already migrated.
-        if (fixed.startswith("/Workspace/") or fixed.startswith("Workspace/")) \
+        #
+        # PR-34 review (2026-07-27): dropped `or fixed.startswith("Workspace/")`
+        # from the guard — bare `Workspace/…` never reaches Priority-5 anymore
+        # (is_relative=True routes through Priority-2/3), so the arm was dead
+        # code and misled readers about the DBX-bare-abs classification.
+        if fixed.startswith("/Workspace/") \
                 and migrated_base and not fixed.startswith(migrated_base):
             normalized = normalize_nb_path(fixed)
             if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
@@ -4563,9 +4614,10 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     def _resolve_run_path(raw_path: str) -> str:
         """Resolve a notebook.run() path to its absolute migrated equivalent.
         Mirrors _fix_run's priority chain so %run and notebook.run() agree."""
-        # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/,
-        # Workspace/) — see _fix_run for the full rationale. Kept in lockstep
-        # so %run and notebook.run() resolve the same paths identically.
+        # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) — see
+        # _fix_run for the full rationale. Kept in lockstep so %run and
+        # notebook.run() resolve the same paths identically. PR-34, 2026-07-27:
+        # bare `Workspace/…` was removed and is now treated as caller-relative.
         is_relative = not raw_path.startswith("/") and not any(
             raw_path.startswith(p) for p in _DBX_ABS_PREFIXES)
 
@@ -4626,8 +4678,11 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         if not fixed.endswith(".ipynb") and not fixed.endswith(".py"):
             fixed += ".ipynb"
 
-        # Priority 5: cross-user absolute → redirect under MIGRATED_BASE
-        if (fixed.startswith("/Workspace/") or fixed.startswith("Workspace/")) \
+        # Priority 5: cross-user absolute → redirect under MIGRATED_BASE.
+        # PR-34 review (2026-07-27): dropped `or fixed.startswith("Workspace/")` —
+        # bare `Workspace/` never reaches here (is_relative=True routes through
+        # Priority-2/3), so the arm was dead code.
+        if fixed.startswith("/Workspace/") \
                 and migrated_base and not fixed.startswith(migrated_base):
             normalized = normalize_nb_path(fixed)
             if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
@@ -4724,8 +4779,14 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
                           ".snappy", ".arrow", ".feather", ".conf", ".ini",
                           ".toml", ".env", ".properties", ".pem", ".key",
                           ".crt", ".p12", ".xlsx", ".xls", ".doc", ".docx")
+        # PR-34 review (2026-07-27): added bare `Users/`, `Repos/`, `Shared/` so
+        # this filter agrees with _DBX_ABS_PREFIXES on which slash-less strings
+        # look like paths. Bare `Workspace/` is kept as a path-literal heuristic
+        # even though it's not in _DBX_ABS_PREFIXES anymore — _resolve_run_path
+        # handles its resolution per the same priority chain as %run.
         _PATH_PREFIXES_P = ("./", "../", "/Workspace/", "/Users/",
-                            "/Repos/", "/GIT/", "/Shared/", "Workspace/")
+                            "/Repos/", "/GIT/", "/Shared/", "Workspace/",
+                            "Users/", "Repos/", "Shared/")
 
         # Context-aware collection (H1 review finding): only rewrite string
         # constants that appear in POSITIONS where notebook paths belong:
@@ -5797,16 +5858,20 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     #   - U+2018/U+2019 (curly apos)   → not valid Python string delimiters
     #   - U+2013/U+2014 (en/em dash)   → confusing in arithmetic / option flags
     #   - U+200B (zero-width space)    → invisible breakage
+    # PR-34 review, 2026-07-27: use \u escapes instead of literal characters
+    # so this source file is ASCII-clean and can be read by any locale/codec.
+    # Windows cp1252 pytest collection would UnicodeDecodeError on the 0x9d
+    # byte inside U+201D otherwise.
     _UNICODE_FIXES = [
-        (" ", " "),    # non-breaking space → regular space
-        ("“", '"'),    # left double quote
-        ("”", '"'),    # right double quote
-        ("‘", "'"),    # left single quote
-        ("’", "'"),    # right single quote
-        ("–", "-"),    # en dash
-        ("—", "-"),    # em dash
-        ("​", ""),     # zero-width space (just remove)
-        ("﻿", ""),     # BOM (just remove)
+        ("\u00A0", " "),    # non-breaking space -> regular space
+        ("\u201C", '"'),    # left double quote
+        ("\u201D", '"'),    # right double quote
+        ("\u2018", "'"),    # left single quote
+        ("\u2019", "'"),    # right single quote
+        ("\u2013", "-"),    # en dash
+        ("\u2014", "-"),    # em dash
+        ("\u200B", ""),     # zero-width space (just remove)
+        ("\uFEFF", ""),     # BOM (just remove)
     ]
     for bad, good in _UNICODE_FIXES:
         if bad in modified:
@@ -6456,12 +6521,13 @@ except Exception as e:
             run_path_to_inline = run_path_to_inline.replace(" ", "_")
             if not run_path_to_inline.endswith(".ipynb"):
                 run_path_to_inline += ".ipynb"
-            # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/,
-            # Workspace/) are shorthand for `/Workspace/<raw>`, NOT relative.
-            # Without this the join-with-child_dir branch below produces
-            # `<caller_dir>/Users/foo/bar` — the exact v15 CHILD FAILED bug.
-            # Anchor at /Workspace/ so the subsequent dep_path_map lookup
-            # (suffix match) or download can find the actual notebook.
+            # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) are
+            # shorthand for `/Workspace/<raw>`, NOT relative. Without this the
+            # join-with-child_dir branch below produces `<caller_dir>/Users/foo/bar`
+            # — the exact v15 CHILD FAILED bug. Anchor at /Workspace/ so the
+            # subsequent dep_path_map lookup (suffix match) or download can find
+            # the actual notebook. PR-34, 2026-07-27: bare `Workspace/…` is
+            # excluded from _DBX_ABS_PREFIXES — it stays caller-relative here.
             if not run_path_to_inline.startswith("/") and any(
                     run_path_to_inline.startswith(p) for p in _DBX_ABS_PREFIXES):
                 run_path_to_inline = "/Workspace/" + run_path_to_inline
@@ -7647,9 +7713,9 @@ else:
             #
             # Root cause of the Navi AutoFL "APP_SOURCE_NAME missing" cascade:
             #   HelperFunctions.ipynb cell 5 was:
-            #     from HelperFunctions.constants import *   # ← CRITICAL — provides APP_SOURCE_NAME
+            #     from HelperFunctions.constants import *   # <- CRITICAL — provides APP_SOURCE_NAME
             #     import json
-            #     from slack_sdk import WebClient           # ← slack marker
+            #     from slack_sdk import WebClient           # <- slack marker
             #     import boto3
             #     ...
             #   The `slack_sdk` import made `_is_notification=True`, cell converted
@@ -9547,7 +9613,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             if _wr["collisions"]:
                 test_report += "**Redirect collisions — review:**\n\n"
                 for c in _wr["collisions"]:
-                    test_report += f"- {c['kind']}: `{c['redirected']}` ← {c['originals']}. {c['note']}\n"
+                    test_report += f"- {c['kind']}: `{c['redirected']}` <- {c['originals']}. {c['note']}\n"
                 test_report += "\n"
 
         test_report += "## Cell Results\n"
@@ -10740,9 +10806,10 @@ def _resolve_symbol_scope(
             # Candidate paths to look up in the cache — mirror the resolution
             # used at execute time (%run supports both absolute and relative).
             candidates: List[str] = [target]
-            # Fix 7s: DBX bare-abs prefixes (Users/, Repos/, Shared/, Workspace/)
-            # are absolute; add `/Workspace/<raw>` as an additional candidate so
+            # Fix 7s: DBX bare-abs prefixes (Users/, Repos/, Shared/) are
+            # absolute; add `/Workspace/<raw>` as an additional candidate so
             # scope-scan finds notebooks referenced with the bare form.
+            # PR-34, 2026-07-27: bare `Workspace/…` is NOT in _DBX_ABS_PREFIXES.
             if not target.startswith("/") and any(
                     target.startswith(p) for p in _DBX_ABS_PREFIXES):
                 candidates.append("/Workspace/" + target)
@@ -11446,6 +11513,20 @@ async def backfill_missing_deps(
                 # _fix_run already converts these to absolute migrated paths during migration.
                 # If a relative path leaked through unfixed, it implies a parent that wasn't
                 # fully rewritten — surface it but don't try to migrate (no source path).
+                #
+                # PR-34 review (2026-07-27): a bare `Workspace/foo` target hits
+                # this branch (Workspace/ is deliberately not in _DBX_ABS_PREFIXES
+                # anymore, so it's classified as relative here). Log it so a
+                # dropped bare-`Workspace/` reference doesn't silently vanish
+                # from backfill — matches the [WARN][7s'] surfaced by _fix_run.
+                if target.startswith("Workspace/"):
+                    tprint(
+                        f"[backfill][7s'] skipping bare-'Workspace/' target "
+                        f"{target!r} in {parent_file!r} (treated as relative "
+                        f"per PR-34; _fix_run should have rewritten it — if "
+                        f"it appears here, the parent notebook was not fully "
+                        f"rewritten or the target is genuinely relative)."
+                    )
                 continue
             # Fix 7s: bare-abs form → prepend /Workspace/ before further processing
             if not target.startswith("/") and any(
