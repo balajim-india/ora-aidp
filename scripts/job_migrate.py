@@ -102,6 +102,23 @@ DEFAULT_CLUSTER = None
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_BASE = None
 
+# ─── Fix 7f (2026-07-25): auto-install budget ──────────────────────────
+# Max number of distinct missing Python modules the migration tool will
+# auto-install (via job_requirements.txt update + cluster libraries API)
+# per notebook migration BEFORE falling through to Opus fix loop.
+#
+# Applies to BOTH task-cell and child-cell paths, sharing the same set
+# (`_auto_installed_modules` in process_notebook, passed through to
+# _inline_child_notebook via the auto_installed_modules parameter).
+#
+# Raised from 3 → 10 on 2026-07-25 because Navi AutoFL had 4 distinct
+# missing modules (matplotlib, brotli, tqdm, slack_sdk). Old cap of 3
+# would have skipped the 4th and let Opus fix loop trigger — that path
+# leads to the runaway-diagnostic scenario. 10 is comfortable headroom
+# for realistic multi-dep workflows; `_auto_installed_modules` dedup still
+# prevents same-module re-install loops.
+MAX_AUTO_INSTALLS = 10
+
 
 def build_oidlutils_bridge_snippet(output_base: str, job_name: str) -> str:
     """Build the cluster-session bootstrap snippet that installs the
@@ -3268,6 +3285,14 @@ def _resolve_nbrun_child_path(raw_path: str, notebook_path: str,
     _rawp = raw_path
     if not _rawp.endswith(".ipynb"):
         _rawp += ".ipynb"
+    # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) are shorthand
+    # for `/Workspace/<raw>`, NOT relative. Without this the join-with-dirname
+    # below produces `<parent_dir>/Users/foo/bar`. Note: bare `Workspace/foo` is
+    # NOT in _DBX_ABS_PREFIXES (PR-34, 2026-07-27) — it's treated as caller-
+    # relative to match vanilla DBX %run semantics for slash-less paths.
+    if not _rawp.startswith("/") and any(
+            _rawp.startswith(p) for p in _DBX_ABS_PREFIXES):
+        _rawp = "/Workspace/" + _rawp
     if not _rawp.startswith("/"):
         _rawp = os.path.normpath(os.path.join(os.path.dirname(notebook_path), _rawp))
     _child = None
@@ -3438,10 +3463,343 @@ _PATH_READ_RE = re.compile(
 )
 
 
+# ─── Fix 7o (2026-07-26): surgical slack-execution neutralisation ────────
+#
+# The prior "convert whole cell to raw if ANY slack marker matches" rule
+# discarded valid, load-bearing code alongside the slack fragments — including
+# imports (`from HelperFunctions.constants import *`) and function definitions.
+# That was the root cause of the Navi AutoFL APP_SOURCE_NAME cascade.
+#
+# This helper does line-level surgery instead: keeps imports + def/class
+# bodies verbatim, comments out ONLY module-scope lines that actually hit the
+# slack network. Object construction (`slack_client = WebClient(token=…)`) is
+# safe (no network) and preserved.
+#
+# The patterns below capture the *actual* network-hitting calls we've seen
+# in customer code:
+#   - `<client>.chat_postMessage(…)`, `chat_postmessage(…)`  — slack_sdk Web API
+#   - `<client>.api_call(…)`, `.post_message(…)`             — slack_sdk aliases
+#   - `<webhook>.send(…)`, `WebhookClient(…).send(…)`         — slack_sdk webhook
+#   - `hooks.slack.com` in a URL — a raw-HTTP webhook post
+#   - `send_slack(…)`, `slack_alert(…)` — customer-defined wrapper CALLS
+#     (not function DEFINITIONS — those live inside `def send_slack(...):`
+#     bodies and are indented, so the "module-scope only" filter naturally
+#     excludes them). The detector below matches the call-site literal.
+# Fix 7o (Ahmed PR-34 review, 2026-07-27): split slack-execution matching into
+# two tiers to eliminate false positives on non-slack `.send(` / `.api_call(`
+# calls (Kafka producer.send, requests session.send, socket.send, smtp.send,
+# multiprocessing.Connection.send). See _has_slack_evidence() below.
+#
+# TIER 1 — unambiguously Slack, safe to match anywhere:
+#   .chat_postMessage(...)   — slack_sdk WebClient method (exclusive name)
+#   hooks.slack.com          — Slack's incoming-webhook URL host
+#   WebhookClient(...).send  — chained on slack_sdk's WebhookClient literal
+#   send_slack(...)          — customer helper (literal name)
+#   slack_alert(...)         — customer helper (literal name)
+_SLACK_TIER1_RE = re.compile(
+    r"""
+    \.chat_postMessage\s*\(
+    |\.chat_postmessage\s*\(
+    |hooks\.slack\.com
+    |WebhookClient\s*\([^)]*\)\s*\.send
+    |\bsend_slack\s*\(
+    |\bslack_alert\s*\(
+    """,
+    re.VERBOSE,
+)
+
+# TIER 2 — ambiguous (`.send(`, `.api_call(`, `.post_message(`) — these are
+# common method names outside Slack (Kafka producer.send, requests
+# session.send, sockets, SMTP, multiprocessing). Only apply INSIDE cells that
+# already have unambiguous Slack evidence (see _has_slack_evidence).
+_SLACK_TIER2_RE = re.compile(
+    r"""
+    \.api_call\s*\(
+    |\.post_message\s*\(
+    |\.send\s*\(
+    """,
+    re.VERBOSE,
+)
+
+# Cell-level Slack-evidence markers. Case-insensitive substring match on the
+# active (comment-stripped) source, plus a case-sensitive Slack-ID regex.
+# If none of these fire, the cell is NOT doing Slack work — don't run tier-2
+# patterns on it (a Kafka pipeline cell must never be silently commented out).
+_SLACK_EVIDENCE_MARKERS = (
+    "slack_sdk", "hooks.slack.com", "webclient", "webhookclient",
+    "slackclient", "chat_postmessage", "send_slack", "slack_alert",
+)
+# Slack channel IDs shape: `C` + 8-10 upper alphanumerics (real Slack channel
+# IDs are 9-11 chars total). Restricted to the `channel=` context so we don't
+# false-positive on marketing/analytics uppercase constants like `"CAMPAIGNS"`
+# or `"COFFEE_ORDER"`. Additional digit-count check in `_has_slack_evidence`
+# rejects all-letter identifiers (real Slack IDs contain digits).
+_SLACK_ID_RE = re.compile(r'channel\s*=\s*["\']C[A-Z0-9]{8,10}["\']|@U[A-Z0-9]{8,10}')
+# Match `# comment` at end of a code line — used to strip inline comments
+# from the active-source view in `_has_slack_evidence`. `#` inside string
+# literals is not a comment, but we take a conservative shortcut: only
+# strip when the `#` is preceded by an even number of unescaped quotes
+# (i.e. NOT currently inside a string). Handled inline in the loop below.
+
+
+def _has_slack_evidence(source: str) -> bool:
+    """Return True if the cell has any signal it's actually doing Slack work.
+
+    Strips BOTH whole-line comments AND trailing inline comments before the
+    substring test — otherwise a code line like
+        `producer.send(topic, msg)  # replaced slack_sdk with SNS`
+    would keep the substring `slack_sdk` in the active view and wrongly
+    trigger tier-2 comment-out of a Kafka call (Ahmed PR-34 review Defect 1).
+
+    Slack channel IDs additionally must contain at least 2 digits — real IDs
+    like `C0123456789` do; customer marketing constants like `"CAMPAIGNS"` /
+    `"CATEGORY1"` don't (Ahmed PR-34 review Defect 2).
+    """
+    if not source:
+        return False
+    # Strip whole-line comments first (via _active_lines), then trailing
+    # inline `# ...` comments per line. Quote-awareness is intentionally
+    # crude — false-negatives here are safe (they only downgrade tier-2 →
+    # tier-1); false-positives (what we're eliminating) are the bug.
+    stripped_lines = []
+    for line in _active_lines(source).splitlines():
+        h = line.find('#')
+        while h != -1:
+            before = line[:h]
+            # crude quote-count: even ⇒ `#` is outside a string ⇒ start of comment
+            if before.count("'") % 2 == 0 and before.count('"') % 2 == 0:
+                line = before.rstrip()
+                break
+            h = line.find('#', h + 1)
+        stripped_lines.append(line)
+    active = "\n".join(stripped_lines).lower()
+    if any(m in active for m in _SLACK_EVIDENCE_MARKERS):
+        return True
+    # Slack-ID heuristic — require ≥2 digits in the candidate to weed out
+    # pure-letter uppercase identifiers.
+    for m in _SLACK_ID_RE.finditer(source):
+        matched_txt = m.group(0)
+        # Extract just the ID portion for the digit count. The regex matches
+        # either `channel="C..."` or `@U...` — grab the trailing token.
+        digits = sum(1 for c in matched_txt if c.isdigit())
+        if digits >= 2:
+            return True
+    return False
+
+
+# Fix 7o'' (Ahmed PR-34 review Defect 3): tier-2 receiver-proximity check.
+# A cell with mixed content — `from slack_sdk import WebClient` at the top
+# AND `producer = KafkaProducer(...); producer.send(topic, msg)` at module
+# scope — passes `_has_slack_evidence` (slack import triggers evidence) but
+# the Kafka `.send(` must NOT be commented. Solution: only comment tier-2
+# matches when the receiver of the `.send(` / `.api_call(` etc. is either
+# (a) bound to a slack-client constructor in this cell, or
+# (b) has a name that hints at slack (`slack_client`, `webhook`, etc.).
+_SLACK_CLIENT_BINDING_RE = re.compile(
+    r'^\s*([A-Za-z_]\w*)\s*=\s*(?:WebClient|WebhookClient|SlackClient|Slack)\s*\(',
+    re.MULTILINE,
+)
+_SLACK_RECEIVER_HINT_RE = re.compile(r'(slack|webhook|hook)', re.IGNORECASE)
+
+
+def _get_receiver_before(line: str, dot_or_match_start: int) -> Optional[str]:
+    """Given a line like `producer.send(topic, msg)` and the offset of the
+    matching `.send`'s `.`, return the identifier immediately before it
+    (`producer`). Returns None if no identifier precedes the dot."""
+    j = dot_or_match_start - 1
+    while j >= 0 and (line[j].isalnum() or line[j] == '_'):
+        j -= 1
+    return line[j + 1:dot_or_match_start] if (j + 1) < dot_or_match_start else None
+
+
+def _neutralize_slack_execution(source: str, include_generic: bool = False) -> Tuple[str, int]:
+    """Comment out MODULE-SCOPE slack API CALLS (single- OR multi-line); keep
+    imports + def/class + everything else.
+
+    Args:
+      source: cell source text.
+      include_generic: when True, also match the ambiguous tier-2 patterns
+        (`.send(`, `.api_call(`, `.post_message(`). Callers should set this
+        to `_has_slack_evidence(source)` — see the AutoFL 2026-07-26 fallout
+        where Kafka `producer.send(topic, msg)` would have been silently
+        commented out if tier-2 fired ungated.
+
+    Returns (modified_source, num_lines_commented). If 0 lines commented, the
+    source is unchanged (still fine to pass through the migration pipeline).
+
+    Multi-line handling (Ahmed Blocker 2 on `010adf65`): when a match line is
+    the header of a multi-line call, the balanced-paren span is commented as
+    a group. Otherwise a `client.chat_postMessage(\\n    channel="C...",\\n    text=msg)`
+    would end up with only the header commented and the args dangling on the
+    next line — SyntaxError for the whole cell.
+
+    Scope-tracking rule: a line is MODULE-SCOPE if it is NOT inside a
+    `def`, `async def`, or `class` block. Block boundaries tracked by
+    indentation. Imports (`from …`, `import …`) NEVER commented — imports
+    are inherently safe (they never fire network I/O by themselves). This
+    preserves e.g. `from HelperFunctions.constants import *` in a cell that
+    also does `from slack_sdk import WebClient` (the AutoFL APP_SOURCE_NAME
+    cascade root cause).
+    """
+    if not source:
+        return source, 0
+
+    _trailing_newline = source.endswith('\n')
+    lines = source.splitlines()
+    output: List[str] = []
+    inside_block = False
+    block_indent = -1
+    commented_lines = 0
+    i = 0
+    annotation = "  # Oracle tool modification: slack execution neutralised (import/def preserved)"
+
+    # Pre-compute the set of variable names bound to a Slack-client constructor
+    # in THIS cell — used by the tier-2 receiver-proximity check below.
+    _slack_client_names = {m.group(1) for m in _SLACK_CLIENT_BINDING_RE.finditer(source)}
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+
+        if not stripped:
+            output.append(line)
+            i += 1
+            continue
+
+        # Track block boundaries by indentation.
+        if inside_block and indent <= block_indent:
+            inside_block = False
+            block_indent = -1
+        if not inside_block and re.match(r'^\s*(async\s+def|def|class)\s+\w', line):
+            inside_block = True
+            block_indent = indent
+            output.append(line)
+            i += 1
+            continue
+
+        # Never touch import lines even at module scope.
+        if re.match(r'^\s*(from|import)\s+', line):
+            output.append(line)
+            i += 1
+            continue
+
+        # Never re-comment an already-commented line — accumulating `# # ...`
+        # prefixes on every migration pass is a well-known regression pattern.
+        if stripped.startswith('#'):
+            output.append(line)
+            i += 1
+            continue
+
+        # Match strategy: try TIER 1 unconditionally; try TIER 2 only if the
+        # caller says the cell has Slack evidence AND the receiver looks
+        # slack-related (see receiver-proximity block below).
+        match = _SLACK_TIER1_RE.search(line) if not inside_block else None
+        matched_tier = 1 if match else None
+        if match is None and include_generic and not inside_block:
+            match = _SLACK_TIER2_RE.search(line)
+            matched_tier = 2 if match else None
+
+        if match is None:
+            output.append(line)
+            i += 1
+            continue
+
+        # Fix 7o'' (Ahmed PR-34 review Defect 3): for tier-2 matches, verify
+        # the receiver identifier (the token before the `.`) is either bound
+        # to a slack-client constructor in this cell OR has a slack-hint name
+        # (contains "slack" / "webhook" / "hook", case-insensitive). Blocks
+        # the mixed-cell case: slack import + Kafka producer.send in same
+        # cell — tier-2 would otherwise silently comment the Kafka call.
+        if matched_tier == 2:
+            receiver = _get_receiver_before(line, match.start())
+            _receiver_looks_slack = bool(
+                receiver
+                and (
+                    receiver in _slack_client_names
+                    or _SLACK_RECEIVER_HINT_RE.search(receiver)
+                )
+            )
+            if not _receiver_looks_slack:
+                output.append(line)
+                i += 1
+                continue
+
+        # Determine the paren the match opens (if any) — used to detect and
+        # comment multi-line spans.
+        # - patterns ending in `(` (e.g. `.chat_postMessage(`) — paren is at
+        #   match.end() - 1
+        # - `hooks.slack.com` — no paren; single-line comment
+        # - `WebhookClient(…).send` — paren is the FIRST `(` after match.end()
+        matched_txt = line[match.start():match.end()]
+        paren_pos_on_line = -1
+        if matched_txt.endswith('('):
+            paren_pos_on_line = match.end() - 1
+        elif '.send' in matched_txt:
+            # Balanced scan should start at the paren of the outer .send( call
+            p = line.find('(', match.end())
+            if p >= 0:
+                paren_pos_on_line = p
+        # If no paren (URL literal), just comment this line.
+        if paren_pos_on_line == -1:
+            output.append((' ' * indent) + '# ' + line.lstrip() + annotation)
+            commented_lines += 1
+            i += 1
+            continue
+
+        # Multi-line balanced-paren scan. Build the "remaining" source starting
+        # at this line so char offsets on the line correspond 1:1 within
+        # `remaining_src` up to the first '\n'.
+        remaining_src = '\n'.join(lines[i:])
+        close_pos = _match_close_paren(remaining_src, paren_pos_on_line)
+        if close_pos == -1:
+            # Unbalanced (broken source); leave unchanged rather than mangle.
+            output.append(line)
+            i += 1
+            continue
+        # Map close_pos back to a line index within `lines`.
+        end_line_offset = remaining_src[:close_pos + 1].count('\n')
+        end_line_idx = i + end_line_offset
+
+        # Comment lines i..end_line_idx inclusive. Annotate only the first
+        # commented line so tracebacks remain readable.
+        for j in range(i, end_line_idx + 1):
+            target = lines[j]
+            t_stripped = target.lstrip()
+            t_indent = ' ' * (len(target) - len(t_stripped))
+            if j == i:
+                output.append(t_indent + '# ' + t_stripped + annotation)
+            else:
+                output.append(t_indent + '# ' + t_stripped)
+        commented_lines += (end_line_idx - i + 1)
+        i = end_line_idx + 1
+
+    result = '\n'.join(output)
+    if _trailing_newline and not result.endswith('\n'):
+        result += '\n'
+    return result, commented_lines
+
+
 def _active_lines(src: str) -> str:
     """Strip `#`-prefixed comment lines so the detector only sees executable code.
     Triple-quoted strings are rare in cell-migration context; tolerable false
     positives are preferable to complex tokenizer logic for a soft warning.
+
+    USE THIS FOR ALL SUBSTRING-BASED CELL CLASSIFIERS. A common bug pattern
+    is `any(marker in source.lower() for marker in MARKERS)` — this false-
+    positives on comments (e.g. a comment mentioning "slack" or an error
+    class name flips a routing decision). Always run the source through
+    `_active_lines()` first when the classifier decides a cell's FATE
+    (preserve as raw, replace with pass, skip Opus, etc.).
+
+    Known call sites (all correct):
+      - _has_write_op (line ~1819)
+      - _has_databricks_markers (line ~3529)
+      - Job-trigger quick-bail (line ~4566)
+      - _CORRUPTION_MARKERS detector for child cells (line ~5840)
+      - Slack/notification classifier (line ~6842)
+
+    Any new classifier should follow the same pattern.
     """
     return "\n".join(
         ln for ln in (src or "").splitlines()
@@ -3859,7 +4217,103 @@ def _rewrite_dbutils_api_renames(source: str) -> str:
             out_lines.append(line)
         else:
             out_lines.append(_exit_re.sub("oidlUtils.notebook.exit(", line))
-    return "\n".join(out_lines)
+    source = "\n".join(out_lines)
+
+    # Fix 7r: `aidp_dbutils` was Navi's legacy workspace-only shim (not on PyPI,
+    # not in the aidp_compat whl). On AIDP the drop-in is `aidp_compat` which
+    # exposes the same surface. Codify Opus's field-learned rewrite so the tool
+    # doesn't waste ~60s per cell on pip-install-then-Opus-rewrite.
+    #
+    # We MUST rewrite the import AND remove/neutralise the companion init
+    # together: rewriting the import alone leaves `_DBUtils` undefined at the
+    # init line and produces a NameError strictly worse than the pre-fix
+    # ModuleNotFoundError. The init uses paren-balanced scan (like the
+    # _reshape_taskvalues_* rewrites above) so multi-line inits and inits with
+    # nested parens (`_DBUtils(fn(x))`) are covered.
+    #
+    # Trailing inline comments (`from aidp_dbutils import _DBUtils  # note`)
+    # are tolerated via the `(\s*#.*)?` tail.
+    _AIDP_DBUTILS_IMPORT_RE = re.compile(
+        r'^(\s*)from\s+aidp_dbutils\s+import\s+_DBUtils(\s*#.*)?\s*$',
+        re.MULTILINE,
+    )
+    # Locate `dbutils = _DBUtils(` (or `<name> = _DBUtils(` for defensive
+    # matching). Line-anchored with leading indent capture so we know how much
+    # whitespace to preserve for the "commented out" replacement.
+    _AIDP_DBUTILS_INIT_START_RE = re.compile(
+        r'^(?P<indent>\s*)(?P<lhs>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*_DBUtils\s*\(',
+        re.MULTILINE,
+    )
+
+    # ── Step 1: comment out every `<lhs> = _DBUtils(...)` init (multi-line safe)
+    def _rewrite_dbutils_init(src: str) -> str:
+        pos = 0
+        out = []
+        while True:
+            m = _AIDP_DBUTILS_INIT_START_RE.search(src, pos)
+            if not m:
+                out.append(src[pos:])
+                break
+            # Skip commented-out inits — the regex is line-anchored so a
+            # line beginning with `#` won't match, but be safe against
+            # mid-line matches after whitespace inside odd formatting.
+            if _pos_is_commented(src, m.start()):
+                out.append(src[pos:m.end()])
+                pos = m.end()
+                continue
+            # Find the balanced closing paren of _DBUtils(...)
+            open_paren = m.end() - 1
+            close_paren = _match_close_paren(src, open_paren)
+            if close_paren == -1:
+                # Unbalanced — leave alone rather than risk mangling
+                out.append(src[pos:m.end()])
+                pos = m.end()
+                continue
+            # Extract the whole init statement (leading indent → closing paren)
+            indent = m.group("indent")
+            stmt_start = m.start()
+            stmt_end = close_paren + 1
+            stmt = src[stmt_start:stmt_end]
+            # Emit: annotation on its own indented line, then the original
+            # statement commented out (every physical line prefixed with `# `).
+            commented = "\n".join(
+                (indent + "# " + line[len(indent):]) if line.startswith(indent) and line.strip()
+                else ("# " + line if line.strip() else line)
+                for line in stmt.split("\n")
+            )
+            annotation = (
+                f"{indent}# Oracle tool modification: dropped `_DBUtils(...)` init — "
+                f"aidp_compat exposes `dbutils` module-level"
+            )
+            out.append(src[pos:stmt_start])
+            out.append(annotation + "\n" + commented)
+            pos = stmt_end
+        return "".join(out)
+
+    source = _rewrite_dbutils_init(source)
+
+    # ── Step 2: rewrite the `from aidp_dbutils import _DBUtils` line.
+    # Done second so the init-scan above still sees `_DBUtils(` in unmodified
+    # source (idempotent either way, but the order is explicit for clarity).
+    out_lines2 = []
+    for line in source.split("\n"):
+        if line.lstrip().startswith("#"):
+            out_lines2.append(line)
+            continue
+        m_imp = _AIDP_DBUTILS_IMPORT_RE.match(line)
+        if m_imp:
+            trailing_comment = (m_imp.group(2) or "").strip()
+            replacement = (
+                f"{m_imp.group(1)}from aidp_compat import dbutils, displayHTML, sql, translate_path"
+            )
+            if trailing_comment:
+                replacement += f"  {trailing_comment}"
+            out_lines2.append(replacement)
+            continue
+        out_lines2.append(line)
+    source = "\n".join(out_lines2)
+
+    return source
 
 
 # ── Internal Notebook Path Rewriting ─────────────────────────────────
@@ -3869,6 +4323,33 @@ _OLD_NB_BASES = [
     "/Workspace/migration_staging/Notebooks",
     "/Workspace/migration_staging/notebooks",
 ]
+
+# Fix 7s: DBX-style "bare-absolute" path prefixes. Databricks %run treats a
+# leading `Users/…`, `Repos/…`, `Shared/…`, or `Workspace/…` as absolute from
+# workspace root (equivalent to `/Workspace/Users/…` etc.). Without this,
+# `%run Users/foo/bar` is misclassified as relative and anchored under the
+# calling notebook's directory — producing paths like
+# `<caller_dir>/Users/foo/bar` that no download resolver can find.
+# PR-34 review (Mounika + Ahmed deep-review, 2026-07-27): "Workspace/" dropped.
+# Grep of 82 Navi notebooks: zero real occurrences of bare `%run Workspace/…`.
+#
+# Mechanism (corrected — the initial commit rationale claiming "path doubling"
+# was wrong): the removed Priority-1.5 branch built `/Workspace/Workspace/foo`
+# only as an INTERMEDIATE lookup key. normalize_nb_path (~11396) strips one
+# leading `/Workspace/` before the emit at ~4484, so pre-removal emitted target
+# was `{migrated_base}/Workspace/foo.ipynb` — no doubling ever reached the
+# output. Empirical trace: pre-7s and pre-PR-34 emit byte-identical paths.
+#
+# What the removal actually changes: bare `Workspace/foo` no longer matches
+# this tuple, so `is_relative=True` at ~4442 and control falls through to
+# Priority-2 (caller-relative anchoring). Emitted target for `%run Workspace/foo`
+# changes from `{migrated_base}/Workspace/foo.ipynb` (pre) to
+# `{caller_migrated_dir}/Workspace/foo.ipynb` (post) — matches vanilla DBX
+# %run semantics for slash-less paths and agrees with `_lookup_dep_map._norm`
+# (which strips a bare `Workspace/` segment on the lookup side) on dep_map hits.
+# On dep_map misses the two sides diverge — surfaced via [WARN][7s'] at the
+# Priority-2 emit for bare-`Workspace/` inputs.
+_DBX_ABS_PREFIXES = ("Users/", "Repos/", "Shared/")
 
 
 def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str = "",
@@ -3894,7 +4375,18 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
           3. Basename match — last path segment alone (catches bare-name %run
              where the notebook name is unique within the job)
         """
-        # Normalize for comparison: strip /Workspace/, ./, ../, spaces→underscores
+        # Normalize for comparison: strip /Workspace/, ./, ../, spaces->underscores
+        #
+        # PR-34 review (2026-07-27): This normalizer INTENTIONALLY strips a bare
+        # leading `Workspace/` segment so a raw `%run Workspace/foo` and an
+        # absolute `/Workspace/foo` collapse to the same lookup key. That makes
+        # dep_path_map hits robust regardless of how the caller wrote the path.
+        # Note this DIVERGES from _fix_run's Priority-2 branch (which anchors
+        # bare `Workspace/foo` under the caller's dir on a dep_map MISS). The
+        # divergence is deliberate: on a hit, the dep_map is authoritative and
+        # canonicalizes; on a miss, caller-relative matches vanilla DBX %run
+        # semantics for slash-less paths. Any change here must be paired with
+        # a matching change in Priority-2 or the two sides will disagree.
         def _norm(p):
             p = p.strip().replace(" ", "_")
             # Strip leading ./ and ../ segments — keep the meaningful suffix
@@ -3964,7 +4456,16 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         _parts = raw_full.split(None, 1)
         raw = _parts[0]
         trailing = (" " + _parts[1]) if len(_parts) > 1 else ""
-        is_relative = not raw.startswith("/") and not raw.startswith("Workspace/")
+        # Fix 7s: A DBX bare-absolute path (`Users/…`, `Repos/…`, `Shared/…`)
+        # is NOT relative in Databricks — it's shorthand for `/Workspace/<raw>`.
+        # Without excluding it here, `is_relative` fires and Priority 2 anchors
+        # it under the caller's dir, producing garbage like
+        # `<caller_dir>/Users/foo/bar`. Root cause of Task 01 v15 fail.
+        # PR-34, 2026-07-27: bare `Workspace/…` was REMOVED from _DBX_ABS_PREFIXES
+        # — it IS treated as relative now, matching vanilla DBX %run for
+        # slash-less paths (see the tuple's rationale block above).
+        is_relative = not raw.startswith("/") and not any(
+            raw.startswith(p) for p in _DBX_ABS_PREFIXES)
 
         # Compute leading-indent (whitespace at start of `prefix`) so we can
         # emit the "# Oracle tool modification" annotation on the line ABOVE
@@ -3982,6 +4483,44 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         if dep_hit:
             return _emit(dep_hit, "path → migrated dep path")
 
+        # — Priority 1.5 (Fix 7s): DBX bare-absolute path — try `/Workspace/<raw>`
+        #   lookup first, then redirect under MIGRATED_BASE. Prevents the raw
+        #   `Users/foo/bar` form from being mis-anchored under the caller's dir.
+        #
+        # Fix 7s' (Ahmed PR-34 yellow, 2026-07-27): when dep_path_map lookup
+        # misses AND we fall through to the migrated_base anchor, a repo that
+        # legitimately contains a same-named RELATIVE subfolder (e.g. a Repos
+        # checkout with a top-level `Shared/utils/` directory) would silently
+        # resolve to the wrong tree. We can't cheaply do a filesystem-existence
+        # check here (would require a cluster round-trip per %run), so we log
+        # a WARN with both candidate paths so the operator sees the ambiguity
+        # in the run log and can override if the DBX-abs interpretation is
+        # wrong. The `tprint` line goes to /tmp/*.log via the module logger.
+        if not is_relative and any(
+                raw.startswith(p) for p in _DBX_ABS_PREFIXES) and not raw.startswith("/"):
+            dbx_abs = "/Workspace/" + raw
+            dep_hit_dbx = _lookup_dep_map(dbx_abs)
+            if dep_hit_dbx:
+                return _emit(dep_hit_dbx, "DBX bare-abs → migrated dep path")
+            if migrated_base:
+                normalized = normalize_nb_path(dbx_abs)
+                if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
+                    normalized += ".ipynb"
+                _dbx_target = f"{migrated_base}/{normalized}"
+                _rel_target = (
+                    os.path.normpath(os.path.join(nb_migrated_dir, raw)).replace("\\", "/")
+                    if nb_migrated_dir else "<no caller-dir>"
+                )
+                tprint(
+                    f"[WARN][7s] Priority-1.5 fallback fired for %run {raw!r} "
+                    f"(no dep_path_map hit). Interpreting as DBX-absolute -> "
+                    f"{_dbx_target}. If the intended target is a caller-relative "
+                    f"subfolder named {raw.split('/', 1)[0]!r} (e.g. in a Repos "
+                    f"checkout), that would resolve to {_rel_target} instead — "
+                    f"override the raw path or extend the manifest."
+                )
+                return _emit(_dbx_target, "DBX bare-abs → migrated_base")
+
         # — Priority 2: Relative path resolution via nb_migrated_dir —
         if is_relative and nb_migrated_dir:
             resolved = os.path.normpath(os.path.join(nb_migrated_dir, raw))
@@ -3993,6 +4532,27 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
             dep_hit2 = _lookup_dep_map(fixed)
             if dep_hit2:
                 return _emit(dep_hit2, "relative path → migrated dep path")
+            # PR-34 review (2026-07-27): if the raw path starts with a bare
+            # `Workspace/` segment, warn — this input is genuinely ambiguous.
+            # It could mean the folder literally named "Workspace/" under the
+            # caller's dir (what we emit here) OR the DBX Workspace root
+            # (what build_dag / dependency_resolver assume). No dep_map hit,
+            # so we can't disambiguate. Surface both candidates.
+            if raw.startswith("Workspace/"):
+                if migrated_base:
+                    _alt_norm = normalize_nb_path(raw)
+                    if not _alt_norm.endswith(".ipynb") and not _alt_norm.endswith(".py"):
+                        _alt_norm += ".ipynb"
+                    _alt_target = f"{migrated_base}/{_alt_norm}"
+                else:
+                    _alt_target = "<no migrated_base>"
+                tprint(
+                    f"[WARN][7s'] Priority-2 fired for %run {raw!r} with a bare "
+                    f"'Workspace/' prefix. Emitting caller-relative -> {fixed}. "
+                    f"If the intended target is the DBX Workspace root (i.e. "
+                    f"/Workspace/{raw}), that would resolve to {_alt_target} "
+                    f"instead — override the raw path or extend the manifest."
+                )
             return _emit(fixed, "relative path → full migrated path")
 
         # — Priority 3: Relative path with NO nb_migrated_dir — anchor at
@@ -4021,7 +4581,12 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         #   absolute that wasn't rewritten by Priority 4), redirect under
         #   MIGRATED_BASE. The backfill pass will migrate the underlying
         #   notebook if it's not already migrated.
-        if (fixed.startswith("/Workspace/") or fixed.startswith("Workspace/")) \
+        #
+        # PR-34 review (2026-07-27): dropped `or fixed.startswith("Workspace/")`
+        # from the guard — bare `Workspace/…` never reaches Priority-5 anymore
+        # (is_relative=True routes through Priority-2/3), so the arm was dead
+        # code and misled readers about the DBX-bare-abs classification.
+        if fixed.startswith("/Workspace/") \
                 and migrated_base and not fixed.startswith(migrated_base):
             normalized = normalize_nb_path(fixed)
             if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
@@ -4049,7 +4614,12 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     def _resolve_run_path(raw_path: str) -> str:
         """Resolve a notebook.run() path to its absolute migrated equivalent.
         Mirrors _fix_run's priority chain so %run and notebook.run() agree."""
-        is_relative = not raw_path.startswith("/") and not raw_path.startswith("Workspace/")
+        # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) — see
+        # _fix_run for the full rationale. Kept in lockstep so %run and
+        # notebook.run() resolve the same paths identically. PR-34, 2026-07-27:
+        # bare `Workspace/…` was removed and is now treated as caller-relative.
+        is_relative = not raw_path.startswith("/") and not any(
+            raw_path.startswith(p) for p in _DBX_ABS_PREFIXES)
 
         # Priority 1: dep_path_map lookup
         dep_hit = _lookup_dep_map(raw_path)
@@ -4060,6 +4630,25 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
             if not fixed.endswith(".ipynb") and not fixed.endswith(".py"):
                 fixed += ".ipynb"
             return fixed
+
+        # Priority 1.5 (Fix 7s): DBX bare-absolute — try `/Workspace/<raw>` then
+        # redirect under MIGRATED_BASE. Symmetric with the same branch in _fix_run.
+        if not is_relative and any(
+                raw_path.startswith(p) for p in _DBX_ABS_PREFIXES) and not raw_path.startswith("/"):
+            dbx_abs = "/Workspace/" + raw_path
+            dep_hit_dbx = _lookup_dep_map(dbx_abs)
+            if dep_hit_dbx:
+                fixed = dep_hit_dbx
+                if "/Workspace/" in fixed:
+                    fixed = fixed.replace(" ", "_")
+                if not fixed.endswith(".ipynb") and not fixed.endswith(".py"):
+                    fixed += ".ipynb"
+                return fixed
+            if migrated_base:
+                normalized = normalize_nb_path(dbx_abs)
+                if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
+                    normalized += ".ipynb"
+                return f"{migrated_base}/{normalized}"
 
         # Priority 2: relative path resolved against this notebook's migrated dir
         if is_relative and nb_migrated_dir:
@@ -4089,8 +4678,11 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         if not fixed.endswith(".ipynb") and not fixed.endswith(".py"):
             fixed += ".ipynb"
 
-        # Priority 5: cross-user absolute → redirect under MIGRATED_BASE
-        if (fixed.startswith("/Workspace/") or fixed.startswith("Workspace/")) \
+        # Priority 5: cross-user absolute → redirect under MIGRATED_BASE.
+        # PR-34 review (2026-07-27): dropped `or fixed.startswith("Workspace/")` —
+        # bare `Workspace/` never reaches here (is_relative=True routes through
+        # Priority-2/3), so the arm was dead code.
+        if fixed.startswith("/Workspace/") \
                 and migrated_base and not fixed.startswith(migrated_base):
             normalized = normalize_nb_path(fixed)
             if not normalized.endswith(".ipynb") and not normalized.endswith(".py"):
@@ -4187,8 +4779,14 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
                           ".snappy", ".arrow", ".feather", ".conf", ".ini",
                           ".toml", ".env", ".properties", ".pem", ".key",
                           ".crt", ".p12", ".xlsx", ".xls", ".doc", ".docx")
+        # PR-34 review (2026-07-27): added bare `Users/`, `Repos/`, `Shared/` so
+        # this filter agrees with _DBX_ABS_PREFIXES on which slash-less strings
+        # look like paths. Bare `Workspace/` is kept as a path-literal heuristic
+        # even though it's not in _DBX_ABS_PREFIXES anymore — _resolve_run_path
+        # handles its resolution per the same priority chain as %run.
         _PATH_PREFIXES_P = ("./", "../", "/Workspace/", "/Users/",
-                            "/Repos/", "/GIT/", "/Shared/", "Workspace/")
+                            "/Repos/", "/GIT/", "/Shared/", "Workspace/",
+                            "Users/", "Repos/", "Shared/")
 
         # Context-aware collection (H1 review finding): only rewrite string
         # constants that appear in POSITIONS where notebook paths belong:
@@ -4562,8 +5160,11 @@ def _normalize_job_triggers(source: str) -> tuple:
     """
     if not source.strip():
         return source, False
-    # Quick-bail: skip cells that don't reference any of the trigger functions
-    if not any(fn in source for fn in ("job_call", "job_calling", "call_job_internal")):
+    # Quick-bail: skip cells that don't reference any of the trigger functions.
+    # Match against ACTIVE code only (comments stripped) so a comment mentioning
+    # e.g. `# TODO: replace call_job_internal` doesn't force the expensive rewrite path.
+    _active_bail = _active_lines(source)
+    if not any(fn in _active_bail for fn in ("job_call", "job_calling", "call_job_internal")):
         return source, False
 
     changed = False
@@ -5257,16 +5858,20 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     #   - U+2018/U+2019 (curly apos)   → not valid Python string delimiters
     #   - U+2013/U+2014 (en/em dash)   → confusing in arithmetic / option flags
     #   - U+200B (zero-width space)    → invisible breakage
+    # PR-34 review, 2026-07-27: use \u escapes instead of literal characters
+    # so this source file is ASCII-clean and can be read by any locale/codec.
+    # Windows cp1252 pytest collection would UnicodeDecodeError on the 0x9d
+    # byte inside U+201D otherwise.
     _UNICODE_FIXES = [
-        (" ", " "),    # non-breaking space → regular space
-        ("“", '"'),    # left double quote
-        ("”", '"'),    # right double quote
-        ("‘", "'"),    # left single quote
-        ("’", "'"),    # right single quote
-        ("–", "-"),    # en dash
-        ("—", "-"),    # em dash
-        ("​", ""),     # zero-width space (just remove)
-        ("﻿", ""),     # BOM (just remove)
+        ("\u00A0", " "),    # non-breaking space -> regular space
+        ("\u201C", '"'),    # left double quote
+        ("\u201D", '"'),    # right double quote
+        ("\u2018", "'"),    # left single quote
+        ("\u2019", "'"),    # right single quote
+        ("\u2013", "-"),    # en dash
+        ("\u2014", "-"),    # em dash
+        ("\u200B", ""),     # zero-width space (just remove)
+        ("\uFEFF", ""),     # BOM (just remove)
     ]
     for bad, good in _UNICODE_FIXES:
         if bad in modified:
@@ -5588,13 +6193,26 @@ async def _inline_child_notebook(
     dependent_context: str,
     dep_path_map: Dict[str, str],
     capture_conf_key: str = None,
+    auto_installed_modules: Optional[set] = None,
+    parent_symbol_scope: Optional[Dict[str, Any]] = None,
 ) -> dict:
     """Inline a child notebook: read it, migrate+execute each cell in the
     current session (parent's namespace), fix failures. This replaces
     oidlUtils.notebook.run() / dbutils.notebook.run() with direct cell execution so fragments that
     depend on parent scope work correctly.
 
-    Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N, "error": "..."}
+    parent_symbol_scope: Fix 7h — the caller's pre-computed symbol scope
+      (from `_resolve_symbol_scope`). If provided, its `defined` set is
+      unioned into the child's scope for NameError fail-fast checks. This
+      lets the child correctly recognise symbols set by the parent's earlier
+      cells (since %run child shares the parent kernel namespace) and not
+      false-positive on them. None = no parent context — child does its own
+      scan only.
+
+    Returns {"status": "ok"|"error", "cells_ok": N, "cells_fixed": N,
+             "error": "...", "kind": "..."} where `kind` is set to
+    "PARAMETER_MISSING" when Fix 7h aborts on an undefined symbol so callers
+    can distinguish it from generic child failures.
     """
     # Read the child notebook cells.
     # Strategy: in-memory cache → cluster filesystem → AIDP source API download.
@@ -5823,6 +6441,32 @@ except Exception as e:
     migrated_child_cells = []
     child_cell_outputs = []  # parallel list of outputs for each cell
 
+    # ── Fix 7h (2026-07-25): build union symbol scope for NameError fail-fast ──
+    # Child's own scope (its cells + its cached %run deps) UNIONED with the
+    # parent's pre-computed scope. Symbols the parent has already assigned in
+    # its earlier cells are usable inside the child (since %run shares the
+    # kernel namespace) and must NOT trigger a false-positive PARAMETER_MISSING
+    # in the child. `has_dynamic_injection` propagates from either side — if
+    # the parent has `globals()[]=` we can't be certain about ANY missing
+    # symbol, same as if the child does.
+    _child_symbol_scope = _resolve_symbol_scope(child_path, child_cells)
+    if parent_symbol_scope:
+        _child_symbol_scope["defined"] = (
+            set(_child_symbol_scope["defined"]) | set(parent_symbol_scope.get("defined", set()))
+        )
+        _child_symbol_scope["star_import_targets"] = (
+            list(_child_symbol_scope.get("star_import_targets") or [])
+            + list(parent_symbol_scope.get("star_import_targets") or [])
+        )
+        _child_symbol_scope["unresolved_run_targets"] = (
+            list(_child_symbol_scope.get("unresolved_run_targets") or [])
+            + list(parent_symbol_scope.get("unresolved_run_targets") or [])
+        )
+        _child_symbol_scope["has_dynamic_injection"] = (
+            _child_symbol_scope.get("has_dynamic_injection", False)
+            or parent_symbol_scope.get("has_dynamic_injection", False)
+        )
+
     _CORRUPTION_MARKERS = [
         "Command ID failed with java.lang.RuntimeException",
         "java.lang.Exception:",
@@ -5837,7 +6481,13 @@ except Exception as e:
 
         # Detect corrupted cells (error traceback injected as cell source from a prior bad run).
         # Auto-fix to `pass` immediately — saves 9+ Opus rounds per cell.
-        if any(m in stripped for m in _CORRUPTION_MARKERS):
+        # IMPORTANT: match ACTIVE code only (comments stripped). A legitimate
+        # comment mentioning e.g. "java.lang.RuntimeException" (a docstring
+        # explaining what a catch-block handles) must NOT trigger cell
+        # replacement — this classifier is DATA-DESTRUCTIVE (replaces the
+        # entire cell with the literal `pass`), so false positives destroy code.
+        _active_child = _active_lines(child_source)
+        if any(m in _active_child for m in _CORRUPTION_MARKERS):
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: CORRUPTION DETECTED — replacing with pass")
             child_cells[ci] = "pass"
             child_source = "pass"
@@ -5871,6 +6521,16 @@ except Exception as e:
             run_path_to_inline = run_path_to_inline.replace(" ", "_")
             if not run_path_to_inline.endswith(".ipynb"):
                 run_path_to_inline += ".ipynb"
+            # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) are
+            # shorthand for `/Workspace/<raw>`, NOT relative. Without this the
+            # join-with-child_dir branch below produces `<caller_dir>/Users/foo/bar`
+            # — the exact v15 CHILD FAILED bug. Anchor at /Workspace/ so the
+            # subsequent dep_path_map lookup (suffix match) or download can find
+            # the actual notebook. PR-34, 2026-07-27: bare `Workspace/…` is
+            # excluded from _DBX_ABS_PREFIXES — it stays caller-relative here.
+            if not run_path_to_inline.startswith("/") and any(
+                    run_path_to_inline.startswith(p) for p in _DBX_ABS_PREFIXES):
+                run_path_to_inline = "/Workspace/" + run_path_to_inline
             # Resolve relative paths relative to this notebook's directory.
             # child_path is the *migrated* path under MIGRATED_BASE, which mirrors the original
             # directory structure (via normalize_nb_path), so dirname(child_path) is correct.
@@ -5931,7 +6591,15 @@ except Exception as e:
             log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: run -> inlining nested: {os.path.basename(target)}")
             nested = await _inline_child_notebook(
                 target, session, log, job_name,
-                analysis, catalog_context, dependent_context, dep_path_map)
+                analysis, catalog_context, dependent_context, dep_path_map,
+                # Fix 7f: propagate the shared auto-install budget through
+                # recursive child-of-child inlining so we don't double-install
+                # the same module across nested %run chains.
+                auto_installed_modules=auto_installed_modules,
+                # Fix 7h: propagate this child's symbol scope as the nested
+                # child's "parent scope" so recursive %run chains correctly
+                # recognise symbols defined at any level above them.
+                parent_symbol_scope=_child_symbol_scope)
             if nested.get("status") == "ok":
                 cells_ok += 1
                 cells_fixed += nested.get("cells_fixed", 0)
@@ -6086,6 +6754,115 @@ except Exception as e:
                 for _ln in (output or "").split("\n")[:30]:
                     if _ln.strip():
                         log.log(f"    [child:{child_name}] OUTPUT: {_ln[:300]}")
+
+                # ── Fix 7h (2026-07-25): fail-fast on undefined-symbol NameError ──
+                # Same pattern as the task-cell fix loop (process_notebook). If the
+                # child cell's stderr says `NameError: name 'X' is not defined` and
+                # X isn't in the union scope of {this child + child's %run chain +
+                # parent's scope}, Opus's fix loop cannot invent X — the correct
+                # value is upstream in a file we don't have. Abort immediately with
+                # kind=PARAMETER_MISSING; the parent's %run handler will stop the
+                # task. Checked BEFORE auto-install because NameError is a symbol
+                # issue, not a module-import issue (auto-install would no-op).
+                # Scope is recomputed here (not reused from function entry) so
+                # nested %run children cached by prior cells in THIS child are
+                # visible — avoiding false-positive fail-fast for a symbol legit-
+                # imately provided by a nested %run.
+                _ne_scope = _resolve_symbol_scope(child_path, child_cells)
+                if parent_symbol_scope:
+                    _ne_scope["defined"] = (
+                        set(_ne_scope["defined"]) | set(parent_symbol_scope.get("defined", set()))
+                    )
+                    _ne_scope["star_import_targets"] = (
+                        list(_ne_scope.get("star_import_targets") or [])
+                        + list(parent_symbol_scope.get("star_import_targets") or [])
+                    )
+                    _ne_scope["unresolved_run_targets"] = (
+                        list(_ne_scope.get("unresolved_run_targets") or [])
+                        + list(parent_symbol_scope.get("unresolved_run_targets") or [])
+                    )
+                    _ne_scope["has_dynamic_injection"] = (
+                        _ne_scope.get("has_dynamic_injection", False)
+                        or parent_symbol_scope.get("has_dynamic_injection", False)
+                    )
+                _ne_verdict = _check_name_error_can_recover(output or "", _ne_scope)
+                if _ne_verdict is not None:
+                    log.log(
+                        f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: "
+                        f"{_ne_verdict['kind']}: {_ne_verdict['diagnostic']} — "
+                        f"aborting child inline. Fix upstream (missing widget/"
+                        f"param, unexported %run dep, or missing sibling .py "
+                        f"module)."
+                    )
+                    return {
+                        "status": "error",
+                        "kind": "PARAMETER_MISSING",
+                        "error": f"PARAMETER_MISSING in {child_path} cell {ci}: {_ne_verdict['diagnostic']}",
+                        "missing_symbol": _ne_verdict["symbol"],
+                        "cells_ok": cells_ok,
+                        "cells_fixed": cells_fixed,
+                    }
+
+                # ─── Fix 7f (2026-07-25): auto-install missing Python module ─────
+                # BEFORE handing to Opus, check whether the failure is a clean
+                # ModuleNotFoundError with a static module name. If so, install
+                # via install_missing_package (job_requirements.txt append + PATCH
+                # /libraries with type=WORKSPACE_FILE) and RETRY the same cell
+                # without incrementing the attempt counter. Opus fix loop is only
+                # invoked when auto-install can't resolve it (package doesn't
+                # exist in PyPI, binary/OS dep missing, package name differs
+                # beyond our _resolve_pip_name map, etc.).
+                #
+                # Why this was missing: the equivalent block exists in
+                # process_notebook at line ~8181 for TASK cells, but the CHILD
+                # cell path (this function) went straight to call_fix. Concretely
+                # what this MISSED on Navi AutoFL 2026-07-25:
+                #   - all_utils.ipynb cell 1: !pip install brotli — skipped as
+                #     magic (correct: notebooks don't self-install)
+                #   - all_utils.ipynb later cell: import matplotlib.pyplot as plt
+                #     → ModuleNotFoundError → this code went to Opus
+                #   - Opus fix loop tried recursive grep on /Workspace/ →
+                #     20-min tool timeout → kernel stuck → 1.5-hour hang
+                # With Fix 7f, matplotlib is auto-installed via job_requirements.txt,
+                # cell retries succeed, Opus never invoked.
+                #
+                # `auto_installed_modules` is the same set process_notebook uses
+                # for its task-cell path — shared budget so we don't install
+                # duplicates AND stay under MAX_AUTO_INSTALLS across task+child.
+                # Caller passes it explicitly (default None → local empty set,
+                # which still works — just no cross-cell dedup at that layer).
+                if auto_installed_modules is None:
+                    auto_installed_modules = set()
+                # NOTE: Fix 7f v2 (fail-fast on install-then-re-fire) was REVERTED
+                # here on 2026-07-25 — it prevented Opus from applying rewrite
+                # rules for legacy imports (aidp_dbutils → aidp_compat). See the
+                # matching NOTE in process_notebook's fix loop for details.
+                # Original Fix 7f (auto-install once, fall through to Opus if
+                # install didn't help) preserved.
+                _mnf_match = re.search(r"No module named ['\"]?(\w+)['\"]?", output or "")
+                if _mnf_match and len(auto_installed_modules) < MAX_AUTO_INSTALLS:
+                    _missing_mod = _mnf_match.group(1)
+                    if _missing_mod not in auto_installed_modules:
+                        auto_installed_modules.add(_missing_mod)
+                        try:
+                            from cluster_lifecycle import install_missing_package
+                            _job_output_path = f"{OUTPUT_BASE}/{job_name}"
+                            log.log(f"    [child:{child_name}] [auto-install] Missing module '{_missing_mod}' — "
+                                    f"installing via job_requirements.txt ({len(auto_installed_modules)}/{MAX_AUTO_INSTALLS})...")
+                            _installed = await install_missing_package(
+                                session.cluster_id, session, _missing_mod,
+                                _job_output_path, timeout=600,
+                                notebook_paths=[child_path])
+                            if _installed:
+                                log.log(f"    [child:{child_name}] [auto-install] {_missing_mod} installed — retrying cell")
+                                continue  # retry same attempt without incrementing
+                        except Exception as _install_err:
+                            log.log(f"    [child:{child_name}] [auto-install] Failed: {_install_err}")
+                elif _mnf_match and len(auto_installed_modules) >= MAX_AUTO_INSTALLS:
+                    _missing_mod = _mnf_match.group(1)
+                    log.log(f"    [child:{child_name}] [auto-install] Skipped '{_missing_mod}' — reached "
+                            f"MAX_AUTO_INSTALLS ({MAX_AUTO_INSTALLS}). Falling through to Opus fix.")
+
                 try:
                     bucket_ctx = get_bucket_mapping_context()
                     # Include fix history so Opus doesn't revert previous fixes
@@ -6482,6 +7259,79 @@ async def process_notebook(
         empty_code = total_cells - code_cells - markdown_cells - raw_cells
         log.log(f"Downloaded: {total_cells} cells ({code_cells} code, {markdown_cells} markdown, {raw_cells} raw, {empty_code} empty)")
 
+        # ─── Fix 5b (2026-07-25): fail-fast on missing widget parameters ──────
+        # Scan cells for widgets.get(X) / get_parameters().get(X) / getParameter(X)
+        # calls that read parameter values. If ANY required widget name is not
+        # in `parameters` AND has no in-source declared default AND has no
+        # call-site default, this task CANNOT run — the widget value will be
+        # None at runtime, and any code that does eval(None) / arithmetic on
+        # None / dict lookup with None will crash, cascading NameError to all
+        # downstream cells.
+        #
+        # The Opus fix loop CANNOT recover from missing widget values (there's
+        # no correct value to substitute). Attempting it wastes cluster time
+        # and can (as observed on AutoFL 2026-07-25) leave the kernel stuck.
+        #
+        # SCOPE: applied ONLY to top-level task notebooks (task_key not
+        # starting with "dep_"). Dep notebooks called via %run share the
+        # parent's namespace; those called via notebook.run get their widget
+        # values injected as locals during inlining. Applying the check to
+        # deps would produce false MISSING flags.
+        #
+        # BEHAVIOR: on missing widgets, return early with status
+        # PARTIAL_PARAM_MISSING and a `missing_params` list. Migration engine
+        # + JOB_REPORT handle this like any other terminal task status.
+        # Downstream tasks depending on this one will cascade to BLOCKED per
+        # existing DAG-order logic.
+        if not task_key.startswith("dep_"):
+            missing_params, widget_report = check_widget_availability(
+                cells, parameters or {}, task_key
+            )
+            if missing_params:
+                log.log(
+                    f"PARAM_MISSING: task {task_key} reads widget(s) "
+                    f"{missing_params!r} but they are not in parameters, not "
+                    f"declared in-source with default, and have no call-site "
+                    f"default. Fail-fast — Opus cannot fix missing data."
+                )
+                # Show operator which cells reference each missing widget,
+                # so they can either supply --param key=value or accept the
+                # task cannot migrate without an orchestrator.
+                for _pc in widget_report.get("per_cell", []):
+                    if _pc.get("missing"):
+                        log.log(
+                            f"  cell {_pc['cell']}: reads {_pc['missing']!r}"
+                        )
+                if widget_report.get("dynamic_reads"):
+                    log.log(
+                        f"  DYNAMIC widget reads (unresolvable statically): "
+                        f"{sorted(widget_report['dynamic_reads'])}"
+                    )
+                if widget_report.get("declared_defaults"):
+                    log.log(
+                        f"  in-source declared defaults (already satisfied): "
+                        f"{widget_report['declared_defaults']}"
+                    )
+                return {
+                    "path": notebook_path,
+                    "task": task_key,
+                    "status": "PARTIAL_PARAM_MISSING",
+                    "missing_params": missing_params,
+                    "widget_report": widget_report,
+                    "cells_run": 0,
+                    "total_cells": total_cells,
+                    "tokens": 0,
+                }
+
+        # ── Fix 7h (2026-07-25): pre-compute symbol scope for NameError fail-fast ──
+        # Static scan of the notebook + its cached %run deps to answer, at
+        # execute-time, "is this NameError recoverable by Opus, or is the
+        # symbol genuinely missing?". Cheap (in-memory only) and computed once
+        # per notebook. See `_resolve_symbol_scope` above for details.
+        # Applied to BOTH tasks and dep notebooks — dep notebooks can also hit
+        # NameError from a missing sibling .py (AutoFL HelperFunctions.constants).
+        _task_symbol_scope = _resolve_symbol_scope(notebook_path, cells)
+
         # ── Detect native Scala/SQL/R notebooks — AIDP supports Scala & SQL natively, no conversion needed ──
         _first_code = ""
         for _c in cells:
@@ -6540,10 +7390,12 @@ async def process_notebook(
         _parent_dir = os.path.dirname(notebook_path)
         for dep in deps:
             # Treat as relative ONLY when it actually looks relative.
-            # `Workspace/X` (no leading slash but absolute-looking) is treated
-            # as absolute — matches the original code's behavior.
+            # `Workspace/X`, `Users/X`, `Repos/X`, `Shared/X` (no leading slash
+            # but DBX-absolute-looking) are treated as absolute — matches
+            # Databricks %run semantics (Fix 7s).
             _is_relative = dep.startswith("./") or dep.startswith("../") or (
-                not dep.startswith("/") and not dep.startswith("Workspace/")
+                not dep.startswith("/") and not any(
+                    dep.startswith(p) for p in _DBX_ABS_PREFIXES)
             )
             if _is_relative and _parent_dir:
                 dep_abs = os.path.normpath(os.path.join(_parent_dir, dep))
@@ -6632,10 +7484,40 @@ async def process_notebook(
                         for root in local_module_src_roots
                     )
                 )
+            # ── Fix 7p (2026-07-26): auto-add notebook ancestor dirs to sys.path ──
+            # On Databricks, workspace-notebook parent folders are automatically on
+            # Python's `sys.path`, so a notebook can `from LocalFolder.submodule
+            # import *` where `LocalFolder/submodule.py` sits somewhere in an
+            # ancestor directory. AIDP doesn't replicate that behaviour — the kernel
+            # starts with only the platform's default `sys.path` (no workspace-tree
+            # additions). Result: any customer notebook that imports a sibling
+            # workspace package (e.g. AutoFL's `from HelperFunctions.constants
+            # import *` in HelperFunctions/HelperFunctions.ipynb, expecting
+            # `HelperFunctions/constants.py` to be findable) fails with
+            # ModuleNotFoundError at runtime, and the constants never enter the
+            # kernel namespace. Every downstream task cell that references those
+            # constants (APP_SOURCE_NAME, ALL_DEVICE_SUMMARY_SOURCE_NAME, etc.) then
+            # NameErrors.
+            #
+            # Fix: walk from `notebook_dir` up to `/Workspace`, adding each ancestor
+            # to `sys.path` (dedup against what's already there). Applied at the
+            # migration bootstrap so ALL cell executions see the augmented path.
+            # Complements Fix 7q (which physically copies sibling .py modules to
+            # the aidp_migrate output tree so those ancestors have real content to
+            # find).
+            _syspath_walkup_block = (
+                "import sys as _sys_p, os as _os_p\n"
+                f"_p_walk = {notebook_dir!r}\n"
+                "while _p_walk and _p_walk not in ('/Workspace', '/'):\n"
+                "    if _p_walk not in _sys_p.path: _sys_p.path.insert(0, _p_walk)\n"
+                "    _p_walk = _os_p.path.dirname(_p_walk)\n"
+            )
             bootstrap = (
                 "from aidp_compat import dbutils, displayHTML, sql, translate_path, set_notebook_dir\n"
                 # Set the notebook dir so dbutils.notebook.run("../relative") resolves correctly
                 + f"set_notebook_dir({notebook_dir!r})\n"
+                # Fix 7p — add notebook ancestor dirs to sys.path (see comment above)
+                + _syspath_walkup_block
                 + local_syspath_block
                 # (AIDP perf-config injection removed — we no longer set any
                 # spark.conf during migration or in the artifact, per request.)
@@ -6823,34 +7705,69 @@ else:
             # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
             cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}{mirror_ctx}"
 
-            # ── Check if this is a Slack/notification/external URL cell — preserve as Raw ──
+            # ── Fix 7o (2026-07-26): surgical slack-execution neutralisation ──
+            #
+            # Previous behaviour (2026-07-25 Sigmoid workaround, kept until the
+            # AutoFL 2026-07-26 incident): whole-cell → raw whenever ANY slack
+            # marker matched anywhere in the cell. That was way too aggressive.
+            #
+            # Root cause of the Navi AutoFL "APP_SOURCE_NAME missing" cascade:
+            #   HelperFunctions.ipynb cell 5 was:
+            #     from HelperFunctions.constants import *   # <- CRITICAL — provides APP_SOURCE_NAME
+            #     import json
+            #     from slack_sdk import WebClient           # <- slack marker
+            #     import boto3
+            #     ...
+            #   The `slack_sdk` import made `_is_notification=True`, cell converted
+            #   to raw, `from HelperFunctions.constants import *` NEVER EXECUTED,
+            #   APP_SOURCE_NAME never landed in kernel, every downstream task cell
+            #   hit NameError. Similar collateral damage on cells 32, 33, 38.
+            #
+            # Correct behaviour (from operator directive 2026-07-26):
+            #   1. Keep the cell as code — always execute.
+            #   2. `import`, `from … import`, and `def`/`class` bodies are harmless
+            #      (imports don't hit the network; function defs are lazy).
+            #      Preserve verbatim.
+            #   3. Only comment out MODULE-SCOPE lines that actually hit the slack
+            #      network — patterns like `.chat_postMessage(…)`, `.api_call(…)`,
+            #      `.post_message(…)`, `.send(…)` on a webhook client, or a bare
+            #      `requests.post("https://hooks.slack.com/…", …)` at import time.
+            #   4. Object-construction calls like `slack_client = WebClient(token=…)`
+            #      are safe (constructor doesn't hit slack) — leave them.
+            #
+            # This preserves imports (fixes AutoFL's APP_SOURCE_NAME chain) while
+            # still preventing accidental slack notifications during migration.
+            # Fix 7o' (Ahmed PR-34 review 2026-07-27): gate the ambiguous
+            # tier-2 patterns (`.send(` / `.api_call(` / `.post_message(`)
+            # behind cell-level Slack evidence. Without this gate a Kafka
+            # pipeline cell doing `producer.send(topic, msg)` at module
+            # scope would be silently commented out. Tier-1 patterns
+            # (chat_postMessage, hooks.slack.com, WebhookClient(...).send,
+            # send_slack, slack_alert) are Slack-exclusive and stay ungated.
+            _has_slack_ev = _has_slack_evidence(source)
+            _stripped_neutralize_target = source
+            _neutralized_source, _n_commented = _neutralize_slack_execution(
+                _stripped_neutralize_target, include_generic=_has_slack_ev
+            )
+            if _n_commented > 0:
+                # Replace the source going forward — deterministic + Opus + execute
+                # all see the neutralised version.
+                source = _neutralized_source
+                # Update the cell object so save-back writes the neutralised form,
+                # matching what actually executed on the cluster.
+                if isinstance(cell.get("source"), list):
+                    cell["source"] = _neutralized_source.splitlines(keepends=True)
+                else:
+                    cell["source"] = _neutralized_source
+                log.log(f"Cell {i}/{total_cells}: Slack neutralised — commented {_n_commented} "
+                        f"top-level slack API call line(s); imports + defs preserved")
+                migration_notes.append(f"Cell {i}: {_n_commented} slack execution line(s) commented "
+                                       f"out (imports/defs kept)")
+            # NOTE: no `continue` — cell proceeds through the normal migrate+execute
+            # pipeline. Even if `_n_commented == 0` (cell only had imports/defs and no
+            # top-level slack API calls), we STILL want the normal pipeline so imports
+            # land and downstream constants resolve.
             stripped_source = source.strip()
-            _slack_markers = [
-                "slack", "webhook", "send_slack", "slack_alert",
-                "hooks.slack.com", "navi-ppl.in", "ds-internal-gateway",
-                # Slack SDK API method/import markers — catches `client.chat_postMessage(...)`,
-                # `WebClient(...)`, `from slack_sdk import ...`, etc.
-                "chat_postmessage", "slack_sdk", "webhookclient", "slackclient",
-            ]
-            source_lower = stripped_source.lower()
-            _is_notification = any(m in source_lower for m in _slack_markers)
-            # Slack ID syntax heuristic: channel IDs (C[A-Z0-9]{8,} passed as
-            # channel=) or user mentions (@U[A-Z0-9]{8,}) are extremely
-            # Slack-specific. Catches cells that import Slack via aliased names
-            # we wouldn't otherwise match. Case-sensitive (Slack IDs are upper).
-            if not _is_notification and re.search(
-                    r"channel\s*=\s*['\"]C[A-Z0-9]{8,}|@U[A-Z0-9]{8,}",
-                    stripped_source):
-                _is_notification = True
-            if _is_notification:
-                raw_cell = copy.deepcopy(cell)
-                raw_cell["cell_type"] = "raw"
-                raw_cell["outputs"] = []
-                migrated_cells.append(raw_cell)
-                cells_ok += 1
-                cell_results.append({"cell": i, "status": "ok", "code": source[:120], "note": "slack/notification cell -> raw"})
-                log.log(f"Cell {i}/{total_cells}: OK (Slack/notification — preserved as Raw)")
-                continue
 
             # ── Check if this is a %scala or %sql cell — keep as-is, AIDP supports both ──
             # Databricks notebooks use single-% magic (%scala, %sql)
@@ -6964,7 +7881,15 @@ else:
                         await _inline_child_notebook(
                             _child, session, log, job_name, analysis,
                             catalog_context, dependent_context, dep_path_map or {},
-                            capture_conf_key=_key)
+                            capture_conf_key=_key,
+                            # Fix 7f: share the task's auto-install budget with
+                            # this notebook.run-inlined child so ModuleNotFoundError
+                            # inside triggers install_missing_package.
+                            auto_installed_modules=_auto_installed_modules,
+                            # Fix 7h: pass task scope so child NameError check
+                            # doesn't false-positive on symbols the parent has
+                            # already assigned in its earlier cells.
+                            parent_symbol_scope=_task_symbol_scope)
                     except Exception as _e:
                         log.log(f"  Cell {i}: notebook.run inline error: {str(_e)[:120]}")
                     _nbrun_subs[_call["full"]] = 'spark.conf.get("' + _key + '", "")'
@@ -7099,9 +8024,12 @@ else:
 
             # ── Check if this is a %run or dbutils/oidlUtils.notebook.run cell ──
             is_run_cell = source.strip().startswith("%run")
-            # Check uncommented lines only — commented-out notebook.run() is dead code
-            _active_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
-            _active_src = "\n".join(_active_lines)
+            # Check uncommented lines only — commented-out notebook.run() is dead code.
+            # NOTE: local var renamed from `_active_lines` (which shadowed the module-level
+            # `_active_lines()` helper and caused UnboundLocalError in earlier Slack-classifier
+            # call at line ~6842 in the same function). Use `_active_code_lines` locally.
+            _active_code_lines = [l.strip() for l in source.splitlines() if l.strip() and not l.strip().startswith("#")]
+            _active_src = "\n".join(_active_code_lines)
             is_nb_run_cell = "dbutils.notebook.run(" in _active_src or "oidlUtils.notebook.run(" in _active_src or "notebook.run(" in _active_src
 
             if is_run_cell:
@@ -7120,6 +8048,10 @@ else:
                 if not run_path.endswith(".ipynb"):
                     run_path += ".ipynb"
 
+                # Fix 7s: DBX bare-abs prefixes are absolute — anchor at /Workspace/.
+                if not run_path.startswith("/") and any(
+                        run_path.startswith(p) for p in _DBX_ABS_PREFIXES):
+                    run_path = "/Workspace/" + run_path
                 # Resolve relative paths relative to current notebook's directory.
                 # Databricks treats ALL non-absolute %run paths as relative to the caller:
                 #   %run ../foo, %run ./foo, %run SaveTable (bare name)
@@ -7163,6 +8095,16 @@ else:
                         child_path, session, log, job_name,
                         analysis, catalog_context, dependent_context,
                         dep_path_map or {},
+                        # Fix 7f: share the task's auto-install budget with the
+                        # %run-inlined child (main child inline site for Navi
+                        # AutoFL). Without this, matplotlib / brotli / tqdm /
+                        # slack_sdk ModuleNotFoundErrors in HelperFunctions or
+                        # all_utils.ipynb fall straight through to Opus.
+                        auto_installed_modules=_auto_installed_modules,
+                        # Fix 7h: pass task scope so child NameError check
+                        # unions parent+child+their %run chain when deciding
+                        # whether a missing symbol is genuinely unrecoverable.
+                        parent_symbol_scope=_task_symbol_scope,
                     )
                     # Re-inject job parameters into kernel after %run
                     # Child notebooks (e.g. 00_dream_utils) may overwrite dbutils with a
@@ -7604,7 +8546,11 @@ if _p and 'dbutils' in dir():
                             try:
                                 await _inline_child_notebook(
                                     _mig_child, session, log, job_name, analysis,
-                                    catalog_context, dependent_context, dep_path_map or {})
+                                    catalog_context, dependent_context, dep_path_map or {},
+                                    # Fix 7f: share auto-install budget.
+                                    auto_installed_modules=_auto_installed_modules,
+                                    # Fix 7h: task scope for child NameError check.
+                                    parent_symbol_scope=_task_symbol_scope)
                                 _inlined_nb_run_children.add(_resolved_path)
                                 _inlined_nb_run_children.add(_mig_child)
                             except Exception as _e:
@@ -7671,7 +8617,10 @@ if _p and 'dbutils' in dir():
                             try:
                                 await _inline_child_notebook(
                                     _mig_child, session, log, job_name, analysis,
-                                    catalog_context, dependent_context, dep_path_map or {})
+                                    catalog_context, dependent_context, dep_path_map or {},
+                                    # Fix 7f/7h: share auto-install budget + task scope.
+                                    auto_installed_modules=_auto_installed_modules,
+                                    parent_symbol_scope=_task_symbol_scope)
                                 _inlined_nb_run_children.add(_cp)
                                 _inlined_nb_run_children.add(_mig_child)
                             except Exception as _e:
@@ -7875,8 +8824,21 @@ if _p and 'dbutils' in dir():
                     if spark_errors and "BucketNotFound" in spark_errors:
                         verification_issues.append(f"Spark log error: {spark_errors[:300]}")
 
-                    # Check 4: Ask Opus to evaluate the output (skipped in --direct-execute mode)
-                    if not DIRECT_EXECUTE and output and len(output.strip()) > 10:
+                    # Fix 7u: If Check 3a flagged an OCI PERMISSION ERROR (unfixable —
+                    # BucketNotFound, NotAuthorizedOrNotFound, etc.), skip the Opus
+                    # evaluation entirely. Opus can't grant IAM or provision buckets,
+                    # and letting it probe consumes ~10+ tool rounds per cell (observed
+                    # 11 rounds in v18 Task 02 before the early-exit at line ~8869
+                    # fired). Fall through to the same `_has_oci_perm_error` short-
+                    # circuit below so behaviour stays identical, just faster.
+                    _oci_perm_hit_now = any(
+                        "OCI PERMISSION ERROR" in v for v in verification_issues
+                    )
+
+                    # Check 4: Ask Opus to evaluate the output (skipped in --direct-execute mode).
+                    # Also skipped when Check 3a flagged an OCI IAM/bucket-not-found —
+                    # Opus can't fix infrastructure. See Fix 7u above.
+                    if not DIRECT_EXECUTE and output and len(output.strip()) > 10 and not _oci_perm_hit_now:
                         orig_context = f"\n\nOriginal Databricks output for this cell:\n```\n{orig_output}\n```" if orig_output else "\n\n(No original output available for comparison)"
                         bucket_ctx = get_bucket_mapping_context()
                         eval_prompt = """You are verifying a migrated Spark cell's output on AIDP (Spark 3.5).
@@ -8075,17 +9037,30 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         _rl_attempts = rl_attempts + 1
                         continue  # retry same attempt without incrementing fix counter
 
-                # Auto-install missing Python packages before handing to Opus (max 3 per notebook)
-                _MAX_AUTO_INSTALLS = 3
+                # Auto-install missing Python packages before handing to Opus
+                # (max MAX_AUTO_INSTALLS = 10 per notebook — module-level constant, see top of file).
+                # Fix 7f (2026-07-25): promoted to module constant + raised from 3 to 10.
+                # Real workflows (Navi AutoFL) needed 4 modules — brotli, tqdm,
+                # slack_sdk, matplotlib. Old cap of 3 would have fallen through
+                # to Opus for the 4th, potentially triggering the fix-loop-hang
+                # scenario. 10 gives comfortable headroom while `_auto_installed_modules`
+                # dedup still prevents infinite install loops.
+                #
+                # NOTE: Fix 7f v2 (fail-fast on install-then-re-fire) was REVERTED
+                # on 2026-07-25 — it prevented Opus from applying rewrite rules
+                # for legacy imports (aidp_dbutils → aidp_compat via the
+                # transform rule in agent_migrate.py:1301). Falling through to
+                # Opus on the second sighting is the historical behavior and
+                # correctly handles the "package name changed" migration case.
                 _mnf_match = re.search(r"No module named ['\"]?(\w+)['\"]?", output or "")
-                if _mnf_match and len(_auto_installed_modules) < _MAX_AUTO_INSTALLS:
+                if _mnf_match and len(_auto_installed_modules) < MAX_AUTO_INSTALLS:
                     _missing_mod = _mnf_match.group(1)
                     if _missing_mod not in _auto_installed_modules:
                         _auto_installed_modules.add(_missing_mod)
                         try:
                             from cluster_lifecycle import install_missing_package
                             job_output_path = f"{OUTPUT_BASE}/{job_name}"
-                            log.log(f"  [auto-install] Missing module '{_missing_mod}' — installing via cluster libraries API ({len(_auto_installed_modules)}/{_MAX_AUTO_INSTALLS})...")
+                            log.log(f"  [auto-install] Missing module '{_missing_mod}' — installing via job_requirements.txt ({len(_auto_installed_modules)}/{MAX_AUTO_INSTALLS})...")
                             _installed = await install_missing_package(
                                 session.cluster_id, session, _missing_mod,
                                 job_output_path, timeout=600,
@@ -8095,9 +9070,9 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                                 continue  # retry same attempt without incrementing
                         except Exception as _install_err:
                             log.log(f"  [auto-install] Failed: {_install_err}")
-                elif _mnf_match and len(_auto_installed_modules) >= _MAX_AUTO_INSTALLS:
+                elif _mnf_match and len(_auto_installed_modules) >= MAX_AUTO_INSTALLS:
                     _missing_mod = _mnf_match.group(1)
-                    log.log(f"  [auto-install] Skipped '{_missing_mod}' — reached max auto-installs ({_MAX_AUTO_INSTALLS}). Add to cluster libraries manually.")
+                    log.log(f"  [auto-install] Skipped '{_missing_mod}' — reached MAX_AUTO_INSTALLS ({MAX_AUTO_INSTALLS}). Add to cluster libraries manually or increase the constant.")
 
                 consecutive_failures += 1
                 issue_summary = "; ".join(verification_issues)
@@ -8236,6 +9211,58 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         "last_note": _current_cell_notes[-1] if _current_cell_notes else "",
                     })
                     _current_cell_notes.clear()
+                    break
+
+                # ── Fix 7h (2026-07-25): fail-fast on undefined-symbol NameError ──
+                # If cell stderr says `NameError: name 'X' is not defined` AND
+                # X isn't in the notebook's static symbol scope (own cells +
+                # cached %run children), Opus cannot invent a value for it.
+                # Skip the Opus retries and mark PARAMETER_MISSING with a
+                # diagnostic that names likely culprits (unresolved star
+                # imports, un-cached %run targets). See `_check_name_error_
+                # can_recover` docstring for the safety carve-outs (dynamic
+                # injection, symbol IS in scope but runtime-uninitialised).
+                # Checked BEFORE data-recovery so a NameError-only failure
+                # exits fast; data-recovery only fires on empty-data failures
+                # which are a disjoint failure mode.
+                # Scope is recomputed HERE (not reused from process_notebook
+                # entry) so it sees %run children populated into
+                # _notebook_content_cache by prior cells in this same task —
+                # otherwise a legit symbol provided by an earlier %run would
+                # look unresolved and false-positive fail-fast.
+                _ne_scope = _resolve_symbol_scope(notebook_path, cells)
+                _ne_verdict = _check_name_error_can_recover(output or "", _ne_scope)
+                if _ne_verdict is not None:
+                    log.log(
+                        f"Cell {i}/{total_cells}: {_ne_verdict['kind']}: "
+                        f"{_ne_verdict['diagnostic']} — skipping Opus retries. "
+                        f"Fix upstream (add missing widget/param, ensure the "
+                        f"%run dep is exported, or export the missing sibling "
+                        f".py module)."
+                    )
+                    cells_failed += 1
+                    cell_results.append({
+                        "cell": i,
+                        "status": "PARAMETER_MISSING",
+                        "code": current_code[:1000],
+                        "output": (output or "")[:2000],
+                        "missing_symbol": _ne_verdict["symbol"],
+                        "diagnostic": _ne_verdict["diagnostic"],
+                    })
+                    _cell_history.append({
+                        "index": len(_cell_history), "notebook_path": notebook_path,
+                        "cell_idx": i,
+                        "summary": f"FAILED: PARAMETER_MISSING '{_ne_verdict['symbol']}'",
+                        "final_code": current_code[:3000],
+                        "output_preview": (output or "")[:300],
+                        "status": "error", "is_child": False,
+                        "last_note": _current_cell_notes[-1] if _current_cell_notes else "",
+                    })
+                    _current_cell_notes.clear()
+                    # Set task_validation_stop so downstream cells switch to
+                    # code-only mode (kernel state is inconsistent — subsequent
+                    # cells will keep hitting the same NameError cascade).
+                    task_validation_stop = True
                     break
 
                 # ── Data-recovery attempt (ONE-SHOT, READ-ONLY cells only) ─
@@ -8586,7 +9613,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
             if _wr["collisions"]:
                 test_report += "**Redirect collisions — review:**\n\n"
                 for c in _wr["collisions"]:
-                    test_report += f"- {c['kind']}: `{c['redirected']}` ← {c['originals']}. {c['note']}\n"
+                    test_report += f"- {c['kind']}: `{c['redirected']}` <- {c['originals']}. {c['note']}\n"
                 test_report += "\n"
 
         test_report += "## Cell Results\n"
@@ -8797,6 +9824,65 @@ with builtins.open('{remote_target}', 'ab') as f:
                         log.log(f"  Uploaded migrated notebook to: {remote_target}")
                         if not await verify_upload(session, remote_target, log_fn=log.log):
                             raise RuntimeError(f"FUSE verification failed: {remote_target}")
+
+                    # ── Fix 7q (2026-07-26): copy sibling .py modules to migrated tree ──
+                    # dbx_export/Fix 7i uploads sibling .py files (e.g. HelperFunctions/
+                    # constants.py) to the export tree next to their sibling notebooks.
+                    # BUT the migration pipeline only writes .ipynb files to MIGRATED_BASE
+                    # — sibling .py files were being LEFT BEHIND in the dbx_export tree.
+                    # When a task or dep notebook runs from MIGRATED_BASE and does
+                    # `from HelperFunctions.constants import *`, Python walks sys.path
+                    # (see Fix 7p) but the ancestor entries under MIGRATED_BASE don't have
+                    # constants.py — it only exists under dbx_export/. Import fails
+                    # silently → NameErrors on every downstream constant reference.
+                    #
+                    # Fix: after uploading the migrated notebook to MIGRATED_BASE, also
+                    # copy every .py file from the source notebook's folder to the
+                    # corresponding MIGRATED_BASE folder. Runs on the cluster (uses FUSE
+                    # /Workspace mount — no HTTP roundtrips). Idempotent — shutil.copy2
+                    # overwrites; subsequent notebooks sharing the same folder just re-do
+                    # the copy (fast, no-op for identical content).
+                    # Normalise source dir to absolute — `notebook_path` for deps
+                    # comes in as workspace-relative (e.g. `testing/nishant/…`),
+                    # but the cluster's cwd isn't guaranteed to be `/Workspace`, so
+                    # `os.path.isdir("testing/…")` inside the shell block returns
+                    # False and the copy silently no-ops. Prepend `/Workspace/` for
+                    # non-absolute inputs. `migrated_nb_path` is always absolute
+                    # (built from MIGRATED_BASE which starts with `/Workspace/…`),
+                    # so no fix needed on the dest side.
+                    _src_dir_for_siblings = os.path.dirname(notebook_path)
+                    if _src_dir_for_siblings and not _src_dir_for_siblings.startswith("/"):
+                        _src_dir_for_siblings = "/Workspace/" + _src_dir_for_siblings.lstrip("/")
+                    _dst_dir_for_siblings = os.path.dirname(migrated_nb_path)
+                    if _src_dir_for_siblings and _src_dir_for_siblings != _dst_dir_for_siblings:
+                        _sibling_copy_code = f"""
+import os as _os_sib, shutil as _shutil_sib
+_src_sib = {_src_dir_for_siblings!r}
+_dst_sib = {_dst_dir_for_siblings!r}
+_copied_sib = []
+_skipped_sib = []
+if _os_sib.path.isdir(_src_sib):
+    _os_sib.makedirs(_dst_sib, exist_ok=True)
+    for _f_sib in _os_sib.listdir(_src_sib):
+        if _f_sib.endswith('.py'):
+            _sp_sib = _os_sib.path.join(_src_sib, _f_sib)
+            _dp_sib = _os_sib.path.join(_dst_sib, _f_sib)
+            if _os_sib.path.isfile(_sp_sib):
+                try:
+                    _shutil_sib.copy2(_sp_sib, _dp_sib)
+                    _copied_sib.append(_f_sib)
+                except Exception as _e_sib:
+                    _skipped_sib.append(f'{{_f_sib}}:{{type(_e_sib).__name__}}')
+print(f'[Fix 7q] sibling-py copy from {{_src_sib!r}} to {{_dst_sib!r}}: copied={{_copied_sib}} skipped={{_skipped_sib}}')
+"""
+                        try:
+                            await session.execute(_sibling_copy_code, timeout=30)
+                        except Exception as _sib_e:
+                            # Non-fatal — sibling-copy failure only affects notebooks that
+                            # actually import a workspace .py module. Log loudly and let
+                            # the migration continue; if a downstream cell needs the
+                            # missing module, Fix 7h will fail-fast with a clear diagnostic.
+                            log.log(f"  [Fix 7q] sibling-py copy raised {type(_sib_e).__name__}: {str(_sib_e)[:200]}")
 
                     log.log("Upload complete")
                     upload_ok = True
@@ -9261,6 +10347,564 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
 # inline block to (a) locate the cohort variable that drives dispatch, and
 # (b) query the kernel for its first value to inline the child with a real
 # runtime parameter.
+# ─── Fix 5b (2026-07-25): widget/parameter availability pre-flight ────────────
+#
+# Rationale — Navi AutoFL 2026-07-25 incident:
+#   The AutoFL_App_Raw_Data.ipynb notebook opens with
+#     base_data = eval(dbutils.widgets.get("base_data"))
+#   In DBX production, an external orchestrator (Airflow / another notebook)
+#   passes `base_data` at trigger time. At migration time we don't have that
+#   orchestrator. `dbutils.widgets.get("base_data")` returns None. `eval(None)`
+#   raises TypeError. Every downstream cell that expects SOURCE_NAME/SOURCES
+#   cascades with NameError.
+#
+#   Currently the migration tool enters an Opus fix loop on the failing cells,
+#   which cannot fix data-availability problems (there IS no value to fix TO).
+#   In the AutoFL case Opus wasted ~1.5 hours before we killed the run.
+#
+# Fix: BEFORE the per-cell migration loop, scan the notebook for widget reads
+# and verify each read name has a value provided by the caller. Missing widgets
+# → fail-fast with `PARAM_MISSING` status. No Opus retries, no cell execution,
+# no wasted cluster time.
+#
+# Applied ONLY to top-level tasks (`task_key` does not start with "dep_").
+# Dep notebooks called via %run share the parent's namespace; those called
+# via notebook.run get their widget values injected as locals during inlining.
+# Applying the check to deps would produce false MISSING flags.
+#
+# Widget-read regex covers ALL these patterns (case-insensitive):
+#   - dbutils.widgets.get("X")                         # DBX source
+#   - dbutils.widgets.get('X')
+#   - oidlUtils.notebook.get_parameters().get("X")     # migrated form
+#   - oidlUtils.parameters.getParameter("X")           # migrated form (2-arg)
+#   - oidlUtils.parameters.getParameter("X", "def")    # HAS default → skip
+#
+# Widget declarations (satisfy the read via in-source default) covered:
+#   - dbutils.widgets.text("X", "default", ...)
+#   - dbutils.widgets.dropdown("X", "default", [...])
+#   - dbutils.widgets.combobox("X", "default", [...])
+#   - dbutils.widgets.multiselect("X", "default", [...])
+#
+# Dynamic widget access is FLAGGED but not treated as MISSING:
+#   - dbutils.widgets.get(var_name)                    # unresolvable
+#   - dbutils.widgets.get(f"prefix_{env}")             # unresolvable
+#   These are recorded so operator can review, but we don't fail-fast — we
+#   have no way to know if the caller provides `var_name` or `prefix_dev` etc.
+
+_WIDGET_READ_PATTERNS = [
+    # (regex, group_idx_of_name, has_default_at_call_site)
+    # dbutils.widgets.get("X")  — no default → MISSING if unresolved
+    (re.compile(r'''dbutils\.widgets\.get\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\)'''), 2, False),
+    # oidlUtils.notebook.get_parameters().get("X")  — no default → MISSING if unresolved
+    (re.compile(r'''oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\)'''), 2, False),
+    # oidlUtils.parameters.getParameter("X")  — no default arg → MISSING if unresolved
+    # NOTE: this regex requires exactly one string arg + close paren; getParameter("X","def") won't match
+    (re.compile(r'''oidlUtils\.parameters\.getParameter\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\)'''), 2, False),
+    # dict.get("X") on get_parameters() 2-arg form: has default → OK; matched but not treated as MISSING
+    (re.compile(r'''oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,'''), 2, True),
+    (re.compile(r'''oidlUtils\.parameters\.getParameter\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,'''), 2, True),
+]
+
+_WIDGET_DECL_PATTERN = re.compile(
+    r'''dbutils\.widgets\.(?:text|dropdown|combobox|multiselect)\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,\s*(['"])([^'"]*)\3'''
+)
+
+
+def extract_widget_reads_and_decls(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Scan notebook cells for widget reads and declarations.
+
+    Returns:
+      {
+        'required': set[str],      # widget names that MUST be provided by caller
+                                   # (reads without call-site default and not
+                                   # declared with default in-source)
+        'declared_defaults': {name: default_value},   # in-source widgets.text(K,D)
+        'reads_with_default': set[str],  # reads that HAVE a call-site default
+        'dynamic_reads': set[str],       # e.g. widgets.get(var_name) — unresolvable
+        'per_cell': list[{cell, missing, declared, dynamic}]  # for diagnostics
+      }
+
+    Uses `_active_lines()` to strip `#`-commented lines before matching so
+    a commented `# dbutils.widgets.get("test")` is not counted.
+    """
+    all_reads_no_default = set()   # widget names read WITHOUT a call-site default
+    reads_with_default = set()     # widget names read WITH a call-site default
+    dynamic_reads = set()          # widgets.get(var) — variable name, unresolvable
+    declared_defaults: Dict[str, str] = {}
+    per_cell = []
+
+    # Detect dynamic widget access: widgets.get(<non-quoted>)
+    _dynamic_pattern = re.compile(
+        r'''(?:dbutils\.widgets\.get|oidlUtils\.notebook\.get_parameters\s*\(\s*\)\s*\.get|oidlUtils\.parameters\.getParameter)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*|f['"])'''
+    )
+
+    for i, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", [])) if isinstance(cell.get("source"), list) else (cell.get("source") or "")
+        if not src.strip():
+            continue
+        active = _active_lines(src)  # strip # comments
+
+        cell_missing = []
+        cell_declared = []
+        cell_dynamic = []
+
+        # Widget declarations first — they resolve later reads in this notebook
+        for m in _WIDGET_DECL_PATTERN.finditer(active):
+            name = m.group(2)
+            default = m.group(4)
+            declared_defaults[name] = default
+            cell_declared.append(name)
+
+        # Widget reads (2 kinds: no-default → required; has-default → OK)
+        for pattern, name_idx, has_default in _WIDGET_READ_PATTERNS:
+            for m in pattern.finditer(active):
+                name = m.group(name_idx)
+                if has_default:
+                    reads_with_default.add(name)
+                else:
+                    all_reads_no_default.add(name)
+                    if name not in cell_missing:
+                        cell_missing.append(name)
+
+        # Dynamic reads: variable / f-string name
+        for m in _dynamic_pattern.finditer(active):
+            snippet = m.group(1)
+            if snippet.startswith(("'", '"')):
+                continue  # was a string literal, already handled above
+            dynamic_reads.add(f"<dynamic:{snippet}>")
+            cell_dynamic.append(snippet)
+
+        if cell_missing or cell_declared or cell_dynamic:
+            per_cell.append({
+                "cell": i,
+                "missing": cell_missing,
+                "declared": cell_declared,
+                "dynamic": cell_dynamic,
+            })
+
+    # A widget with an in-source declared default is satisfied by that default —
+    # it's NOT missing even if the caller doesn't provide it.
+    required = all_reads_no_default - set(declared_defaults.keys())
+
+    return {
+        "required": required,
+        "declared_defaults": declared_defaults,
+        "reads_with_default": reads_with_default,
+        "dynamic_reads": dynamic_reads,
+        "per_cell": per_cell,
+    }
+
+
+def check_widget_availability(
+    cells: List[Dict[str, Any]],
+    parameters: Dict[str, str],
+    task_key: str,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Check whether the notebook's required widgets are all provided.
+
+    Returns (missing, report) where:
+      missing: list of widget names read by the notebook that are NOT in
+               `parameters` and are NOT satisfied by an in-source
+               widgets.text(K, D) declaration.
+      report:  full dict from extract_widget_reads_and_decls() plus the diff.
+
+    Callers should:
+      - if `missing` is empty → proceed with migration normally
+      - if `missing` is non-empty → mark task PARTIAL_PARAM_MISSING, skip
+        Opus retries. `report` shows the operator exactly which widgets to
+        provide via --param and which cells reference them.
+    """
+    report = extract_widget_reads_and_decls(cells)
+    provided = set((parameters or {}).keys())
+    # A widget in `parameters` overrides even an in-source declared default,
+    # matching Databricks semantics.
+    missing = sorted(w for w in report["required"] if w not in provided)
+    report["provided_by_caller"] = sorted(provided)
+    report["missing"] = missing
+    report["task_key"] = task_key
+    return missing, report
+
+
+# ─── Fix 7h (2026-07-25): fail-fast on NameError for undefined symbol ────────
+#
+# Rationale — Navi AutoFL 2026-07-25 continuation of the Fix 5b incident:
+#   Even after Fix 5b catches missing WIDGETS, a notebook can still hit NameError
+#   on a symbol that comes from a Python .py module (e.g. `from X import *`),
+#   a %run dep whose export was incomplete, or a global set by task-launch
+#   metadata we didn't preserve. The AutoFL_App_Raw_Data.ipynb cell 1 has
+#     SOURCE_NAME = APP_SOURCE_NAME
+#   where APP_SOURCE_NAME comes from HelperFunctions.constants (a .py module).
+#   dbx_export exported the .ipynb siblings but not the .py, so the star-import
+#   fails silently on the cluster and APP_SOURCE_NAME never enters the kernel.
+#   Cell 1 raises NameError, cell N raises the same NameError, and the Opus
+#   fix loop cannot invent a value — the correct value is upstream in a file
+#   we don't have.
+#
+#   Without this fix each fix attempt takes 15-20 minutes on a busy /Workspace
+#   FUSE mount (Opus explores paths, hits recursive scans, etc.). 5 retries
+#   × 20+ tasks = full-day-long hang.
+#
+# What this does:
+#   1. `_parse_name_error_symbol()` — extracts the missing symbol from stderr.
+#   2. `_scan_cells_for_defined_symbols()` — AST-scan for top-level names.
+#   3. `_resolve_symbol_scope()` — recursive scan of notebook + its %run chain
+#      via _notebook_content_cache (best-effort, cache-only; %run children we
+#      can't load are recorded under `unresolved_run_targets` for the diag).
+#   4. `_check_name_error_can_recover()` — returns None if we should let Opus
+#      try (symbol found, or scope has dynamic injection making static
+#      guarantees unsafe), else a verdict dict with the missing symbol and a
+#      diagnostic naming likely culprits (unresolved star-imports / %run).
+#
+# Applied at TWO sites, both BEFORE call_fix is invoked:
+#   - process_notebook (task-cell fix loop) — abort with PARTIAL_PARAM_MISSING,
+#     matching the Fix 5b pattern.
+#   - _inline_child_notebook (child-cell fix loop) — return status="error"
+#     with kind="PARAMETER_MISSING"; parent's %run handler stops the task.
+#
+# Safety — when NOT to fail-fast:
+#   - Symbol IS present in the scope's `defined` set — Opus's fix might be
+#     about a runtime ordering issue (an earlier cell failed to set it),
+#     which the fix loop CAN address.
+#   - `has_dynamic_injection` is True (`globals()[]=`, `exec()`) — the
+#     symbol MIGHT be injected we can't statically see; safer to let Opus
+#     try than to false-positive.
+#
+# NOT a replacement for Fix 7i (dbx_export exports .py siblings) — that's the
+# root fix. Fix 7h is the safety net that makes the failure fast and readable.
+
+_NAME_ERROR_RE = re.compile(
+    r"""NameError:\s*name\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*is not defined"""
+)
+
+# Regex matching a `%run` magic line. Whitespace-lenient at line start; captures
+# the target path (with or without surrounding quotes). Stops at whitespace,
+# quote, `#`, or newline so trailing `$param` refs and comments don't pollute
+# the path.
+_RUN_MAGIC_RE = re.compile(
+    r'^\s*%run\s+["\']?([^\s"\'#\n]+)',
+    re.MULTILINE,
+)
+
+
+def _parse_name_error_symbol(output: str) -> Optional[str]:
+    """Extract the missing-symbol name from a cell's stderr.
+
+    Returns None if no NameError is present. When multiple NameErrors are
+    stacked (e.g. stderr accumulation across retries), returns the LAST one —
+    that's the freshest failure, most relevant to what Opus should fix.
+
+    Only matches quoted `name '<X>'` (Python's standard format). Won't match
+    `NameError: X` without quotes (non-standard, unlikely).
+    """
+    if not output:
+        return None
+    matches = _NAME_ERROR_RE.findall(output)
+    return matches[-1] if matches else None
+
+
+def _extract_run_targets_from_source(src: str) -> List[str]:
+    """List `%run` targets in a code cell source, one entry per line.
+    Returns raw path strings as they appear in the notebook (may be relative
+    like `../HelperFunctions/HelperFunctions` or absolute like `/Workspace/...`).
+    """
+    return [m.group(1).strip() for m in _RUN_MAGIC_RE.finditer(src or "")]
+
+
+def _scan_cells_for_defined_symbols(cell_sources: List[str]) -> Dict[str, Any]:
+    """AST-scan a list of code-cell sources; return statically-defined names.
+
+    Names collected:
+      * `X = ...`, `X: T = ...`, `X += ...`     (Assign / AnnAssign / AugAssign)
+      * `def X(...):`, `async def X(...):`, `class X:`
+      * `import X`, `import X as Y`             (adds `X` or `Y`)
+      * `from mod import X`, `from mod import X as Y`  (adds `X` or `Y`)
+      * `for X in ...:`, `with ... as X:`       (loop / context-manager targets)
+      * Tuple / starred targets are recursed.
+
+    Returned dict fields:
+      - 'defined': set[str]   — union of all statically defined names.
+      - 'star_import_targets': list[str] — modules on the RHS of
+                                `from <mod> import *`. Kept for diagnostics
+                                (they MAY inject symbols we can't see).
+      - 'run_targets': list[str] — raw `%run` target paths seen in the cells.
+      - 'has_dynamic_injection': bool — True if `globals()[...]` write or
+                                `exec(...)` appears. Signals unsafe fail-fast.
+
+    `%pip`, `%run`, `!`-shell, and other magic lines are stripped before
+    ast.parse so they don't cause a whole-cell SyntaxError. A cell that STILL
+    can't parse (mixed-language, unusual constructs) is silently skipped — its
+    symbols simply won't be in the scan; caller must handle the uncertainty.
+    """
+    defined: Set[str] = set()
+    star_import_targets: List[str] = []
+    run_targets: List[str] = []
+    has_dynamic_injection = False
+
+    def _collect_names(target):
+        if isinstance(target, ast.Name):
+            defined.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _collect_names(elt)
+        elif isinstance(target, ast.Starred):
+            _collect_names(target.value)
+
+    for src in cell_sources:
+        # Collect %run targets (magic — invisible to ast) and dynamic-injection
+        # markers on the raw source BEFORE magic-stripping.
+        run_targets.extend(_extract_run_targets_from_source(src))
+        if "globals()[" in src or re.search(r'\bexec\s*\(', src):
+            has_dynamic_injection = True
+
+        # Strip magic-only lines so ast.parse can process the rest of the cell.
+        # We keep everything ELSE, including lines with inline `#` comments —
+        # ast handles those natively.
+        clean_lines = []
+        for ln in src.splitlines():
+            s = ln.lstrip()
+            if s.startswith(("%", "!")):
+                continue
+            clean_lines.append(ln)
+        stripped = "\n".join(clean_lines)
+        if not stripped.strip():
+            continue
+        try:
+            tree = ast.parse(stripped)
+        except SyntaxError:
+            # Mixed-language cell (e.g. Scala without a %scala magic), or a
+            # partial cell we can't parse. Skip silently — caller will treat
+            # any resulting NameError as potentially recoverable via Opus.
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    _collect_names(t)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    # `import X.Y.Z` binds `X` in the local namespace; `import
+                    # X.Y.Z as W` binds `W`. Match Python semantics.
+                    defined.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        star_import_targets.append(node.module or "")
+                    else:
+                        defined.add(alias.asname or alias.name)
+            elif isinstance(node, ast.For):
+                _collect_names(node.target)
+            elif isinstance(node, ast.With):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        _collect_names(item.optional_vars)
+
+    return {
+        "defined": defined,
+        "star_import_targets": star_import_targets,
+        "run_targets": run_targets,
+        "has_dynamic_injection": has_dynamic_injection,
+    }
+
+
+def _cell_sources_for_scan(cells) -> List[str]:
+    """Normalise cell input for `_scan_cells_for_defined_symbols`.
+
+    Accepts BOTH forms found in this file:
+      - list[dict]  — raw notebook cells with `cell_type` and `source`
+                      (as produced by json.loads of a .ipynb file).
+      - list[str]   — already-flattened code-cell sources
+                      (as used inside `_inline_child_notebook`).
+
+    Returns list[str] of non-empty code-cell sources.
+    """
+    out: List[str] = []
+    for c in cells or []:
+        if isinstance(c, dict):
+            if c.get("cell_type") != "code":
+                continue
+            src = c.get("source", "")
+            if isinstance(src, list):
+                src = "".join(src)
+            src = src or ""
+        else:
+            src = str(c) if c is not None else ""
+        if src.strip():
+            out.append(src)
+    return out
+
+
+def _resolve_symbol_scope(
+    notebook_path: str,
+    cells,
+    max_depth: int = 6,
+) -> Dict[str, Any]:
+    """Build a UNION symbol scope across notebook + its %run-transitive chain.
+
+    Reads child notebooks from `_notebook_content_cache` only (no cluster /
+    filesystem access — this runs synchronously inside the fix loop and must
+    be cheap). A %run target that isn't cached is added to
+    `unresolved_run_targets` and its symbols aren't included in the union.
+
+    Returns dict with:
+      - 'defined': set[str] — union of statically-defined names across the
+                              whole chain.
+      - 'star_import_targets': list[str] — union of `from X import *` targets.
+      - 'run_targets': list[str] — union of raw `%run` paths seen (before
+                                   resolution).
+      - 'unresolved_run_targets': list[str] — %run paths we couldn't load
+                                              from cache; their symbols aren't
+                                              in `defined`. Used for the
+                                              fail-fast diagnostic message.
+      - 'has_dynamic_injection': bool — True if any notebook in the chain has
+                                        `globals()[]=` / `exec()`.
+      - 'visited_paths': list[str] — paths successfully scanned (for diag).
+    """
+    seen_paths: Set[str] = set()
+    union_defined: Set[str] = set()
+    star_targets: List[str] = []
+    all_run_targets: List[str] = []
+    unresolved: List[str] = []
+    visited: List[str] = []
+    dyn = False
+
+    def _visit(path: str, path_cells, depth: int):
+        nonlocal dyn
+        if depth > max_depth:
+            unresolved.append(f"{path or '<root>'} (depth limit)")
+            return
+        norm = path or "<root>"
+        if norm in seen_paths:
+            return
+        seen_paths.add(norm)
+        visited.append(norm)
+
+        sources = _cell_sources_for_scan(path_cells)
+        scan = _scan_cells_for_defined_symbols(sources)
+        union_defined.update(scan["defined"])
+        star_targets.extend(scan["star_import_targets"])
+        all_run_targets.extend(scan["run_targets"])
+        if scan["has_dynamic_injection"]:
+            dyn = True
+
+        # Recurse into %run children via _notebook_content_cache only.
+        parent_dir = ""
+        if path and "/" in path:
+            parent_dir = path.rsplit("/", 1)[0]
+
+        for raw in scan["run_targets"]:
+            target = raw
+            if not target.endswith(".ipynb"):
+                target += ".ipynb"
+            # Candidate paths to look up in the cache — mirror the resolution
+            # used at execute time (%run supports both absolute and relative).
+            candidates: List[str] = [target]
+            # Fix 7s: DBX bare-abs prefixes (Users/, Repos/, Shared/) are
+            # absolute; add `/Workspace/<raw>` as an additional candidate so
+            # scope-scan finds notebooks referenced with the bare form.
+            # PR-34, 2026-07-27: bare `Workspace/…` is NOT in _DBX_ABS_PREFIXES.
+            if not target.startswith("/") and any(
+                    target.startswith(p) for p in _DBX_ABS_PREFIXES):
+                candidates.append("/Workspace/" + target)
+            if not target.startswith("/") and parent_dir:
+                joined = f"{parent_dir}/{target}"
+                candidates.append(joined)
+                # Normalise `../` sequences so the cache-key match matches
+                # the way `_inline_child_notebook` stored the entry.
+                candidates.append(os.path.normpath(joined).replace("\\", "/"))
+
+            child_cells = None
+            resolved_path = None
+            for cand in candidates:
+                content = _notebook_content_cache.get(cand)
+                if content:
+                    try:
+                        nb = json.loads(content)
+                        child_cells = nb.get("cells", [])
+                        resolved_path = cand
+                        break
+                    except Exception:
+                        # Corrupt cache entry — treat as unresolved and move on.
+                        continue
+
+            if child_cells is not None:
+                _visit(resolved_path, child_cells, depth + 1)
+            else:
+                unresolved.append(raw)
+
+    _visit(notebook_path, cells, 0)
+
+    return {
+        "defined": union_defined,
+        "star_import_targets": star_targets,
+        "run_targets": all_run_targets,
+        "unresolved_run_targets": unresolved,
+        "has_dynamic_injection": dyn,
+        "visited_paths": visited,
+    }
+
+
+def _check_name_error_can_recover(
+    output: str,
+    scope: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Decide whether to fail-fast on a NameError based on scope evidence.
+
+    Args:
+      output: cell stderr / execution output text.
+      scope:  result of `_resolve_symbol_scope()`.
+
+    Returns:
+      - None → not a NameError, or symbol IS in scope, or scope has dynamic
+              injection. Caller should proceed with the Opus fix loop.
+      - {'kind': 'PARAMETER_MISSING', 'symbol': 'X', 'diagnostic': '<msg>'}
+              → symbol truly missing. Caller should ABORT the fix loop, log
+              the diagnostic, and mark task/child as PARAMETER_MISSING.
+    """
+    sym = _parse_name_error_symbol(output)
+    if not sym:
+        return None
+    if sym in scope.get("defined", set()):
+        # Symbol exists statically. The runtime NameError implies an earlier
+        # cell failed to actually EXECUTE the assignment (recovery is possible
+        # via the fix loop on the upstream cell). Don't fail-fast here.
+        return None
+    if scope.get("has_dynamic_injection"):
+        # `globals()[...] = X` / `exec("X = ...")` — symbol COULD be injected
+        # in a way static scan can't see. Don't false-positive; let Opus try.
+        return None
+
+    star = scope.get("star_import_targets") or []
+    unres = scope.get("unresolved_run_targets") or []
+    # Build a diagnostic naming likely culprits so the operator can act.
+    parts = [
+        f"'{sym}' referenced but never defined in the notebook, its %run "
+        f"deps, or any resolvable import"
+    ]
+    if star:
+        parts.append(
+            f"star-imports that could theoretically provide it "
+            f"(check whether the target module was exported): {star[:5]}"
+        )
+    if unres:
+        parts.append(
+            f"unresolved %run targets (not in notebook cache, symbols not "
+            f"scanned): {unres[:5]}"
+        )
+    return {
+        "kind": "PARAMETER_MISSING",
+        "symbol": sym,
+        "diagnostic": ". ".join(parts) + ".",
+    }
+
+
 def extract_notebook_run_cohort_map(nb_dict: Dict[str, Any]) -> Dict[str, str]:
     """Parse a notebook AST for list-comp cohort → child_path mappings.
 
@@ -9569,6 +11213,10 @@ else:
     nb_dir = os.path.dirname(notebook_path) or os.path.dirname(normalized)
     resolved_sub_deps = []
     for dep_path, dep_params in sub_deps:
+        # Fix 7s: DBX bare-abs prefixes are absolute, not relative.
+        if not dep_path.startswith("/") and any(
+                dep_path.startswith(p) for p in _DBX_ABS_PREFIXES):
+            dep_path = "/Workspace/" + dep_path
         if not dep_path.startswith("/"):
             dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
         # Manifest override: when naive resolution produces a path the manifest
@@ -9588,20 +11236,29 @@ else:
             seen.add(dep_path)
             unique_sub_deps.append((dep_path, dep_params))
 
-    # Migrate sub-deps (parallel for code-only, with semaphore)
+    # Migrate sub-deps (parallel for code-only)
     dep_path_map = {}
-    _dep_semaphore = getattr(ensure_migrated, '_semaphore', None)
-    if _dep_semaphore is None:
-        ensure_migrated._semaphore = asyncio.Semaphore(5)
-        _dep_semaphore = ensure_migrated._semaphore
-
+    # Historically a module-level Semaphore(5) wrapped _migrate_one_dep to bound
+    # concurrent Opus dep migrations. That was WRONG for a recursive walk: the
+    # permit was held for the ENTIRE recursive descent, so when the outer level
+    # took N permits and recursed, grandchildren blocked forever waiting for a
+    # permit the ancestors were holding while THEY waited for the same
+    # grandchildren. Deadlock at fanout >= sem_size at any level (5 concurrent
+    # parents each recursing into 1+ children with only 5 permits total).
+    #
+    # Fix: don't hold ANY semaphore across recursion here. Opus API bursts are
+    # naturally bounded by:
+    #   - the Anthropic 429-retry loop in agent_migrate.call_opus_with_tools
+    #   - ClusterSession's asyncio.Lock serializing WS execute() calls
+    #   - realistic dep-tree shapes (Sigmoid: level-0 fanout 2-3, depth <= 2)
+    # A proper Opus-call-site semaphore (bounding across the whole tree, not
+    # just this level) is tracked as a follow-up.
     async def _migrate_one_dep(dep_path, dep_params):
-        async with _dep_semaphore:
-            dep_normalized = normalize_nb_path(dep_path)
-            return dep_path, dep_normalized, await ensure_migrated(
-                dep_path, session, depth + 1, job_name)
+        dep_normalized = normalize_nb_path(dep_path)
+        return dep_path, dep_normalized, await ensure_migrated(
+            dep_path, session, depth + 1, job_name)
 
-    if len(unique_sub_deps) > 3:  # Parallel safe: callers use singleton, not session refs
+    if len(unique_sub_deps) > 1:  # Parallel safe: callers use singleton, not session refs. Threshold >1 so any multi-dep notebook parallelizes.
         # Parallel: first batch-check which deps already exist (one cluster call),
         # then run Opus migrations in parallel for the ones that need it.
         tprint(f"{indent}[dep] Batch-checking {len(unique_sub_deps)} sub-deps...")
@@ -9637,11 +11294,17 @@ else:
             tprint(f"{indent}[dep] Batch-check failed: {_bce!r}")
             exists_map = {}
 
-        # Split into already-done and need-migration
+        # Split into already-done and need-migration.
+        # Only treat existing-on-disk files as "already done" when SKIP_MIGRATED
+        # is True. Otherwise --no-skip-migrated silently reuses stale outputs
+        # from prior runs (root cause of the v15/v16/v17 stuck-all_utils bug —
+        # a stale all_utils.ipynb from a v14-era run had the buggy `%run
+        # Users/...` path baked into cell 30 and got reused instead of
+        # being re-migrated with Fix 7s applied).
         needs_migration = []
         for dp, dp_norm, check_path in paths_to_check:
             status = exists_map.get(check_path, "MISSING")
-            if status == "VALID":
+            if status == "VALID" and SKIP_MIGRATED:
                 _migration_cache[dp_norm] = check_path
                 dep_path_map[dp] = check_path
                 dep_path_map[dp_norm] = check_path
@@ -9649,20 +11312,37 @@ else:
                 needs_migration.append((dp, None))
 
         skipped = len(unique_sub_deps) - len(needs_migration)
-        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration (serial)...")
+        tprint(f"{indent}[dep] {skipped} already exist, {len(needs_migration)} need migration "
+               f"(parallel, unbounded — Opus bursts throttled by 429 retry)...")
 
-        for dp, dpar in needs_migration:
+        # Run Opus dep-migrations concurrently. Each dep is idempotent (writes
+        # to a unique output path); shared-state writes are keyed by unique
+        # normalized path so no race on _migration_cache / dep_path_map.
+        # Exceptions per dep are caught locally so one flaky dep does not
+        # cancel siblings (asyncio.gather without return_exceptions=True
+        # would otherwise propagate the first exception and cancel the rest).
+        async def _run_one_dep(dp, dpar):
             try:
-                dep_path, dep_normalized, migrated_dep = await _migrate_one_dep(dp, dpar)
-                if migrated_dep:
-                    dep_path_map[dep_path] = migrated_dep
-                    dep_path_map[dep_normalized] = migrated_dep
-                    if dep_path.endswith(".ipynb"):
-                        dep_path_map[dep_path[:-6]] = migrated_dep
-                    if not dep_path.startswith("/Workspace/"):
-                        dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
+                return await _migrate_one_dep(dp, dpar)
             except Exception as e:
-                tprint(f"{indent}[dep] Dep migration failed: {e}")
+                tprint(f"{indent}[dep] Dep migration failed for {dp}: {e}")
+                return None
+
+        results = await asyncio.gather(
+            *[_run_one_dep(dp, dpar) for dp, dpar in needs_migration]
+        )
+
+        for _r in results:
+            if _r is None:
+                continue
+            dep_path, dep_normalized, migrated_dep = _r
+            if migrated_dep:
+                dep_path_map[dep_path] = migrated_dep
+                dep_path_map[dep_normalized] = migrated_dep
+                if dep_path.endswith(".ipynb"):
+                    dep_path_map[dep_path[:-6]] = migrated_dep
+                if not dep_path.startswith("/Workspace/"):
+                    dep_path_map[f"/Workspace/{dep_normalized}"] = migrated_dep
     else:
         # Serial for deeper levels or single deps
         for dep_path, dep_params in unique_sub_deps:
@@ -9824,13 +11504,34 @@ async def backfill_missing_deps(
             # If reference is already a MIGRATED_BASE path, nothing to do
             if target.startswith(MIGRATED_BASE):
                 continue
-            # Skip relative paths (they're resolved by _fix_run, not real cross-user deps)
-            if not target.startswith("/") and not target.startswith("Workspace/"):
+            # Skip relative paths (they're resolved by _fix_run, not real cross-user deps).
+            # Fix 7s: DBX bare-abs prefixes (Users/, Repos/, Shared/) are absolute
+            # — don't drop them as "relative", they need cross-user migration.
+            if not target.startswith("/") and not any(
+                    target.startswith(p) for p in _DBX_ABS_PREFIXES):
                 # Resolve relative to the parent's *original* dir is hard from migrated state;
                 # _fix_run already converts these to absolute migrated paths during migration.
                 # If a relative path leaked through unfixed, it implies a parent that wasn't
                 # fully rewritten — surface it but don't try to migrate (no source path).
+                #
+                # PR-34 review (2026-07-27): a bare `Workspace/foo` target hits
+                # this branch (Workspace/ is deliberately not in _DBX_ABS_PREFIXES
+                # anymore, so it's classified as relative here). Log it so a
+                # dropped bare-`Workspace/` reference doesn't silently vanish
+                # from backfill — matches the [WARN][7s'] surfaced by _fix_run.
+                if target.startswith("Workspace/"):
+                    tprint(
+                        f"[backfill][7s'] skipping bare-'Workspace/' target "
+                        f"{target!r} in {parent_file!r} (treated as relative "
+                        f"per PR-34; _fix_run should have rewritten it — if "
+                        f"it appears here, the parent notebook was not fully "
+                        f"rewritten or the target is genuinely relative)."
+                    )
                 continue
+            # Fix 7s: bare-abs form → prepend /Workspace/ before further processing
+            if not target.startswith("/") and any(
+                    target.startswith(p) for p in _DBX_ABS_PREFIXES):
+                target = "/Workspace/" + target
 
             normalized = normalize_nb_path(target)
             if not normalized.endswith(".ipynb"):
@@ -10101,11 +11802,19 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                 task_results[task_key] = {"path": nb_path, "task": task_key, "status": "NOT_FOUND"}
                 continue
 
-            # Check if dependencies passed
+            # Check if dependencies passed.
+            # Fix 5b (2026-07-25): PARTIAL_PARAM_MISSING is a terminal-failure
+            # status for the dep (task couldn't run because a widget param was
+            # missing). Downstream tasks depending on it must cascade to BLOCKED
+            # just like FAIL/NOT_FOUND/etc. — they will hit the same missing
+            # runtime data. Add PARTIAL_PARAM_MISSING to the blocking-statuses
+            # set so the DAG order correctly halts the cascade.
             blocked = False
             for dep in task.get("depends_on", []):
                 dep_result = task_results.get(dep, {})
-                if dep_result.get("status") in ("FAIL", "NOT_FOUND", "BLOCKED", "DOWNLOAD_FAILED"):
+                if dep_result.get("status") in ("FAIL", "NOT_FOUND", "BLOCKED",
+                                                 "DOWNLOAD_FAILED",
+                                                 "PARTIAL_PARAM_MISSING"):
                     tprint(f"  BLOCKED {task_key}: dependency {dep} failed")
                     task_results[task_key] = {"path": nb_path, "task": task_key, "status": "BLOCKED", "blocked_by": dep}
                     blocked = True
@@ -10187,6 +11896,10 @@ else:
                 nb_dir = os.path.dirname(nb_path)
                 resolved_deps = []
                 for dep_path, dep_params in run_deps:
+                    # Fix 7s: DBX bare-abs prefixes are absolute, not relative.
+                    if not dep_path.startswith("/") and any(
+                            dep_path.startswith(p) for p in _DBX_ABS_PREFIXES):
+                        dep_path = "/Workspace/" + dep_path
                     if not dep_path.startswith("/"):
                         dep_path = os.path.normpath(os.path.join(nb_dir, dep_path))
                     dep_path = _resolve_relative_dep(nb_path, dep_path)
@@ -10330,9 +12043,10 @@ else:
     job_report += f"- Tasks: {len(job['tasks'])}\n"
     job_report += f"- Parameters: {json.dumps(parameters)}\n\n"
     job_report += "## Task Results\n\n"
-    job_report += "| Task | Status | OK | Failed | Fixed |\n|------|--------|-----|--------|-------|\n"
+    job_report += "| Task | Status | OK | Failed | Fixed | Tokens |\n|------|--------|-----|--------|-------|--------|\n"
 
     failed_notes = []  # collect error notes for summary
+    _job_total_tokens = 0
     for task in job["tasks"]:
         tk = task["task_key"]
         r = task_results.get(tk, {})
@@ -10340,11 +12054,18 @@ else:
         ok = r.get("ok", "-")
         fail = r.get("failed", "-")
         fix = r.get("fixed", "-")
-        job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} |\n"
+        _task_tokens = r.get("tokens", 0) or 0
+        _job_total_tokens += _task_tokens
+        job_report += f"| {tk} | {st} | {ok} | {fail} | {fix} | {_task_tokens:,} |\n"
         # Collect per-cell failure notes for this task
         for cr in r.get("cell_results", []):
             if cr.get("note") and cr.get("status") == "error":
                 failed_notes.append(f"- **{tk}** cell {cr['cell']}: {cr['note']}")
+
+    # Grand total tokens across all tasks. Uses combined input+output count as
+    # tracked in existing tally (see total_tokens accumulator in process_notebook).
+    job_report += f"\n**Total tokens across all tasks:** {_job_total_tokens:,} "
+    job_report += "(sum of input+output; cost estimate = tokens × Opus rate).\n"
 
     # Errors & warnings section (surfaces notes that would otherwise be silent)
     if failed_notes:

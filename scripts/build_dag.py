@@ -179,7 +179,19 @@ print(json.dumps(deps))
 
 
 def _normalize_ws_path(path):
-    """Normalize workspace paths: ensure /Workspace/ prefix, .ipynb suffix, resolve '..' segments."""
+    """Normalize workspace paths: ensure /Workspace/ prefix, .ipynb suffix, resolve '..' segments.
+
+    Divergence note (PR-34 review, 2026-07-27): for a bare `Workspace/foo` input,
+    this function produces `/Workspace/Workspace/foo.ipynb` (the else-branch
+    prepends `/Workspace/` unconditionally). That's the CORRECT behavior for
+    build_dag's discovery scan — DBX APIs return paths under `/Workspace/`, and
+    a raw scan target of `Workspace/foo` is interpreted here as "the folder
+    literally named 'Workspace' at the DBX root". This DISAGREES with
+    job_migrate.py's `_fix_run` post-PR-34, which treats bare `Workspace/foo`
+    as caller-relative. The disagreement is intentional: at discovery time we
+    canonicalize to the DBX REST form; at migration-rewrite time we mimic
+    vanilla %run semantics. If you change either, check both.
+    """
     path = path.rstrip("/")
     if not path.endswith(".ipynb"):
         path += ".ipynb"

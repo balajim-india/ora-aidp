@@ -82,6 +82,12 @@ class Report:
         file_status = {}
         for f in self.files:
             file_status[f.status] = file_status.get(f.status, 0) + 1
+        # Split report.errors by severity prefix — informational entries (shape
+        # mapping decisions, etc.) use "INFO "/"WARN " prefixes and should NOT
+        # inflate the errors count. Bare (no prefix) entries are real errors.
+        _info  = sum(1 for e in self.errors if e.startswith("INFO "))
+        _warn  = sum(1 for e in self.errors if e.startswith("WARN "))
+        _errs  = len(self.errors) - _info - _warn
         return {
             "notebooks_total": len(self.notebooks),
             "notebooks_validated": nb_status.get("VALIDATED", 0),
@@ -107,7 +113,9 @@ class Report:
             "jobs_skipped": sum(1 for j in self.jobs if j.status == "SKIPPED_EXISTS"),
             "jobs_failed": sum(1 for j in self.jobs if j.status == "FAILED"),
             "external_refs": len(self.external_refs),
-            "errors": len(self.errors),
+            "errors":   _errs,
+            "warnings": _warn,
+            "info":     _info,
         }
 
     def write(self, dir_path: str) -> str:
@@ -131,6 +139,7 @@ def render_pre_flight(
     files_failed: List[Dict[str, str]],
     child_jobs: List[str],
     external_refs: List[str],
+    cluster_shape_mappings: Optional[List[str]] = None,
 ) -> str:
     """Render the human-readable pre-flight summary.
 
@@ -138,6 +147,11 @@ def render_pre_flight(
     is still created with the canonical path, runtime task will fail with
     'notebook not found' if anyone tries to run it. We surface the count
     + reasons here so the user knows what's missing.
+
+    ``cluster_shape_mappings`` (optional) lists per-cluster driver/worker
+    DBX→AIDP mapping decisions computed up-front so a --dry-run operator can
+    verify them BEFORE any AIDP cluster is created. Each entry is already
+    formatted (comes from cluster_converter.format_mapping_log_line).
     """
     lines = []
     lines.append("=== PRE-FLIGHT SUMMARY ===")
@@ -145,6 +159,13 @@ def render_pre_flight(
     lines.append(f"Workflow:           {workflow_name}      [WILL CREATE]")
     for c in cluster_summary:
         lines.append(f"Cluster:            {c}")
+    # Shape mapping decisions (driver/worker per cluster). Empty on legacy
+    # code paths that don't compute them; kept out of the summary if so.
+    if cluster_shape_mappings:
+        lines.append("")
+        lines.append("Cluster shape mapping (DBX → AIDP):")
+        for _line in cluster_shape_mappings:
+            lines.append(f"  {_line}")
     lines.append("")
     lines.append(f"Task notebooks:     {notebooks_real} OK, {len(notebooks_failed)} export-failed (no upload, task path still set)")
     for ph in notebooks_failed:

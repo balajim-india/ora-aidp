@@ -152,16 +152,67 @@ def get_cluster_display_name(cluster_id: str) -> str:
 
 
 def start_cluster(cluster_id: str):
-    """Start a stopped cluster. POST /actions/start."""
+    """Start a stopped cluster. POST /actions/start.
+
+    Fix 5d (2026-07-25): retry HTTP 409 with exponential backoff.
+    ─────────────────────────────────────────────────────────────
+    Observed failure mode (Navi AutoFL 2026-07-25):
+      1. Migration pre-flight installs a baseline JAR via PATCH /libraries
+      2. AIDP returns INSTALL_ON_RESTART (terminal for stopped cluster —
+         the JAR will attach at next boot).
+      3. Migration immediately calls POST /actions/start.
+      4. AIDP returns HTTP 409:
+           "Unable to accept request due to an ongoing operation on the
+            cluster … Please check AsyncOperations to find the in-progress
+            operation for the resource."
+      Root cause: even though the /libraries call returned a terminal STATUS
+      (INSTALL_ON_RESTART), AIDP's ASYNC OPERATIONS QUEUE still holds a
+      lock on the cluster for a brief window after the PATCH. That lock
+      blocks any new cluster-lifecycle action (start / stop / patch libraries)
+      until it clears. Empirically the window is 30–60 seconds; occasionally
+      longer if the async operation is queued behind unrelated work.
+
+    Fix: on HTTP 409, retry with exponential backoff (30/60/120/240/480s;
+    total ceiling ~15 min). Same pattern as Anthropic 429/529 retry in
+    agent_migrate.py — reuse the shape so the code is easy to reason about.
+
+    Non-409 errors propagate immediately (fail-loud).
+
+    Regression risk: none. Old behavior on 409 was to throw the RuntimeError
+    immediately, aborting migration. New behavior tries recovery before
+    aborting. If all retries exhausted, we still throw the RuntimeError with
+    the SAME message shape, so downstream error handling is unchanged.
+    """
     signer = _get_signer()
     url = f"{_cluster_url(cluster_id)}/actions/start"
-    resp = http_requests.post(
-        url, auth=signer, json={},
-        headers={"Content-Type": "application/json"})
-    if resp.status_code >= 400:
+
+    # Retry ladder. 5 attempts after the initial call = up to ~15 min total.
+    # Consistent with the 429/529 retry backoff used elsewhere in the codebase.
+    _RETRY_WAITS = (30, 60, 120, 240, 480)
+
+    resp = None
+    for attempt, wait_before_retry in enumerate((0,) + _RETRY_WAITS):
+        if wait_before_retry:
+            print(
+                f"[cluster-lifecycle] start_cluster HTTP 409 (concurrent op) — "
+                f"retry in {wait_before_retry}s "
+                f"(attempt {attempt}/{len(_RETRY_WAITS)})",
+                flush=True,
+            )
+            time.sleep(wait_before_retry)
+        resp = http_requests.post(
+            url, auth=signer, json={},
+            headers={"Content-Type": "application/json"})
+        if resp.status_code != 409:
+            # Success (2xx) OR non-409 error — no retry
+            break
+        # 409 — try again if attempts remain (loop will pick next wait)
+
+    if resp is None or resp.status_code >= 400:
         raise RuntimeError(
             f"Failed to start cluster {cluster_id}: "
-            f"HTTP {resp.status_code} — {resp.text[:300]}")
+            f"HTTP {resp.status_code if resp is not None else '(no response)'} — "
+            f"{(resp.text[:300] if resp is not None else '')}")
     print(f"[cluster-lifecycle] Start request sent for {cluster_id[:12]}...", flush=True)
 
 
@@ -653,7 +704,15 @@ async def _discover_local_modules(session, notebook_paths: list, candidates: set
     )
     from aidp_executor import format_outputs
     try:
-        result = await session.execute(code, timeout=180)
+        # Timeout raised from 180s to 600s. Reason: os.walk() over
+        # /Workspace/... FUSE mount does one HTTP roundtrip per readdir on
+        # AIDP. Deep or wide workspace trees can legit take >3 min. The
+        # previous 180s timeout was hit during Sigmoid v3 migration and
+        # triggered a fresh-session cascade (kernel-still-busy → ping fail
+        # → recycle → verification fail → state loss). 600s gives realistic
+        # legit walks room to finish; genuinely hung scans still surface,
+        # just later.
+        result = await session.execute(code, timeout=600)
     except Exception as e:
         print(f"[cluster-lifecycle] local-module scan failed: {e}", flush=True)
         return set(), set(), []
