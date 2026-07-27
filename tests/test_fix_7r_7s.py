@@ -242,8 +242,18 @@ def test_7s_empty_depmap_priority_1_5():
     assert f"{MIGRATED_BASE}/Users/user@example.com" in out
 
 
-def test_7s_all_four_prefixes():
-    for prefix in ["Users/", "Repos/", "Shared/", "Workspace/"]:
+def test_7s_all_dbx_abs_prefixes():
+    """Every prefix in _DBX_ABS_PREFIXES must resolve as DBX-absolute (NOT get
+    prepended to the caller's dir). Uses the module's actual constant so the
+    test tracks the source of truth if the set changes.
+
+    Historical note: PR-34 review (2026-07-27, Mounika) removed 'Workspace/'
+    from the set because Priority-1.5 doubled it to '/Workspace/Workspace/foo'
+    (normalize_nb_path strips only one leading /Workspace/). Real Navi grep
+    confirmed zero bare 'Workspace/' %run occurrences, so removal is safe.
+    See test_7s_bare_workspace_falls_through_to_relative below."""
+    assert M._DBX_ABS_PREFIXES, "_DBX_ABS_PREFIXES unexpectedly empty"
+    for prefix in M._DBX_ABS_PREFIXES:
         src = f"%run {prefix}some/path/notebook\n"
         out = M._rewrite_internal_paths(src, MIGRATED_BASE, ALL_UTILS_PATH, {})
         assert "HelperFunctions/" + prefix not in out, \
@@ -307,9 +317,60 @@ def test_7s_idempotent_second_pass():
 # guards each resolver against re-introducing the bug.
 
 def test_7s_dbx_prefixes_constant_exists():
-    """Every fix depends on `_DBX_ABS_PREFIXES` being available at module scope."""
+    """Every fix depends on `_DBX_ABS_PREFIXES` being available at module scope.
+
+    PR-34 review: 'Workspace/' was removed from this set to avoid path-doubling
+    in Priority-1.5 (dbx_abs = '/Workspace/' + raw would yield
+    '/Workspace/Workspace/foo', and normalize_nb_path only strips ONE
+    /Workspace/ leaving a spurious segment). Real-world grep of Navi
+    notebooks found zero bare 'Workspace/' %run targets, so the removal
+    is safe for the workload; if one ever appears it falls through to
+    Priority-2 relative-resolution (safer default for an ambiguous input)."""
     assert hasattr(M, "_DBX_ABS_PREFIXES")
-    assert set(M._DBX_ABS_PREFIXES) == {"Users/", "Repos/", "Shared/", "Workspace/"}
+    assert set(M._DBX_ABS_PREFIXES) == {"Users/", "Repos/", "Shared/"}
+    # Explicit anti-regression: 'Workspace/' MUST NOT be in the set —
+    # if someone re-adds it they resurrect the path-doubling bug.
+    assert "Workspace/" not in M._DBX_ABS_PREFIXES
+
+
+def test_7s_bare_workspace_falls_through_to_relative():
+    """PR-34 review fix: bare `%run Workspace/foo` must NOT hit the DBX-abs
+    branch anymore. It should fall through to Priority-2 (relative resolution
+    under the caller's dir) — matches the intuitive interpretation of a
+    caller-relative subfolder named 'Workspace/'."""
+    src = "%run Workspace/some_notebook\n"
+    out = M._rewrite_internal_paths(src, MIGRATED_BASE, ALL_UTILS_PATH, {})
+
+    # The DBX-abs handler is guarded by the [WARN][7s] Priority-1.5 log — that
+    # message must NOT appear for Workspace/ any more.
+    assert "DBX bare-abs" not in out, \
+        f"Workspace/ still went through DBX-abs path: {out}"
+
+    # It should have resolved as relative to the caller's dir instead.
+    # ALL_UTILS_PATH lives under HelperFunctions/, so bare `Workspace/foo`
+    # becomes `HelperFunctions/Workspace/some_notebook.ipynb`.
+    assert "HelperFunctions/Workspace/some_notebook.ipynb" in out, \
+        f"Expected relative resolution under caller dir; got: {out}"
+
+
+def test_7s_no_workspace_prefix_doubling_anywhere():
+    """Cover the exact failure mode Mounika described: `/Workspace/Workspace/…`
+    (double-Workspace) must NEVER appear in output for ANY input — not even a
+    bare `Workspace/foo` that we previously routed through the DBX-abs branch."""
+    inputs = [
+        "%run Workspace/foo\n",
+        "%run Workspace/nested/deep/thing\n",
+        "%run Users/x/y\n",                # sanity: legit DBX-abs, should NOT double
+        "%run /Workspace/GIT/nb\n",         # sanity: absolute, should NOT double
+        "%run ./sibling\n",                 # sanity: relative, should NOT double
+    ]
+    for src in inputs:
+        for base in (MIGRATED_BASE, ""):
+            out = M._rewrite_internal_paths(src, base, ALL_UTILS_PATH, {})
+            assert "/Workspace/Workspace/" not in out, (
+                f"Double-Workspace path-doubling for input {src!r} "
+                f"under migrated_base={base!r}: {out}"
+            )
 
 
 def test_7s_bare_abs_detection_logic():

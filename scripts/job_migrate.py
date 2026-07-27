@@ -4328,7 +4328,17 @@ _OLD_NB_BASES = [
 # `%run Users/foo/bar` is misclassified as relative and anchored under the
 # calling notebook's directory — producing paths like
 # `<caller_dir>/Users/foo/bar` that no download resolver can find.
-_DBX_ABS_PREFIXES = ("Users/", "Repos/", "Shared/", "Workspace/")
+# PR-34 review (Mounika, 2026-07-27): dropped "Workspace/" from this set.
+# Reason: Priority-1.5 does `dbx_abs = "/Workspace/" + raw`, and normalize_nb_path
+# strips only the FIRST `/Workspace/` — so a bare `%run Workspace/foo` would double
+# to `/Workspace/Workspace/foo` → target with spurious `Workspace/` segment.
+# The other three prefixes are legitimate bare-absolute forms actually observed in
+# real DBX notebooks (grep of 82 Navi notebooks: `Users/`=4, `Repos/`=0, `Shared/`=0,
+# `Workspace/`=0). Removing `Workspace/` avoids the path-doubling without losing any
+# real coverage. If a bare `Workspace/foo` occurs in the wild, it falls through to
+# Priority 2 (relative resolution) — safer default for the ambiguous input than
+# silently corrupting the target path.
+_DBX_ABS_PREFIXES = ("Users/", "Repos/", "Shared/")
 
 
 def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str = "",
