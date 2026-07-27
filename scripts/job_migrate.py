@@ -856,7 +856,10 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   unreachable, causing cascading failures that are expensive to debug. ALWAYS translate it.
 - dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
 - dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or oidlUtils.parameters.getParameter("name"))
+- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))
+  AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws
+  Py4JException at job-run time. Pass "" then `or None` so an absent param
+  collapses to None (visible downstream crash), not a silent "" default.
   Comment out the original dbutils.widgets.get line and add the compound
   replacement below it. This works in both PySpark and Scala (oidlUtils is
   a JVM object exposed via Py4J).
@@ -6014,17 +6017,20 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     #       base_parameters={"K": V} in the task spec.
     # A notebook that could be invoked EITHER WAY must read from BOTH, because
     # each API is empty in the OTHER context. The compound form below reads (a)
-    # first and falls through to (b) — non-None from either wins. When both
-    # are empty, the variable is None and downstream code crashes visibly
-    # (KeyError, TypeError) — which is CORRECT: hardcoding an empty-string
-    # default here would ship silent-wrong behavior to production (observed
-    # 2026-07-21: `table_map[""]` KeyError because parent notebook.run passed
-    # experiment_name via runtime dict but child read via getParameter, which
-    # returned the ""-default. Any hardcoded default is a landmine.).
+    # first and falls through to (b) — non-None from either wins.
+    #
+    # AIDP's JVM getParameter REQUIRES two args — getParameter(name, default).
+    # A 1-arg getParameter("K") raises Py4JException("Method getParameter([String])
+    # does not exist") every time the fallback is reached (observed at job-run time
+    # 2026-07-23, LPP config_url cell). So we MUST pass the 2nd arg. We pass "" and
+    # then `or None`, so a genuinely-absent param collapses to None and downstream
+    # code still crashes visibly (KeyError/TypeError) — preserving the "no silent
+    # wrong default" intent (observed 2026-07-21: table_map[""] KeyError) WITHOUT
+    # the Py4J crash. `X or None` maps ""→None while keeping any real value.
     #
     # Rewrites (comment original, add compound below):
     #   dbutils.widgets.get("K")   → (oidlUtils.notebook.get_parameters().get("K")
-    #                                 or oidlUtils.parameters.getParameter("K"))
+    #                                 or (oidlUtils.parameters.getParameter("K", "") or None))
     _WIDGETS_GET_RE = _re.compile(r"dbutils\.widgets\.get\s*\(\s*([^)]+?)\s*\)")
     if _WIDGETS_GET_RE.search(modified):
         new_lines = []
@@ -6036,7 +6042,7 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
                 fixed_line = _WIDGETS_GET_RE.sub(
                     lambda m: (
                         f'(oidlUtils.notebook.get_parameters().get({m.group(1)}) '
-                        f'or oidlUtils.parameters.getParameter({m.group(1)}))'
+                        f'or (oidlUtils.parameters.getParameter({m.group(1)}, "") or None))'
                     ),
                     line,
                 )
