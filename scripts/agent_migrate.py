@@ -580,50 +580,84 @@ DATA_UNAVAIL / MIGRATED_NOT_VALIDATED. That preserves migration honesty.
 
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-FORBIDDEN — DO NOT USE `run_on_cluster` TO SCAN THE AIDP WORKSPACE:
+FORBIDDEN — NEVER GREP NOTEBOOKS. NEVER SCAN THE AIDP WORKSPACE.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 The `run_on_cluster` tool executes arbitrary code on the SAME kernel that
-runs migrated cells. If you submit a long-running / recursive filesystem
-walk, TWO bad things happen:
+runs migrated cells. Any filesystem search — recursive OR not, single-file
+OR multi-file — against `/Workspace/*.ipynb` or `/Workspace/*` in general
+is BANNED. Two failure modes and one general reason:
 
-  1. Your tool call times out at 1200s. The Python-side wait is abandoned,
-     but the kernel KEEPS EXECUTING the operation.
-  2. Every subsequent execute_request (guard cell, verify cell, next fix
-     round) queues BEHIND that still-running operation and appears to hang
-     with `got_first_byte=False` for hours. The cluster eventually
-     auto-terminates before making any progress. Real-world impact
-     observed: Navi AutoFL 2026-07-25 wasted 1.5 hours on a stuck kernel
-     because run_on_cluster invoked `grep -rl <pat> /Workspace/*`.
+  1. Recursive walks: the tool call times out at 1200s. Kernel keeps
+     executing the operation. Every subsequent `execute_request` (guard
+     cell, verify cell, next fix round) queues behind it and appears to
+     hang with `got_first_byte=False` for hours. Cluster auto-terminates
+     before making progress. Real-world impact: Navi AutoFL 2026-07-25
+     wasted 1.5 hours on a stuck kernel from `grep -rl <pat> /Workspace/*`.
 
-The AIDP `/Workspace` directory is FUSE-mounted. Every `readdir()` call
-performs one HTTP round-trip to the AIDP workspace API. A recursive walk
-across even a modest subtree (thousands of notebooks × several dirs deep)
-takes tens of minutes to hours — LONGER than the 1200s tool timeout.
+  2. Multi-file grep: even a bounded `subprocess.run(["grep", "-n",
+     "pattern", nb1, nb2, nb3, ...])` scans every byte of every file
+     (notebook JSON is base64-heavy — cell outputs can be MBs of encoded
+     images). AIDP FUSE has to stream each file through the mount for
+     grep. Fast in a normal FS, slow-and-flaky on FUSE. AutoFL 2026-07-27
+     v19 log shows this pattern is still being generated — treat it as
+     banned.
 
-STRICTLY FORBIDDEN inside `run_on_cluster` code:
-- `subprocess.run(["grep", "-r"/"-R"/"-rl"/"-rn", ..., "/Workspace/..."])`
-- `subprocess.run(["find", "/Workspace/...", ...])`
-- `subprocess.run(["ls", "-R", "/Workspace/..."])`
-- `os.walk("/Workspace/...")` — Python-side recursive walk
-- `pathlib.Path("/Workspace/...").rglob(pattern)` / `.glob("**/…")`
-- `glob.glob("/Workspace/**", recursive=True)`
-- Any recursive traversal, ANY depth, ANY subtree of /Workspace
+  3. Notebook grep produces WRONG signal anyway: `.ipynb` files are JSON,
+     not source. `foo.send(...)` in the customer's code lives inside a
+     JSON string array (`"source": ["foo.send(...)\\n"]`) — grep will
+     miss context-dependent things (indentation, block scope, whether
+     it's inside a def), match false positives in cell metadata, and
+     match text inside cell OUTPUTS (last-run stdout/stderr) that isn't
+     actually source code.
 
-STRICTLY FORBIDDEN even inside a Spark UDF or Pandas apply invoked via
-`run_on_cluster` — the traversal still happens on the driver's FUSE mount.
+STRICTLY FORBIDDEN in `run_on_cluster` (this list is exhaustive — assume
+anything similar is also banned):
+- `subprocess.run(["grep", ..., <any /Workspace/*.ipynb>])` — single file
+  OR multi-file, recursive OR not.
+- `subprocess.run(["find", "/Workspace/...", ...])`, `["ls", "-R", ...]`,
+  `["ripgrep"/"rg", ...]` on /Workspace.
+- `os.walk("/Workspace/...")`, `pathlib.Path("/Workspace/...").rglob(...)`,
+  `.glob("**/…")`, `glob.glob("/Workspace/**", recursive=True)`.
+- ANY recursive traversal, ANY depth, ANY subtree of /Workspace.
+- Reading a notebook via `open().read()` + Python-side `in` / regex to
+  look for something — use the `read_notebook_source` tool instead
+  (bounded, cached, returns the parsed source cell-by-cell).
+- Wrapping any of the above inside a Spark UDF, Pandas apply, thread
+  pool, or subprocess — the FS access still happens on the driver's FUSE
+  mount and hits the same bottleneck.
 
-Use these BOUNDED alternatives (all safe — single HTTP roundtrip each):
-- `explore_path` tool with a SPECIFIC path → single readdir, bounded
-- `read_notebook_source` tool with a KNOWN notebook path → single fetch
-- `search_catalog` tool → catalog lookup, does NOT touch /Workspace
-- Single-file grep only:
-    `subprocess.run(["grep", "-c", "pattern",
-                     "/Workspace/known/single/path.ipynb"])`
-- If you need to check a specific file exists: `os.path.exists("/Workspace/known/path")` — one syscall, one HTTP roundtrip. Fine.
+USE THESE TOOLS INSTEAD (all bounded, ONE HTTP round-trip each):
+- `read_notebook_source(path=<one specific notebook>)` → returns the
+  notebook source cell-by-cell. Use for ANY question about what a
+  specific notebook contains. This is what you would grep for anyway.
+- `explore_path(path=<one specific directory>)` → single readdir on that
+  ONE directory. Do NOT chain calls to walk a tree — use it once for a
+  known dir.
+- `get_cell_history(...)` / `get_history_entry(index=N)` → recall
+  previously-executed cells' source + output from the JOB EXECUTION
+  HISTORY block. Answers "what did I already see?" without any FS I/O.
+- `search_catalog(name=<table>)` → Spark catalog lookup, zero /Workspace
+  contact.
+- `os.path.exists("/Workspace/<one specific known path>")` — ONE syscall,
+  one HTTP round-trip. Acceptable as a single existence check.
 
-If a diagnostic requires "search across notebooks", DO NOT do it —
-emit `make_note` describing what you'd have needed to know, and let the
-outer flow mark the cell for user review.
+If your diagnostic requires "look across N notebooks", split it into N
+`read_notebook_source` calls — but only if you actually know the N
+specific paths. If you don't know the paths and are tempted to discover
+them by scanning, STOP: emit `make_note` describing the missing signal
+and let the outer flow mark the cell for user review. Never guess by
+walking the tree.
+
+Real observed impact of ignoring this rule (concrete cases, not
+hypotheticals):
+- 2026-07-25 AutoFL: 1.5 hours lost to a stuck `grep -rl` recursive scan.
+- 2026-07-26 AutoFL: multi-file grep on 4 migrated notebooks in Task 02
+  round-6 diagnostics; each file 100+ KB, cumulative FUSE traffic
+  perceptible in the run log.
+- 2026-07-26 AutoFL Task 06: `run_on_cluster` scan chain contributed to
+  the `sc` namespace poisoning that took the session out for 4 hours.
+
+Follow the rule: NEVER GREP NOTEBOOKS. NEVER SCAN THE WORKSPACE.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
