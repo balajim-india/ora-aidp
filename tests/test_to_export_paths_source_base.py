@@ -50,6 +50,7 @@ def _load_helpers():
     ns = {
         "_sanitize_path": _sanitize_path_stub,
         "os": __import__("os"),
+        "posixpath": __import__("posixpath"),
         "re": __import__("re"),
     }
     exec(compile(module, str(SCRIPT), "exec"), ns)
@@ -269,6 +270,44 @@ class TestAutoInferSourcePrefix(unittest.TestCase):
         self._skip_if_no_inferrer()
         got = _infer_source_prefix([])
         self.assertIsNone(got)
+
+    def test_infer_uses_posixpath_cross_platform(self):
+        """PR-35 Ahmed review: _infer_source_prefix MUST use posixpath (not
+        os.path) because AIDP workspace paths are always POSIX. os.path on
+        Windows uses '\\\\' separators and silently returns garbage for
+        POSIX inputs — the exact bug class 239f6c9 fixed elsewhere.
+
+        Structural guard: this test asserts the source uses `posixpath`
+        (not `os.path`) for the commonpath/dirname calls. If the imports
+        get refactored back to os.path, this test breaks — Windows CI
+        would then fail the functional tests above."""
+        self._skip_if_no_inferrer()
+        src_file = REPO / "scripts" / "build_dag_from_workflow.py"
+        src = src_file.read_text()
+        # Locate _infer_source_prefix definition and confirm posixpath usage
+        m = _re_search_infer_body(src)
+        self.assertIsNotNone(m, "_infer_source_prefix body not found")
+        body = m.group(0)
+        self.assertIn(
+            "posixpath.commonpath",
+            body,
+            "_infer_source_prefix must use posixpath.commonpath (not os.path.commonpath) — "
+            "AIDP paths are POSIX; os.path is platform-dependent."
+        )
+        self.assertIn(
+            "posixpath.dirname",
+            body,
+            "_infer_source_prefix must use posixpath.dirname (not os.path.dirname) — "
+            "same reason as above."
+        )
+
+
+def _re_search_infer_body(src):
+    import re
+    return re.search(
+        r'def _infer_source_prefix\([^)]*\).*?(?=\ndef |\Z)',
+        src, re.S,
+    )
 
 
 if __name__ == "__main__":

@@ -276,9 +276,90 @@ def _names_bound_at_module_scope(tree: 'ast.AST') -> set:
             names.update(_names_bound_at_module_scope(ast.Module(body=node.body, type_ignores=[])))
             names.update(_names_bound_at_module_scope(ast.Module(body=node.orelse, type_ignores=[])))
 
-        # Everything else (Expr, Return, Raise, etc.) doesn't bind.
+        # f) match / case (Python 3.10+): capture patterns like `case P as sc:`
+        #    bind `sc` in the enclosing scope. Names inside patterns (e.g.
+        #    `case [a, b]:`) also bind in the enclosing scope.
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                _collect_match_pattern_names(case.pattern, names)
+                # Case body executes at match's scope — recurse for any bindings inside.
+                names.update(_names_bound_at_module_scope(ast.Module(body=case.body, type_ignores=[])))
+
+        # g) Walrus operator (ast.NamedExpr, 3.8+): can appear anywhere an
+        #    expression can. At module scope, `if (sc := compute()):` or
+        #    `[x for x in xs if (sc := f(x))]` both leak `sc` to module scope
+        #    (walrus binds in the enclosing scope, not the containing
+        #    comprehension). Ahmed's PR-35 review (2026-07-28) called this
+        #    out — module-scope walrus was undetected by the earlier version.
+        #    Scan all sub-expressions of the current top-level node, stopping
+        #    at function/class/lambda boundaries (those are new scopes).
+        names.update(_walrus_target_names_at_this_scope(node))
 
     return names
+
+
+def _collect_match_pattern_names(pattern, out):
+    """Recursively collect all `Name.id`s bound by a match `pattern` node.
+
+    Handles: MatchAs (`case X as name` — the `as name` binding), MatchStar
+    (`case [*rest]` — the `*rest` binding), MatchMapping (**rest), MatchOr
+    (recurse into alternatives), MatchSequence / MatchClass (recurse into
+    child patterns).
+    """
+    import ast
+    if pattern is None:
+        return
+    if isinstance(pattern, ast.MatchAs):
+        # `case X as name:` — name binds. Also `case name:` alone (MatchAs
+        # with pattern=None and name set) captures.
+        if pattern.name:
+            out.add(pattern.name)
+        _collect_match_pattern_names(pattern.pattern, out)
+    elif isinstance(pattern, ast.MatchStar):
+        if pattern.name:
+            out.add(pattern.name)
+    elif isinstance(pattern, ast.MatchMapping):
+        if pattern.rest:
+            out.add(pattern.rest)
+        for sub in pattern.patterns:
+            _collect_match_pattern_names(sub, out)
+    elif isinstance(pattern, ast.MatchOr):
+        for sub in pattern.patterns:
+            _collect_match_pattern_names(sub, out)
+    elif isinstance(pattern, ast.MatchSequence):
+        for sub in pattern.patterns:
+            _collect_match_pattern_names(sub, out)
+    elif isinstance(pattern, ast.MatchClass):
+        for sub in pattern.patterns:
+            _collect_match_pattern_names(sub, out)
+        for sub in pattern.kwd_patterns:
+            _collect_match_pattern_names(sub, out)
+
+
+def _walrus_target_names_at_this_scope(node):
+    """Return the set of `NamedExpr.target.id`s in `node`'s subtree that
+    are at THIS scope — i.e. NOT inside a nested function / class / lambda
+    body (those are new scopes and don't leak walrus bindings out).
+
+    Walrus binds in the enclosing scope, including from within
+    comprehensions (that's the whole point of walrus in comps — leaking
+    the loop-var out). So we walk everything except scope-creating nodes.
+    """
+    import ast
+    out = set()
+    # Simple traversal that stops at scope boundaries.
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        # Stop at scope-creating nodes — their walrus bindings are local.
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
+                            ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+            out.add(cur.target.id)
+        for child in ast.iter_child_nodes(cur):
+            stack.append(child)
+    return out
 
 
 def _detect_kernel_global_shadow(code: str):
@@ -704,14 +785,19 @@ reads — those stay as table reads (see the unconditional rule above).
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 
-# TODO(credential-store): FIX_PROMPT below embeds a hardcoded MLflow tracking
-# URI with inline credentials (see the `CRITICAL - MLFLOW` section, currently
-# `admin:...@mlflow-oci.prod.navi-sa.in`). This is intentional for the current
-# release: cluster creation is automated, and env-var-based injection would
-# still require the URL to live in code somewhere upstream. Move to a
-# credential-store lookup (OCI Vault / AIDP secrets / customer-supplied
-# secret path) in a future release. Do NOT add this TODO INSIDE the prompt
-# string — Opus reads the prompt and may copy TODO text into customer code.
+# TODO(credential-store): `_MLFLOW_TRACKING_URI` below is the single source of
+# truth for the MLflow tracking URI used by both FIX_PROMPT (in this file) and
+# CELL_MIGRATE_PROMPT (in job_migrate.py). Ahmed's PR-35 review (2026-07-28)
+# called out an earlier version of this file for having 5 literal copies of
+# the URL across prompt strings — this consolidates to one. The value is still
+# a plaintext credential in git; the correct fix is to move to a credential
+# store (OCI Vault / AIDP secrets) and rotate the current secret in tandem.
+# That migration is planned for a near-future release; a config-file
+# intermediate isn't worth the plumbing when the credential-store move will
+# supersede it. Kept in scripts/ (not aidp_compat) because this value is read
+# by the migration tool at load time on the laptop — no wheel-bump overhead.
+_MLFLOW_TRACKING_URI = "https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in"
+
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
@@ -954,7 +1040,7 @@ CRITICAL — MLFLOW (execute-first fix path; mirrors CELL_MIGRATE_PROMPT):
      If the failing cell IS the first such cell, prepend both the import and the
      tracking-URI call inside this cell:
         import mlflow
-        mlflow.set_tracking_uri("https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in")
+        mlflow.set_tracking_uri("<MLFLOW_TRACKING_URI>")
      If an earlier cell already did `import mlflow` without set_tracking_uri, the
      failure is downstream — the fix for THIS cell is still to set the URI at
      the top of THIS cell (idempotent — subsequent calls with the same URI are
@@ -1626,6 +1712,13 @@ NEVER run recursive filesystem scans on the cluster:
 - No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
 - If you need a notebook path, use read_notebook_source with the known path. If it fails, check the cell history
   or use explore_path on the specific directory — do NOT scan the entire workspace."""
+
+# Substitute the MLflow tracking URI placeholder ONCE at module load. See
+# _MLFLOW_TRACKING_URI above for rationale. This keeps Opus's fix guidance
+# working (URL still ends up in the migrated customer notebook when Opus
+# writes the cell) while avoiding literal-credential fanout in the prompt
+# source. Same treatment in scripts/job_migrate.py's CELL_MIGRATE_PROMPT.
+FIX_PROMPT = FIX_PROMPT.replace("<MLFLOW_TRACKING_URI>", _MLFLOW_TRACKING_URI)
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:

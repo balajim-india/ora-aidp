@@ -19,13 +19,19 @@ Approach
 - Monkey-patch builtins.open once at aidp_compat import time (idempotent).
 - Behavior:
     * If path is str and starts with `/dbfs/` or `dbfs:` — try the ORIGINAL
-      path first. On FileNotFoundError (or IsADirectoryError variants), retry
-      with translate_path(path) IF that yields a different location.
+      path first. On FileNotFoundError, retry with translate_path(path) IF
+      that yields a different location.
     * Everything else — direct pass-through to the original open().
 - Fallback semantics (try original first) preserve real error signals: if a
   path truly doesn't exist anywhere, the FileNotFoundError is raised with the
   original path in the message.
+- Read AND write modes both fall back — a write to /dbfs/x when /dbfs is
+  absent falls through to /Volumes/.../dbfs/x, matching the read path so
+  downstream reads succeed at the same location.
 - Non-str inputs (fd int, pathlib.Path, io.BytesIO) — pass-through, no logic.
+- Exception scope: intentionally narrow to `FileNotFoundError` (POSIX errno
+  2). Broader OSError variants (permission, is-a-directory, etc.) are NOT
+  caught — those are real errors we don't want to mask with a silent fallback.
 
 Scope
 -----
@@ -106,13 +112,12 @@ def install() -> None:
                                  function returns, code in the same cell
                                  that uses `open` picks up the shim)
 
-    Called once from aidp_compat.__init__. Safe to call multiple times.
+    Called once from aidp_compat.__init__. Safe to call multiple times —
+    all three patch points are re-applied unconditionally on every call.
+    Re-application is intentional: a fresh notebook session may have reset
+    __main__.open even when builtins.open was patched in a prior session,
+    and the caller-frame patch has to happen from THIS call's frame.
     """
-    if getattr(_builtins.open, "__aidp_dbfs_shim__", False):
-        # builtins already patched. Still ensure __main__ is patched too —
-        # a fresh notebook session may have overridden __main__.open even
-        # though builtins.open was patched in a prior session.
-        pass
     _builtins.open = _dbfs_aware_open  # type: ignore[assignment]
     # __main__ patch — this is what AIDP kernel's user cells actually see
     import sys as _sys

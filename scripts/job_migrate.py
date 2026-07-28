@@ -650,14 +650,11 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
 
 # ─── Cell Migration Prompt ────────────────────────────────────────────
 
-# TODO(credential-store): CELL_MIGRATE_PROMPT below embeds a hardcoded MLflow
-# tracking URI with inline credentials (see the `CRITICAL - MLFLOW` section,
-# currently `admin:...@mlflow-oci.prod.navi-sa.in`). Same rationale as
-# FIX_PROMPT in scripts/agent_migrate.py: cluster init is automated, so
-# env-var injection isn't a full replacement today. Move both to a
-# credential-store lookup (OCI Vault / AIDP secrets / customer-supplied
-# secret path) in a future release. Do NOT add this TODO INSIDE the prompt
-# string — Opus reads the prompt and may copy TODO text into customer code.
+# CELL_MIGRATE_PROMPT uses the same `_MLFLOW_TRACKING_URI` single-source
+# constant defined in scripts/agent_migrate.py. See the TODO(credential-store)
+# note there for rationale. Placeholder `<MLFLOW_TRACKING_URI>` is substituted
+# ONCE at module load (below the string), keeping the actual URL out of the
+# prompt-string source in this file.
 CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
 
 CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
@@ -1239,7 +1236,7 @@ CRITICAL - MLFLOW:
      (import mlflow, MlflowClient(), mlflow.start_run(), etc.). Databricks pre-imports mlflow
      so notebooks may use it without an explicit import. If there is no `import mlflow`, add it:
        import mlflow
-       mlflow.set_tracking_uri("https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in")
+       mlflow.set_tracking_uri("<MLFLOW_TRACKING_URI>")
      Do not repeat in later cells.
   3. Convert MLflow 2.x deprecated APIs to 3.x equivalents when they fail:
      - get_latest_versions(name, stages=['Production']) → get_model_version_by_alias(name, "production")
@@ -1696,6 +1693,14 @@ CELL-COUNT & VARIABLE DISCIPLINE (hard rules — see also the same-cell-count ru
   (get_cell_history, read_notebook_source). Migrate based on actual downstream usage, not on the local cell alone.
 
 WHEN TO CONSIDER REWINDING: If you are on attempt 4 or higher (out of 5) and the error appears to have a root cause in an earlier cell, prefer fixup_cell over continuing to patch this cell."""
+
+# Substitute the MLflow tracking URI placeholder ONCE at module load. The
+# _MLFLOW_TRACKING_URI constant is imported from agent_migrate above (already
+# imported at line ~430 as part of the standard agent_migrate import block).
+# See _MLFLOW_TRACKING_URI in scripts/agent_migrate.py for the credential-store
+# TODO rationale. Same treatment as FIX_PROMPT in that file.
+from agent_migrate import _MLFLOW_TRACKING_URI as _MLFLOW_URI
+CELL_MIGRATE_PROMPT = CELL_MIGRATE_PROMPT.replace("<MLFLOW_TRACKING_URI>", _MLFLOW_URI)
 
 
 # Spark performance config cell prepended to every migrated notebook

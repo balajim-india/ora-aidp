@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import json
 import os
+import posixpath
 import re
 import sys
 import uuid
@@ -262,7 +263,14 @@ def _infer_source_prefix(tasks):
     paths = [t.get("notebook_path", "") for t in (tasks or []) if t.get("notebook_path")]
     if not paths:
         return None
-    common = os.path.commonpath(paths) if len(paths) > 1 else os.path.dirname(paths[0])
+    # Use posixpath (not os.path) because AIDP workspace paths are always POSIX
+    # (`/Workspace/...`), independent of the host running this tool. Ahmed's
+    # PR-35 review (2026-07-28) caught the identical bug class that
+    # commit 239f6c9 fixed in build_dag._normalize_ws_path — on Windows,
+    # os.path.commonpath uses '\\' and returns garbage for POSIX inputs,
+    # making source_prefix silently None and re-introducing the very path-
+    # doubling this feature exists to prevent.
+    common = posixpath.commonpath(paths) if len(paths) > 1 else posixpath.dirname(paths[0])
     if not common.startswith("/Workspace/"):
         return None
     # Only recognize the common prefix if it contains a "/notebooks" segment —

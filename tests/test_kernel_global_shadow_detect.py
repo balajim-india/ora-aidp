@@ -27,7 +27,15 @@ def _extract_shadow_detector():
     full module (heavy OCI / anthropic deps)."""
     src = AGENT_MIGRATE.read_text()
     tree = ast.parse(src)
-    wanted_funcs = {"_detect_kernel_global_shadow", "_names_bound_at_module_scope"}
+    wanted_funcs = {
+        "_detect_kernel_global_shadow",
+        "_names_bound_at_module_scope",
+        # PR-35 Ahmed review: added walrus (ast.NamedExpr) + match/case
+        # (ast.MatchAs / MatchStar / etc.) coverage. Both helpers live in
+        # agent_migrate.py and are called from _names_bound_at_module_scope.
+        "_walrus_target_names_at_this_scope",
+        "_collect_match_pattern_names",
+    }
     wanted_assigns = {"_RESERVED_KERNEL_GLOBALS"}
     picked = []
     for node in tree.body:
@@ -196,6 +204,54 @@ class TestShadowDetected(unittest.TestCase):
         )
         self._assert_blocked(code, "sc")
 
+    # ─── PR-35 Ahmed review — walrus (NamedExpr) + match/case coverage ─────
+
+    def test_walrus_at_module_scope_in_if_test(self):
+        # `if (sc := compute()):` — walrus in if.test binds sc at module scope.
+        # This is Ahmed's specific example from the PR-35 review.
+        code = "if (sc := 42):\n    print(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_walrus_at_module_scope_in_while_test(self):
+        code = "while (sc := next_batch()):\n    process(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_walrus_in_module_level_list_comp(self):
+        # Walrus in comprehension binds in enclosing scope (module here).
+        code = "result = [x for x in xs if (sc := f(x))]"
+        self._assert_blocked(code, "sc")
+
+    def test_walrus_in_assignment_rhs(self):
+        # `x = (sc := 5)` — walrus RHS binds sc at module scope.
+        code = "x = (sc := compute())"
+        self._assert_blocked(code, "sc")
+
+    def test_match_case_capture_pattern_binds_module(self):
+        # `case pattern as sc:` binds sc in the enclosing scope.
+        code = "match value:\n    case (x, y) as sc:\n        print(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_match_case_bare_capture_binds_module(self):
+        # `case sc:` (bare name in pattern position) is a capture — binds sc.
+        code = "match value:\n    case sc:\n        print(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_match_case_star_capture_binds_module(self):
+        # `case [head, *sc]:` — star capture binds sc.
+        code = "match value:\n    case [head, *sc]:\n        print(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_match_case_mapping_double_star_binds_module(self):
+        # `case {**sc}:` — mapping-rest binds sc.
+        code = "match value:\n    case {'k': v, **sc}:\n        print(sc)"
+        self._assert_blocked(code, "sc")
+
+    def test_match_body_binding_leaks_to_module(self):
+        # Bindings inside a case body execute at module scope.
+        code = "match value:\n    case 1:\n        sc = compute()"
+        self._assert_blocked(code, "sc")
+
+
 
 class TestFalsePositivesGuarded(unittest.TestCase):
     """These SHOULD NOT be blocked — over-blocking would break Opus workflow."""
@@ -308,15 +364,32 @@ class TestFalsePositivesGuarded(unittest.TestCase):
             "sc as substring in longer name",
         )
 
-    def test_walrus_operator_reserved_name_flagged_or_ok(self):
-        # NamedExpr (walrus) — Python 3.8+. `(sc := 42)` binds sc in the
-        # enclosing scope. If at module level, this SHOULD shadow.
-        # Not currently detected — expr statements aren't scanned. Document as
-        # a KNOWN LIMITATION here; add coverage if we ever see it in the wild.
-        code = "if (sc := 42):\n    print(sc)"
-        # Accept either behavior — this is a documentation lock, not a strict
-        # requirement (walrus is rare in diagnostic code)
-        _detect_kernel_global_shadow(code)  # just verify no crash
+    # ─── PR-35 Ahmed review — walrus scope-boundary false-positive guards ─
+
+    def test_walrus_inside_function_body_ok(self):
+        # Walrus inside a def body is function-local — MUST NOT be flagged.
+        code = "def foo():\n    if (sc := compute()):\n        return sc"
+        self._assert_ok(code, "walrus inside def body is function-local")
+
+    def test_walrus_inside_lambda_ok(self):
+        # Lambda body is its own scope.
+        code = "f = lambda: (sc := 42)"
+        self._assert_ok(code, "walrus in lambda body")
+
+    def test_walrus_inside_class_body_ok(self):
+        # Class body is a scope; names inside stay on the class, not module.
+        code = "class Foo:\n    if (sc := 42):\n        pass"
+        self._assert_ok(code, "walrus inside class body")
+
+    def test_match_inside_function_body_ok(self):
+        # Whole match statement inside a def is function-local.
+        code = (
+            "def foo():\n"
+            "    match value:\n"
+            "        case x as sc:\n"
+            "            return sc"
+        )
+        self._assert_ok(code, "match inside function body")
 
 
 class TestErrorMessageQuality(unittest.TestCase):
