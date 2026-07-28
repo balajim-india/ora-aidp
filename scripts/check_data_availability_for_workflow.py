@@ -36,11 +36,14 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from aidp_executor import AIDPSession
+from aidp_executor import AIDPSession, get_oci_signer
 from build_dag_from_workflow import (
     fetch_job_definition,
     extract_tasks_from_job,
 )
+from data_check_extract import extract_from_notebook
+
+import requests as _http_requests  # local notebook fetch via AIDP downloadFileMeta
 
 # ─── Defaults ───────────────────────────────────────────────────────
 
@@ -310,220 +313,115 @@ def parse_cluster_json(output: str) -> dict:
 
 # ─── Data Reference Extraction ──────────────────────────────────────
 
-async def extract_data_refs(session, notebook_paths: list) -> dict:
-    """Extract storage paths and table references from notebooks on cluster.
+def _download_notebook_json(signer, aidp_base: str, lake_ocid: str,
+                            workspace_id: str, aidp_path: str) -> dict:
+    """Download a notebook from AIDP workspace via `downloadFileMeta` + PAR
+    URL and return the parsed JSON. Returns None on any failure — caller
+    treats missing notebooks as empty extraction (matches prior scanner
+    behaviour where a missing file silently skipped).
 
-    Returns per-notebook dict:
+    All I/O is via the AIDP `/actions/downloadFileMeta` endpoint (same
+    pattern used by `scripts/enumerate_and_download.py`) — no cluster,
+    no FUSE, no `os.path.exists` on `/Workspace`.
+    """
+    # AIDP downloadFileMeta expects the workspace-relative path (no
+    # leading /Workspace/). Strip if present.
+    p = aidp_path
+    if p.startswith("/Workspace/"):
+        p = p[len("/Workspace/"):]
+    elif p.startswith("/"):
+        p = p[1:]
+    if not p.endswith(".ipynb"):
+        p = p + ".ipynb"
+
+    url = f"{aidp_base}/dataLakes/{lake_ocid}/workspaces/{workspace_id}/actions/downloadFileMeta"
+    headers = {"Content-Type": "application/json", "path": p, "type": "NOTEBOOK"}
+    try:
+        r = _http_requests.post(url, auth=signer, headers=headers, data="", timeout=30)
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    par_url = (r.json() or {}).get("parUrl")
+    if not par_url:
+        return None
+    try:
+        r2 = _http_requests.get(par_url, timeout=60)
+    except Exception:
+        return None
+    if r2.status_code != 200:
+        return None
+    try:
+        return json.loads(r2.content)
+    except Exception:
+        return None
+
+
+async def extract_data_refs(session, notebook_paths: list,
+                            aidp_base: str = None, lake_ocid: str = None,
+                            workspace_id: str = None,
+                            oci_profile: str = DEFAULT_OCI_PROFILE) -> dict:
+    """Extract storage paths and table references from notebooks LOCALLY.
+
+    Downloads each notebook via the AIDP workspace API (not the cluster's
+    FUSE mount) and runs the extraction in-process via
+    `data_check_extract.extract_from_notebook`. Cluster session is still
+    accepted for API compatibility but is not used here — cluster is only
+    needed later in `classify_refs_on_cluster` for existence checks.
+
+    Returns per-notebook dict (unchanged public shape + new fields):
     {
         notebook_path: {
-            "paths": [{"path": str, "usage": "read"|"write"|"unknown"}],
-            "tables": [{"table": str, "usage": "read"|"write"|"unknown"}],
-            "unresolved": [str],  # dynamic/parameterized paths
+            "paths": [str, ...],
+            "tables": [str, ...],
+            "unresolved": [str, ...],   # variable-based reads + f-string URLs
+            "python_imports": [str, ...],
+            "scala_imports": [str, ...],
+            "spark_reads": [{"api", "arg", "arg_is_literal"}, ...],   # NEW
+            "spark_writes": [{"api", "arg", "arg_is_literal"}, ...],  # NEW
+            "boto3_s3": [str, ...],     # NEW: boto3.client('s3') sightings
         }
     }
     """
-    paths_json = json.dumps(notebook_paths)
-    result = await session.execute(f"""
-import json, os, re
-
-notebook_paths = {paths_json}
-all_data = {{}}
-
-for nb_path in notebook_paths:
-    # Try path variants
-    candidates = [nb_path]
-    if not nb_path.startswith("/Workspace"):
-        candidates.append("/Workspace" + nb_path)
-    if not nb_path.endswith(".ipynb"):
-        candidates = [c + ".ipynb" for c in candidates] + candidates
-
-    nb_data = {{"cells_source": "", "paths": [], "tables": [], "unresolved": [],
-                "python_imports": [], "scala_imports": []}}
-
-    for path in candidates:
-        if not os.path.exists(path):
+    # Resolve auth + endpoints from module defaults if caller didn't pass
+    aidp_base = aidp_base or f"https://aidp.ap-mumbai-1.oci.oraclecloud.com/20240831"
+    lake_ocid = lake_ocid or DEFAULT_LAKE_OCID
+    workspace_id = workspace_id or DEFAULT_WORKSPACE_ID
+    _, signer = get_oci_signer(oci_profile)
+    # ── Local extraction — no cluster round-trip ─────────────────────
+    # Each notebook is fetched via AIDP downloadFileMeta (bounded, ~200ms/nb)
+    # and parsed in-process by `data_check_extract.extract_from_notebook`.
+    # Cluster session is kept on the parameter for API compatibility with
+    # existing callers but is not used here — the extraction is pure Python
+    # regex + state-machine work that has no reason to run on a cluster.
+    #
+    # This replaced a ~200-line f-string that was inlined into
+    # `session.execute()` and had 3 historical bugs (comment stripper eating
+    # URLs, variable-based `spark.read/write` calls not captured,
+    # boto3.client('s3') not detected). See `scripts/data_check_extract.py`
+    # and `tests/test_check_data_availability.py` for the rewrite.
+    classified: dict = {}
+    for nb_path in notebook_paths:
+        nb_json = _download_notebook_json(signer, aidp_base, lake_ocid, workspace_id, nb_path)
+        if nb_json is None:
+            # Notebook missing / unreadable — preserve empty entry to match
+            # historical scanner's silent-skip behaviour.
+            classified[nb_path] = {
+                "paths": [], "tables": [], "unresolved": [],
+                "python_imports": [], "scala_imports": [],
+                "spark_reads": [], "spark_writes": [], "boto3_s3": [],
+            }
             continue
-        try:
-            with open(path) as fh:
-                nb = json.load(fh)
-            def _strip_comments(code):
-                # Remove multi-line: Python triple-quotes and Scala /* */
-                code = re.sub(r'(\\\"\\\"\\\"[\\s\\S]*?\\\"\\\"\\\")', '', code)
-                code = re.sub(r"(\\\'\\\'\\\'[\\s\\S]*?\\\'\\\'\\\')", '', code)
-                code = re.sub(r'/\\*[\\s\\S]*?\\*/', '', code)
-                # Remove single-line: Python # and Scala //
-                code = re.sub(r'#[^\\n]*', '', code)
-                code = re.sub(r'//[^\\n]*', '', code)
-                return code
-
-            # Notebook default language (Jupyter/Databricks metadata).
-            default_lang = (nb.get("metadata", {{}}).get("language_info", {{}}).get("name", "") or "python").lower()
-            all_source = ""
-            for cell in nb.get("cells", []):
-                raw_src = "".join(cell.get("source", []))
-                # Databricks marks a non-default-language cell with a leading
-                # %scala/%python/%sql/%r magic. Some exports wrap the whole cell
-                # body as "# MAGIC <code>" — recover the real code first, else
-                # _strip_comments would delete every line.
-                if "# MAGIC" in raw_src or "#MAGIC" in raw_src:
-                    raw_src = "\\n".join(
-                        (re.match(r'^#\\s*MAGIC ?(.*)$', l).group(1)
-                         if re.match(r'^#\\s*MAGIC', l) else l)
-                        for l in raw_src.splitlines()
-                    )
-                # Per-cell language overrides the notebook default. This is the
-                # authoritative signal — Databricks encodes a cell's language as
-                # this magic, there is no separate per-cell language field.
-                cell_lang = default_lang
-                _first = next((l.strip() for l in raw_src.splitlines() if l.strip()), "")
-                _lm = re.match(r'^%(\\w+)', _first)
-                if _lm:
-                    _lang = _lm.group(1).lower()
-                    cell_lang = {{"py": "python", "python": "python", "scala": "scala",
-                                 "sql": "sql", "r": "r"}}.get(_lang, _lang)
-                src = _strip_comments(raw_src)
-                all_source += src + "\\n"
-
-                # S3 paths
-                for m in re.findall(r's3[a]?://[\\w\\-\\.]+/[\\w\\-\\./]*', src):
-                    nb_data["paths"].append(m)
-                # OCI paths
-                for m in re.findall(r'oci://[\\w\\-\\.]+@[\\w]+/[\\w\\-\\./]*', src):
-                    nb_data["paths"].append(m)
-                # DBFS paths
-                for m in re.findall(r'dbfs:/[\\w\\-\\./]+', src):
-                    nb_data["paths"].append(m)
-                # /mnt paths
-                for m in re.findall(r'/mnt/[\\w\\-\\./]+', src):
-                    nb_data["paths"].append(m)
-                # Volume paths
-                for m in re.findall(r'/Volumes/[\\w\\-\\./]+', src):
-                    nb_data["paths"].append(m)
-
-                # Tables: look for table references in SQL keywords and Spark API calls only.
-                # Scanning all dotted identifiers picks up too much noise (method calls,
-                # email addresses, Java API calls, column references, etc.)
-                _qt = chr(39) + chr(34)
-                _SKIP_LINE = ("self", "spark", "dbutils", "sc", "np", "pd", "plt")
-
-                for line in src.splitlines():
-                    stripped = line.strip()
-                    # Skip Python imports: "from X.Y import ..." or "import X.Y"
-                    if re.match(r'^(?:from|import)\\s+', stripped, re.IGNORECASE) and 'import' in stripped:
-                        continue
-                    # SQL keywords: FROM, JOIN, INTO, TABLE, OVERWRITE
-                    for m in re.findall(r'(?:FROM|JOIN|INTO|TABLE|OVERWRITE)\\s+(\\w+\\.\\w+)', line, re.IGNORECASE):
-                        if m.split(".")[0] not in _SKIP_LINE:
-                            nb_data["tables"].append(m)
-                # Spark API: spark.table("schema.table"), spark.read.table("schema.table")
-                for m in re.findall(r"spark\\.(?:sql|table|read\\.table)\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
-                    nb_data["tables"].append(m)
-                # saveAsTable("schema.table")
-                for m in re.findall(r"\\.saveAsTable\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
-                    nb_data["tables"].append(m)
-                # insertInto("schema.table")
-                for m in re.findall(r"\\.insertInto\\s*\\(\\s*[" + _qt + r"]([\\w]+\\.[\\w]+)", src):
-                    nb_data["tables"].append(m)
-
-                # Detect unresolved/parameterized paths (f-strings with variables)
-                _fpat = r"f[" + _qt + r"]((?:s3|oci|dbfs|/mnt|/Volumes)[^" + _qt + r"]*)[" + _qt + r"]"
-                for m in re.findall(_fpat, src):
-                    if "{{" in m:
-                        nb_data["unresolved"].append(m)
-
-                # Python imports: "from X import ..." or "import X"
-                # Standard library + common pre-installed packages on Spark clusters
-                _SKIP_PY = {{"os", "sys", "json", "re", "math", "time", "datetime",
-                           "collections", "functools", "itertools", "typing", "abc",
-                           "io", "copy", "pickle", "csv", "pathlib", "shutil", "hashlib",
-                           "base64", "uuid", "socket", "http", "urllib", "logging",
-                           "warnings", "subprocess", "multiprocessing", "threading",
-                           "importlib", "operator", "string", "struct", "enum",
-                           "contextlib", "textwrap", "traceback", "inspect", "gc",
-                           "signal", "tempfile", "glob", "fnmatch", "stat",
-                           "builtins", "__future__", "array", "bisect", "heapq",
-                           "decimal", "fractions", "random", "statistics",
-                           "pprint", "reprlib", "types", "weakref",
-                           "codecs", "unicodedata", "locale", "gettext",
-                           "argparse", "configparser", "secrets", "hmac",
-                           "xml", "html", "email", "mimetypes",
-                           "concurrent", "asyncio", "queue",
-                           "ctypes", "platform", "sysconfig",
-                           "unittest", "doctest", "pdb",
-                           "zipfile", "gzip", "bz2", "lzma", "tarfile",
-                           "sqlite3", "dbm", "shelve",
-                           "IPython", "ipykernel", "ipywidgets",
-                           # Common pre-installed on Spark/AIDP clusters
-                           "pyspark", "pandas", "numpy", "scipy", "sklearn",
-                           "matplotlib", "seaborn", "plotly",
-                           "pyarrow", "koalas", "delta",
-                           "mlflow", "hyperopt",
-                           "requests", "boto3", "botocore",
-                           "oci", "azure", "google",
-                           "py4j", "six", "dateutil", "pytz",
-                           "setuptools", "pip", "pkg_resources", "wheel"}}
-                # JVM namespace roots — secondary guard for python cells in case
-                # the notebook language metadata is wrong/missing.
-                _JVM_ROOTS = {{"java", "javax", "scala", "com", "org", "net", "io", "akka"}}
-                for line in src.splitlines():
-                    stripped = line.strip()
-                    if cell_lang == "python":
-                        # Python: "from X.Y import ..." or "import X"
-                        py_from = re.match(r'^from\\s+([\\w\\.]+)\\s+import', stripped)
-                        py_imp = re.match(r'^import\\s+([\\w\\.]+)', stripped)
-                        if py_from:
-                            top = py_from.group(1).split(".")[0]
-                            if top not in _SKIP_PY and top not in _JVM_ROOTS:
-                                nb_data["python_imports"].append(py_from.group(1))
-                        elif py_imp:
-                            top = py_imp.group(1).split(".")[0]
-                            if top not in _SKIP_PY and top not in _JVM_ROOTS:
-                                nb_data["python_imports"].append(py_imp.group(1))
-                    elif cell_lang == "scala":
-                        # In a Scala cell, any `import X` is a Scala/JVM import.
-                        sc_imp = re.match(r'^import\\s+([\\w\\.]+)', stripped)
-                        if sc_imp:
-                            nb_data["scala_imports"].append(sc_imp.group(1))
-                    # JVM access via spark._jvm works from any language (e.g. PySpark)
-                    for jvm_m in re.findall(r'spark\\._jvm\\.([\\w\\.]+)', stripped):
-                        nb_data["scala_imports"].append(jvm_m)
-
-            nb_data["cells_source"] = all_source
-            nb_data["paths"] = list(set(nb_data["paths"]))
-            nb_data["tables"] = list(set(nb_data["tables"]))
-            nb_data["unresolved"] = list(set(nb_data["unresolved"]))
-            nb_data["python_imports"] = list(set(nb_data["python_imports"]))
-            nb_data["scala_imports"] = list(set(nb_data["scala_imports"]))
-        except:
-            pass
-        break
-
-    all_data[nb_path] = nb_data
-
-print(json.dumps({{k: {{"paths": v["paths"], "tables": v["tables"],
-                        "unresolved": v["unresolved"],
-                        "python_imports": v.get("python_imports", []),
-                        "scala_imports": v.get("scala_imports", []),
-                        "source_len": len(v.get("cells_source", ""))}}
-                   for k, v in all_data.items()}}))
-""", timeout=120)
-    output = unwrap_outputs(result.get("outputs", []))
-    try:
-        raw = parse_cluster_json(output)
-    except Exception:
-        print(f"ERROR parsing extraction output: {output[:500]}")
-        return {}
-
-    # Now get full source for read/write classification
-    # (source was too large to return in JSON, so we classify on cluster)
-    classified = {}
-    for nb_path, data in raw.items():
+        agg = extract_from_notebook(nb_json)
         classified[nb_path] = {
-            "paths": data["paths"],
-            "tables": data["tables"],
-            "unresolved": data.get("unresolved", []),
-            "python_imports": data.get("python_imports", []),
-            "scala_imports": data.get("scala_imports", []),
+            "paths": agg["paths"],
+            "tables": agg["tables"],
+            "unresolved": agg["unresolved"],
+            "python_imports": agg["python_imports"],
+            "scala_imports": agg["scala_imports"],
+            "spark_reads": agg["spark_reads"],
+            "spark_writes": agg["spark_writes"],
+            "boto3_s3": agg["boto3_s3"],
         }
     return classified
 
@@ -786,6 +684,31 @@ print(json.dumps(results))
         return {}
 
 
+def _scala_class_forname_candidates(cls: str) -> list:
+    """Return the ordered list of Class.forName candidates to try for `cls`.
+
+    The extractor's `spark._jvm.<chain>` regex greedily captures method
+    invocations and static-field / nested-object accesses alongside the class
+    name, e.g. `spark._jvm.com.foo.Utils.getDate(ts)` yields
+    ``"com.foo.Utils.getDate"`` — a method chain that Class.forName can never
+    resolve. To handle that (plus Scala-object.method chains like
+    ``functions.col``) without a fragile lowercase-tail heuristic in the
+    extractor, also try the one-segment-shorter form.
+
+    Candidates, in order:
+      1. `cls`             — as extracted (matches bare classes)
+      2. `cls$`            — Scala object form for `cls`
+      3. `cls[:-last]`     — parent (matches method / static-field chains) if ≥ 2 segments remain
+      4. `cls[:-last]$`    — Scala object form for the parent
+    """
+    cands = [cls, cls + "$"]
+    if "." in cls:
+        trimmed = cls.rsplit(".", 1)[0]
+        if "." in trimmed:  # need at least X.Y to be a plausible FQN
+            cands.extend([trimmed, trimmed + "$"])
+    return cands
+
+
 async def check_libraries(session, python_imports: list, scala_imports: list) -> dict:
     """Check library availability on cluster. Auto-installs missing Python packages via pip.
 
@@ -912,8 +835,16 @@ for cls in sc_imports:
     # Core platform classes are guaranteed present.
     if cls.startswith(_CORE_JVM):
         continue
+    # Candidate list — MUST match _scala_class_forname_candidates() on the
+    # laptop side (that helper is the unit-tested source of truth). Handles
+    # extractor-captured method chains + Scala-object.method forms.
+    _cands = [cls, cls + "$"]
+    if "." in cls:
+        _trim = cls.rsplit(".", 1)[0]
+        if "." in _trim:
+            _cands += [_trim, _trim + "$"]
     loaded = False
-    for cand in (cls, cls + "$"):  # try class, then Scala object form
+    for cand in _cands:
         try:
             spark._jvm.java.lang.Class.forName(cand)
             loaded = True

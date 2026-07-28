@@ -174,6 +174,223 @@ _PIP_MAGIC_RE = re.compile(
     re.MULTILINE,
 )
 
+# ─── Fix 7c-ext (2026-07-28): subprocess / os.system pip install detection ─
+#
+# Rationale — Model_Monitoring_Generic_Job 2026-07-27 hang:
+#   Customer notebook `001_library_importing.ipynb` had:
+#       def import_libraries():
+#         try:
+#           from slack_sdk.webhook import WebhookClient
+#           ...
+#         except:
+#           for lib in ["slack_sdk", "knockknock", "openpyxl"]:
+#             try:
+#               subprocess.check_call([sys.executable, '-m', 'pip', 'install', lib])
+#             except: ...
+#           import_libraries()   # RECURSION on failure
+#
+#   The `_PIP_MAGIC_RE` above only catches `%pip` / `!pip` — NOT subprocess-based
+#   pip invocation. So slack_sdk/knockknock/openpyxl never made it into
+#   pip_deps.txt, the cluster libs didn't have them, and the notebook's
+#   runtime subprocess.check_call fired against AIDP (no outbound). Result:
+#   17-minute cell hang, until manual cluster-library patch broke the loop.
+#
+#   These regexes catch the additional pip-install patterns so their package
+#   specs are aggregated into the same pip_deps.txt as %pip installs, then
+#   installed on the cluster at export time.
+
+# subprocess.<method>([..., 'pip', 'install', <arg1>, <arg2>, ...])
+# Matches: check_call, check_output, run, call, Popen
+# Captures the FULL arg list content (between the outer brackets) so a
+# downstream parser can extract literal string args after 'install'.
+_SUBPROCESS_PIP_RE = re.compile(
+    r"""subprocess\.(?:check_call|check_output|run|call|Popen)\s*\(\s*
+        \[                                  # start of arg list
+        ([^\[\]]*?                          # args (non-nested; nested lists rare)
+        ['"]pip['"]\s*,\s*['"]install['"]   # anchor tokens
+        [^\[\]]*?)                          # remaining args
+        \]""",
+    re.VERBOSE | re.DOTALL,
+)
+
+# os.system("pip install X Y")   or   os.system(f"pip install {var}")
+# Captures the string content — parser then finds 'pip install' inside.
+_OS_SYSTEM_PIP_RE = re.compile(
+    r"""os\.system\s*\(\s*[fFrRbB]{0,2}['"]([^'"]*?pip\s+install\s+[^'"]+)['"]\s*\)""",
+)
+
+# pip.main(['install', ...]) — rare but seen in older notebooks. Two forms:
+#   pip.main(['install', 'X'])                     — positional
+#   pip.main(args=['install', 'X'])                — kwarg (P2-4 fix)
+# The optional `args=` prefix accommodates both.
+_PIP_MAIN_RE = re.compile(
+    r"""pip\.main\s*\(\s*(?:args\s*=\s*)?\[\s*['"]install['"]\s*,\s*([^\[\]]*?)\]""",
+    re.DOTALL,
+)
+
+
+def _is_static_pkg_spec(spec: str) -> bool:
+    """Reject specs that contain f-string interpolation placeholders — they
+    aren't valid pip identifiers and would fail at cluster install time.
+    Also reject empty, whitespace-only, and specs that look like URIs
+    (http://, git+, etc. are legitimate pip specs but not our target here —
+    keep this filter narrow to interpolations only)."""
+    if not spec or not spec.strip():
+        return False
+    # `{name}` / `{name!r}` / nested braces → f-string interpolation
+    if "{" in spec or "}" in spec:
+        return False
+    return True
+
+
+def _parse_subprocess_pip_args(arg_list_text: str) -> List[str]:
+    """Extract package specs from a subprocess pip install arg list.
+
+    Input is the raw text between the outer `[` and `]` — e.g.
+    `sys.executable, '-m', 'pip', 'install', 'slack_sdk', '--quiet'`.
+
+    Strategy: pull every quoted string literal, drop tokens up to and
+    including 'install', then filter flags (--quiet, -U, etc.) and
+    non-package tokens (sys.executable, '-m', 'pip'). Reject f-string
+    interpolation specs (`{lib}==...`) — those aren't valid pip
+    identifiers and would poison pip_deps.txt.
+    """
+    # Extract all quoted string literals (single or double).
+    literals = re.findall(r"""['"]([^'"]*)['"]""", arg_list_text)
+    if not literals:
+        return []
+    try:
+        install_idx = literals.index("install")
+    except ValueError:
+        return []
+    tail = literals[install_idx + 1:]
+    specs = []
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if not tok:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            if tok in ("-r", "--requirement", "-e", "--editable",
+                       "-c", "--constraint", "-f", "--find-links",
+                       "-i", "--index-url", "--extra-index-url"):
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok in ("pip", "-m", "python", "python3"):
+            i += 1
+            continue
+        if _is_static_pkg_spec(tok):
+            specs.append(tok)
+        i += 1
+    return specs
+
+
+def _extract_subprocess_pip_specs(src: str) -> List[str]:
+    """Scan a cell source for subprocess.<method>([...pip install...]) calls
+    and return the aggregated package specs.
+
+    Also catches the common variable-list-in-loop pattern:
+      libraries = ["slack_sdk", "knockknock", "openpyxl"]
+      for lib in libraries:
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', lib])
+    → returns ['slack_sdk', 'knockknock', 'openpyxl'].
+    """
+    specs: List[str] = []
+
+    # Case A: literal arg list directly in subprocess call.
+    for m in _SUBPROCESS_PIP_RE.finditer(src):
+        specs.extend(_parse_subprocess_pip_args(m.group(1)))
+
+    # Case B: variable loop pattern. Detection:
+    #   1. Find `NAME = [<literal string list>]`
+    #   2. If we find a `subprocess.<...>(...pip install <LOOPVAR>...)` where
+    #      LOOPVAR came from `for LOOPVAR in NAME:`, extract the list.
+    # A conservative, common-shape detector — covers the exact Navi case
+    # without a full AST walker.
+    _list_re = re.compile(
+        r"""(\w+)\s*=\s*\[\s*((?:['"][^'"]*['"]\s*,?\s*)+)\]""",
+        re.MULTILINE,
+    )
+    # `for LV in NAME:` — LV and NAME are bare identifiers. Extended-form
+    # iterables (sorted(libs), libs[:2], libs.values(), func(x)) are NOT
+    # matched here — those are P2 gaps documented in the review. Adding a
+    # generic expression matcher risks over-matching (false positives via
+    # substring like `for lib in libs.something():`), so keep the shape
+    # narrow — deterministic tools optimize for zero false positives over
+    # marginal recall.
+    _for_re = re.compile(
+        r"""for\s+(\w+)\s+in\s+(\w+)\s*:""",
+    )
+    # 1. Build name → [specs] map for all string-only list literals.
+    name_to_items: dict = {}
+    for m in _list_re.finditer(src):
+        name = m.group(1)
+        items = re.findall(r"""['"]([^'"]*)['"]""", m.group(2))
+        if items:
+            name_to_items[name] = items
+    if not name_to_items:
+        return specs
+    # 2. Any `for LV in NAME:` block that contains a subprocess call whose
+    # arg list has LV as an UNQUOTED argument AFTER 'install'?
+    #
+    # P2-1 fix: the loose "loop_var in block" check false-positives on
+    # short LVs (e.g. `for i in xs: print(i)` + unrelated subprocess pip
+    # → 'i' matched by `\bi\b` inside `print(i)`). Stricter test — LV must
+    # appear as an unquoted arg to the pip install call itself, which is
+    # the concrete signal that the loop feeds the subprocess.
+    for m in _for_re.finditer(src):
+        loop_var, name = m.group(1), m.group(2)
+        if name not in name_to_items:
+            continue
+        # Search the 500 chars after the `for` line for a subprocess pip
+        # install call whose arg list contains LV as an unquoted arg.
+        block = src[m.end() : m.end() + 500]
+        matched = False
+        for spm in _SUBPROCESS_PIP_RE.finditer(block):
+            args_text = spm.group(1)
+            # Split on comma at top level (list is flat — no nested lists).
+            # Discard string literals + boilerplate, then check for an
+            # unquoted `loop_var` argument.
+            # An unquoted arg is a bare identifier surrounded by `,`/`[`/`]`.
+            # Match: `, LV ,` or `, LV ]` or `[ LV ,` etc.
+            arg_re = re.compile(
+                r"(?:^|,)\s*" + re.escape(loop_var) + r"\s*(?:,|$)",
+            )
+            if arg_re.search(args_text):
+                matched = True
+                break
+        if matched:
+            specs.extend(name_to_items[name])
+    return specs
+
+
+def _extract_os_system_pip_specs(src: str) -> List[str]:
+    """os.system("pip install X Y") → ['X', 'Y']."""
+    specs: List[str] = []
+    for m in _OS_SYSTEM_PIP_RE.finditer(src):
+        # Reuse the shared pip-args parser via a leading 'pip install' token
+        # stripped off; only pass the packages.
+        text = m.group(1)
+        # Take everything after 'pip install' (which the regex already matched).
+        pip_idx = text.lower().find("pip install")
+        if pip_idx < 0:
+            continue
+        args_text = text[pip_idx + len("pip install"):].strip()
+        specs.extend(_parse_pip_install_line(args_text))
+    return specs
+
+
+def _extract_pip_main_specs(src: str) -> List[str]:
+    """pip.main(['install', 'X', ...]) → ['X', ...]."""
+    specs: List[str] = []
+    for m in _PIP_MAIN_RE.finditer(src):
+        # Content is the args AFTER 'install',' — parse quoted literals.
+        specs.extend(re.findall(r"""['"]([^'"]*)['"]""", m.group(1)))
+    return [s for s in specs if _is_static_pkg_spec(s) and not s.startswith("-")]
+
 
 def _parse_pip_install_line(args_text: str) -> List[str]:
     """Parse a pip install command's arguments into package specs.
@@ -204,7 +421,8 @@ def _parse_pip_install_line(args_text: str) -> List[str]:
         # Trailing shell operators / semicolons / comments cut the spec off.
         if tok.startswith("#") or tok in (";", "&&", "||"):
             break
-        specs.append(tok)
+        if _is_static_pkg_spec(tok):
+            specs.append(tok)
         i += 1
     return specs
 
@@ -237,6 +455,20 @@ def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str)
                     if spec and spec not in seen_specs:
                         seen_specs.add(spec)
                         referenced_by.append(f"{dbx_path}:cell{i}")
+
+            # Fix 7c-ext (2026-07-28): also detect subprocess pip install,
+            # os.system("pip install ..."), and pip.main() patterns. Catches
+            # runtime self-install patterns (like the Navi
+            # `import_libraries()` recursion) so their packages get bundled
+            # into pip_deps.txt and installed as cluster libraries at
+            # export time — avoiding the 17-minute pip-hang on AIDP.
+            for extractor in (_extract_subprocess_pip_specs,
+                              _extract_os_system_pip_specs,
+                              _extract_pip_main_specs):
+                for spec in extractor(src):
+                    if spec and spec not in seen_specs:
+                        seen_specs.add(spec)
+                        referenced_by.append(f"{dbx_path}:cell{i}[non-magic]")
 
     if not seen_specs:
         return None

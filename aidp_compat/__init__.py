@@ -24,6 +24,8 @@ from aidp_compat.dbutils_shim import DBUtils
 from aidp_compat.display import display, displayHTML
 from aidp_compat.sql_magic import sql
 from aidp_compat.path_translator import translate_path, PathTranslator
+from aidp_compat import dbfs_open_hook as _dbfs_open_hook
+_dbfs_open_hook.install()  # idempotent — /dbfs/* open() fallback to /Volumes
 from aidp_compat.safe_io import (
     safe_pickle_dump, safe_pickle_load,
     safe_write_parquet, safe_save_as_table,
@@ -50,7 +52,7 @@ dbutils = DBUtils()
 
 # Single source of truth for the aidp_compat version. Both setup.py (build)
 # and scripts/cluster_lifecycle.py (target wheel path resolution) read this.
-__version__ = "0.5.5"
+__version__ = "0.5.6"
 __all__ = [
     "dbutils",
     "DBUtils",

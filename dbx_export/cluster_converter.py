@@ -562,6 +562,9 @@ def convert_dbx_cluster(
     shape_log_lines = [
         format_mapping_log_line("driver", driver_res),
         format_mapping_log_line("worker", worker_res),
+        f"[worker-count] DBX num_workers={new_cluster.get('num_workers')}, "
+        f"autoscale={new_cluster.get('autoscale')} -> AIDP autoscale "
+        f"[min={min_workers}, max={max_workers}]",
     ]
 
     name = sanitizer.sanitize_cluster_name(cluster_display_name, prefix)

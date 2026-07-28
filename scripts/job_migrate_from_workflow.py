@@ -190,6 +190,13 @@ async def main():
     parser.add_argument("--lake-ocid", default=DEFAULT_LAKE_OCID, required=DEFAULT_LAKE_OCID is None)
     parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID, required=DEFAULT_WORKSPACE_ID is None)
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE)
+    parser.add_argument("--oci-config-path",
+                        default="/Workspace/sachin-connection-keys/Config",
+                        help="Absolute /Workspace path to the OCI API-key config file "
+                             "consumed by the injected Scala `OciFs.ls` helper "
+                             "(ConfigFileAuthenticationDetailsProvider, profile=DEFAULT). "
+                             "Only affects notebooks that have `dbutils.fs.ls(...)` in a "
+                             "%scala cell — bare Python migrations are unaffected.")
     parser.add_argument("--bucket-mapping", default=None,
                         help="(Deprecated/ignored) OCI namespace mapping now comes from "
                              "config/oci_bucket_tenancy_mapping.json; the old "
@@ -421,6 +428,7 @@ async def main():
     jm.DATALAKE_OCID = args.lake_ocid
     jm.WORKSPACE_ID = args.workspace_id
     jm.OCI_PROFILE = args.oci_profile
+    jm.OCI_CONFIG_PATH = args.oci_config_path
     jm.OUTPUT_BASE = args.output_base
 
     # Load source-catalog → default name remap from the catalog manifest so

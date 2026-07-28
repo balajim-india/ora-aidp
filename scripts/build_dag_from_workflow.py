@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import json
 import os
+import posixpath
 import re
 import sys
 import uuid
@@ -245,7 +246,44 @@ print(json.dumps(status))
 
 # ─── %run Dependency Discovery ──────────────────────────────────────
 
-def _to_export_paths(norm_path, base_prefix):
+def _infer_source_prefix(tasks):
+    """Infer the source (dbx_export) base prefix from the common prefix of
+    task notebook paths.
+
+    Returns the longest prefix ending in "/notebooks" that all tasks share,
+    or None if no such common prefix exists.
+
+    Used to correctly strip the source base from resolved %run targets that
+    live under the source location (before the tool prepends the target
+    base). Without this, %run deps at /Workspace/<source-base>/notebooks/x
+    get double-prefixed when the source ≠ target — see the Sigmoid failure
+    (2026-07-28): the doubled path was
+      /Workspace/<TARGET>/notebooks/<SOURCE-base>/notebooks/GIT/.../imports.ipynb
+    """
+    paths = [t.get("notebook_path", "") for t in (tasks or []) if t.get("notebook_path")]
+    if not paths:
+        return None
+    # Use posixpath (not os.path) because AIDP workspace paths are always POSIX
+    # (`/Workspace/...`), independent of the host running this tool. Ahmed's
+    # PR-35 review (2026-07-28) caught the identical bug class that
+    # commit 239f6c9 fixed in build_dag._normalize_ws_path — on Windows,
+    # os.path.commonpath uses '\\' and returns garbage for POSIX inputs,
+    # making source_prefix silently None and re-introducing the very path-
+    # doubling this feature exists to prevent.
+    common = posixpath.commonpath(paths) if len(paths) > 1 else posixpath.dirname(paths[0])
+    if not common.startswith("/Workspace/"):
+        return None
+    # Only recognize the common prefix if it contains a "/notebooks" segment —
+    # dbx_export always uploads under <export-base>/notebooks/. If tasks live
+    # directly under /Workspace/foo/ (no notebooks/), we don't have a source
+    # base to strip and should fall through to /Workspace/ handling.
+    m = re.match(r'^(/Workspace/.*?/notebooks)(?:/|$)', common)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _to_export_paths(norm_path, base_prefix, source_prefix=None):
     """Map a normalized /Workspace/... notebook path to (original_path, migrated_path).
 
     original_path = the raw Databricks workspace path (/Workspace/<canonical>).
@@ -253,12 +291,29 @@ def _to_export_paths(norm_path, base_prefix):
                     (<base_prefix>/<canonical>), where base_prefix is
                     "<target-base>/notebooks".
 
-    Idempotent: a path already under base_prefix maps to itself for the
-    migrated form. `canonical` is the path with the /Workspace (or base) prefix
-    stripped, e.g. "/Users/foo@bar/nb.ipynb".
+    Resolution priority (matters when source ≠ target):
+      1. norm_path under `base_prefix` (already migrated / idempotent)   → strip base_prefix
+      2. norm_path under `source_prefix` (came from dbx_export location) → strip source_prefix
+      3. norm_path under /Workspace/ (raw Databricks path)               → strip /Workspace
+      4. Anything else (bare relative)                                    → keep, prepend "/"
+
+    `source_prefix` was added to fix path-doubling when the migration TARGET
+    differs from the SOURCE: without it, %run targets resolving under the
+    source location fell into the /Workspace/ branch, embedding the source
+    base name inside `canonical`, which then got re-prepended by base_prefix
+    → produced a path like /Workspace/<TARGET>/notebooks/<SOURCE>/notebooks/foo.
+
+    Backward compat: source_prefix=None preserves the original 2-arg behavior
+    exactly (the source_prefix branch is skipped). All existing 2-arg call
+    sites work unchanged.
     """
     if base_prefix and norm_path.startswith(base_prefix + "/"):
         canonical = norm_path[len(base_prefix):]            # -> /Users/...
+    elif source_prefix and source_prefix != base_prefix and norm_path.startswith(source_prefix + "/"):
+        # NEW: strip source-base for %run targets resolved to dbx_export location.
+        # The `source_prefix != base_prefix` guard avoids overlap with branch 1
+        # (when source == target, branch 1 already handled it).
+        canonical = norm_path[len(source_prefix):]
     elif norm_path.startswith("/Workspace/"):
         canonical = norm_path[len("/Workspace"):]           # -> /Users/...
     else:
@@ -274,13 +329,18 @@ def _to_export_paths(norm_path, base_prefix):
     return original, migrated
 
 
-async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
+async def discover_run_deps_for_tasks(session, tasks, base_prefix="", source_prefix=None):
     """For each task notebook, discover %run / notebook.run dependencies.
 
     Returns {task_key: [run_dep_entry, ...]}. Each entry records both the
     `original_path` (raw Databricks reference) and the migrated `path` (under
     the export base). Resolution, scanning and existence validation all happen
     against the migrated path — the raw copy is never relied upon.
+
+    `source_prefix` (optional) is the dbx_export base where the tasks CURRENTLY
+    live on the cluster. When TARGET (base_prefix) ≠ SOURCE (source_prefix),
+    resolved %run paths that fall under source_prefix are stripped correctly
+    to avoid double-prefixing. See `_to_export_paths` for the fallback order.
     """
     # Cache for external deps (shared across all tasks), keyed by migrated path.
     _ext_cache = {}
@@ -289,7 +349,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
     async def _resolve_dep(ref_path, depth):
         """Recursively resolve a single notebook's deps, on the migrated path."""
         norm = _normalize_ws_path(ref_path)
-        original, migrated = _to_export_paths(norm, base_prefix)
+        original, migrated = _to_export_paths(norm, base_prefix, source_prefix)
         if migrated in _ext_cache:
             return _ext_cache[migrated]
 
@@ -337,7 +397,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
             for child_path in child_runs:
                 child_path = _rewrite_embedded_workspace_ref(child_path)
                 c_norm = _normalize_ws_path(child_path)
-                c_original, c_migrated = _to_export_paths(c_norm, base_prefix)
+                c_original, c_migrated = _to_export_paths(c_norm, base_prefix, source_prefix)
                 if c_migrated in seen_children:
                     continue
                 seen_children.add(c_migrated)
@@ -368,7 +428,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
         unique_runs = []
         for target in direct_runs:
             target = _rewrite_embedded_workspace_ref(target)
-            _, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
+            _, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix, source_prefix)
             if t_migrated not in seen_targets:
                 seen_targets.add(t_migrated)
                 unique_runs.append(target)
@@ -376,7 +436,7 @@ async def discover_run_deps_for_tasks(session, tasks, base_prefix=""):
         task_deps = []
         for target in unique_runs:
             target = _rewrite_embedded_workspace_ref(target)
-            t_original, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix)
+            t_original, t_migrated = _to_export_paths(_normalize_ws_path(target), base_prefix, source_prefix)
             if t_migrated in all_task_paths:
                 task_deps.append({"original_path": t_original, "path": t_migrated,
                                   "location": "task", "exists": True, "nested_deps": []})
@@ -570,7 +630,7 @@ def build_execution_layers(tasks):
 
 
 def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix="",
-                   widget_reads=None, run_parameters=None):
+                   widget_reads=None, run_parameters=None, source_prefix=None):
     """Build manifest compatible with job_migrate.py.
 
     Uses the AIDP workflow's task structure + %run deps.
@@ -596,7 +656,7 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix="",
     for task in tasks:
         key = task["task_key"]
         path = task["notebook_path"]
-        original_path, _ = _to_export_paths(_normalize_ws_path(path), base_prefix)
+        original_path, _ = _to_export_paths(_normalize_ws_path(path), base_prefix, source_prefix)
 
         task_entry = {
             "task_key": key,
@@ -702,9 +762,13 @@ def build_manifest(job_name, tasks, layers, run_deps, job_data, base_prefix="",
             job_params[_wname] = _run_params[_wname]
             parameters_meta[_wname] = {"source": "run", "widget": True, "value_present": True}
         else:
-            # No value known — empty-string placeholder so operator sees the
-            # name in the DAG and can override in-file.
-            job_params[_wname] = ""
+            # No value known — record in parameters_meta only. Do NOT add an
+            # empty placeholder to job.parameters: downstream job_migrate.py
+            # merges job.parameters ON TOP of task.base_parameters, and an
+            # empty placeholder would silently WIPE a per-task value the
+            # operator set (e.g. a task-level dateStr). parameters_meta is
+            # the audit-trail slot and is not consumed as an override, so
+            # operator visibility is preserved without the wipe hazard.
             parameters_meta[_wname] = {"source": "empty:widget", "widget": True, "value_present": False}
 
     # 2) Include any run params that WEREN'T detected as widget reads.
@@ -780,6 +844,16 @@ async def main():
                              "If omitted, auto-derived from the first task's notebook path "
                              "in the workflow (regex: ^(/Workspace/.*?)/notebooks/). "
                              "Fails loud if derivation fails.")
+    parser.add_argument("--source-base", default=None,
+                        help="Source (dbx_export) base where the task notebooks CURRENTLY "
+                             "live on the cluster. Used to correctly strip the source "
+                             "prefix from %%run targets that resolve under it — without "
+                             "this, when --target-base ≠ source (typical when dbx_export "
+                             "and migration output go to different folders), %%run "
+                             "paths get double-prefixed. "
+                             "If omitted, auto-derived from the common prefix of task "
+                             "notebook paths ending at /notebooks. Safe to leave unset "
+                             "unless auto-derivation guesses wrong.")
     parser.add_argument("--params-from-run", default=None, metavar="RUN_KEY",
                         help="Fix 6: fetch the `parameters` from a prior successful AIDP job "
                              "run and populate the DAG's jobs[0].parameters with those "
@@ -842,6 +916,21 @@ async def main():
         _tb = "/Workspace/" + _tb.lstrip("/")
     base_prefix = _tb + "/notebooks"
 
+    # Auto-derive --source-base from task notebook paths' common prefix if not
+    # provided. `source_prefix` (= <source-base>/notebooks) is passed to
+    # _to_export_paths so it can strip the source location correctly when
+    # target ≠ source, preventing the path-doubling bug (2026-07-28 Sigmoid
+    # failure: /Workspace/<TARGET>/notebooks/<SOURCE>/notebooks/... ).
+    if args.source_base is None:
+        source_prefix = _infer_source_prefix(tasks)
+        if source_prefix and source_prefix != base_prefix:
+            print(f"Auto-derived --source-base: {source_prefix[:-len('/notebooks')]}")
+    else:
+        _sb = args.source_base.rstrip("/")
+        if not _sb.startswith("/Workspace"):
+            _sb = "/Workspace/" + _sb.lstrip("/")
+        source_prefix = _sb + "/notebooks"
+
     print(f"Found {len(tasks)} notebook task(s):")
     for t in tasks:
         deps_str = f" (depends: {', '.join(t['depends_on'])})" if t["depends_on"] else ""
@@ -869,7 +958,7 @@ async def main():
 
     # ── Step 4: Discover %run dependencies ──
     print("\nScanning %run dependencies...")
-    run_deps = await discover_run_deps_for_tasks(session, tasks, base_prefix)
+    run_deps = await discover_run_deps_for_tasks(session, tasks, base_prefix, source_prefix)
 
     # ── Step 4b (Fix 4): scan each task notebook for widget/parameter reads ──
     # This surfaces widget dependencies BEFORE migration starts. Reads that
@@ -944,7 +1033,8 @@ async def main():
     # ── Step 6: Build and write manifest ──
     manifest = build_manifest(job_name, tasks, layers, run_deps, job_data,
                               base_prefix, widget_reads=widget_reads,
-                              run_parameters=run_parameters)
+                              run_parameters=run_parameters,
+                              source_prefix=source_prefix)
 
     total_tasks = len(manifest["jobs"][0]["tasks"])
     print(f"\nJob: {job_name}")
