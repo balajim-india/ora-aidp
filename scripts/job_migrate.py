@@ -650,6 +650,14 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
 
 # ─── Cell Migration Prompt ────────────────────────────────────────────
 
+# TODO(credential-store): CELL_MIGRATE_PROMPT below embeds a hardcoded MLflow
+# tracking URI with inline credentials (see the `CRITICAL - MLFLOW` section,
+# currently `admin:...@mlflow-oci.prod.navi-sa.in`). Same rationale as
+# FIX_PROMPT in scripts/agent_migrate.py: cluster init is automated, so
+# env-var injection isn't a full replacement today. Move both to a
+# credential-store lookup (OCI Vault / AIDP secrets / customer-supplied
+# secret path) in a future release. Do NOT add this TODO INSIDE the prompt
+# string — Opus reads the prompt and may copy TODO text into customer code.
 CELL_MIGRATE_PROMPT = """You are migrating a single Databricks cell to OCI AIDP (Spark 3.5.0, Python 3.11).
 
 CRITICAL — NO EXECUTION-TIME SCAFFOLDING IN THE MIGRATED NOTEBOOK:
@@ -3128,6 +3136,75 @@ def _apply_s3_translations(source: str) -> str:
     return re.sub(r'\b(s3a?)://([^/\s"\']+)/([^\s"\']*)', _sub, source)
 
 
+# ── DBFS path translation (/dbfs/... and dbfs:/... → AIDP /Volumes mount) ──
+#
+# Databricks exposes DBFS at two path prefixes:
+#   /dbfs/FileStore/foo   — POSIX view (open(), pd.read_csv, os.path.exists)
+#   dbfs:/FileStore/foo   — Databricks scheme URI (dbutils.fs.ls, spark.read)
+# On AIDP the equivalent Volume mount is:
+#   /Volumes/{catalog}/{schema}/dbfs/FileStore/foo
+# (catalog/schema default to "default"; override via AIDP_DBFS_CATALOG /
+# AIDP_DBFS_SCHEMA / AIDP_DBFS_PREFIX env vars — same convention as the
+# runtime aidp_compat.translate_path helper for consistency).
+#
+# The regexes are anchored to avoid rewriting already-translated paths:
+#   /Volumes/default/default/dbfs/foo  →  no match (preceded by 't' of "default")
+#   /some/user/dbfs/x                  →  no match (preceded by 'r' of "user")
+# and to skip identifier substrings (dbfs_client, mydbfs) via the word-boundary
+# and lookahead constraints. Rewrites are done in-place on string literals —
+# raw substitution (no cell-position filter) matches the s3 rewriter's shape.
+_DBFS_SLASH_RE = re.compile(r'(?<![A-Za-z0-9_/])/dbfs(?=[/"\'\s]|$)')
+_DBFS_COLON_RE = re.compile(r'(?<![A-Za-z0-9_])dbfs:/')
+
+
+def _apply_dbfs_translations(source: str) -> str:
+    """Rewrite /dbfs/... and dbfs:/... path prefixes → AIDP /Volumes mount.
+
+    Statically translates DBFS path literals so notebooks running on AIDP find
+    the same data via the /Volumes/{catalog}/{schema}/dbfs mount that
+    aidp_compat.translate_path uses at runtime. Handles:
+      /dbfs/FileStore/foo   →  /Volumes/default/default/dbfs/FileStore/foo
+      dbfs:/FileStore/foo   →  /Volumes/default/default/dbfs/FileStore/foo
+      "/dbfs" + suffix      →  "/Volumes/default/default/dbfs" + suffix
+      f"/dbfs/{name}.csv"   →  f"/Volumes/default/default/dbfs/{name}.csv"
+      {"a": "/dbfs/x.pkl"}  →  {"a": "/Volumes/default/default/dbfs/x.pkl"}
+
+    Idempotent — the negative lookbehind blocks matches on already-translated
+    /Volumes/.../dbfs/ paths (previous char is 't' of "default", not a
+    path-boundary char).
+
+    Python cells only — %scala / %sql / %r / %sh / %md / %fs cells are
+    skipped (Scala path handling arrives via a separate rewriter).
+
+    Configurable via env vars (mirrors aidp_compat.translate_path):
+      AIDP_DBFS_CATALOG  (default: "default")
+      AIDP_DBFS_SCHEMA   (default: "default")
+      AIDP_DBFS_PREFIX   (default: "/Volumes/{catalog}/{schema}/dbfs")
+    """
+    if not source:
+        return source
+    if "/dbfs" not in source and "dbfs:/" not in source:
+        return source
+    if not _cell_is_python(source):
+        return source
+
+    catalog = os.environ.get("AIDP_DBFS_CATALOG", "default")
+    schema = os.environ.get("AIDP_DBFS_SCHEMA", "default")
+    target = os.environ.get(
+        "AIDP_DBFS_PREFIX",
+        f"/Volumes/{catalog}/{schema}/dbfs",
+    ).rstrip("/")
+
+    # /dbfs at a path-segment boundary → target (regex consumes only "/dbfs";
+    # the lookahead char stays in the output).
+    src = _DBFS_SLASH_RE.sub(target, source)
+    # dbfs:/ scheme URI → target + "/" (regex consumes "dbfs:/"). Bare "dbfs:"
+    # (no slash) is intentionally NOT rewritten so customer's own
+    # .replace("dbfs:", ...) or startswith("dbfs:") logic isn't broken.
+    src = _DBFS_COLON_RE.sub(target + "/", src)
+    return src
+
+
 # ── OCI namespace correction (mapping is the ONLY source of truth) ────────
 #
 # RULE (user-mandated): the OCI namespace for a bucket comes ALWAYS from the
@@ -4938,6 +5015,269 @@ def _comment_out_unsupported_magics(source: str) -> str:
     return _MPL_MAGIC_RE.sub(_sub, source)
 
 
+# ── Subprocess pip install rewriter (Fix 7c-ext L2, 2026-07-28) ────────
+#
+# Rationale — Model_Monitoring_Generic_Job 2026-07-27 hang:
+#   Customer notebook 001_library_importing.ipynb has an import_libraries()
+#   function that on ImportError does subprocess.check_call([sys.executable,
+#   '-m', 'pip', 'install', lib]) for each missing library, then RECURSES.
+#   On AIDP (restricted outbound), the pip subprocess is very slow. Migration
+#   was blocked for 17 minutes on this one cell until we manually installed
+#   the packages via cluster libraries API.
+#
+# The dbx_export side (Fix 7c-ext L1) now catches these patterns at export
+# time so the packages get bundled into pip_deps.txt and installed as cluster
+# libraries. This function is the defensive backstop: rewrite any residual
+# subprocess pip-install invocations in %python cells to a no-op so even if
+# L1 missed a variant, the migration doesn't stall on runtime pip.
+#
+# Semantics:
+#   - Only rewrites subprocess.<check_call|check_output|run|call|Popen>(
+#     [..., 'pip', 'install', ...]) patterns.
+#   - Skips inactive positions (string literals, comments) via a Python
+#     active-position scanner.
+#   - Preserves the containing try/except/for structure. The rewrite
+#     substitutes the subprocess call itself, not the surrounding code.
+#   - Combined with L1 (package pre-installed on cluster), the customer's
+#     `try: import X` block succeeds first time — the rewrite is invisible.
+#   - Without L1 (defensive fallback), the rewrite prevents the hang but
+#     the subsequent `import X` still fails — Opus takes over cleanly.
+
+# Anchor regex — finds the START of a subprocess pip-install call. The tail
+# (from `\[...\]` through the matching `)` of the outer call) is found by a
+# separate paren-balance walk in _rewrite_subprocess_pip_install so nested
+# kwarg calls like `env=os.environ.copy()` don't confuse a naive `[^)]*?`.
+_SUBPROCESS_PIP_ANCHOR_RE = re.compile(
+    r"""subprocess\.(?:check_call|check_output|run|call|Popen)\s*\(\s*
+        \[([^\[\]]*?)\]""",   # capture the arg-list content (no nested lists)
+    re.VERBOSE | re.DOTALL,
+)
+
+# Simpler: os.system('pip install …') — a single string arg, no nested parens
+# possible from the pip-command side (the string cannot contain `)` without
+# breaking Python syntax anyway; the outer `)` closes the os.system call).
+_OS_SYSTEM_PIP_INSTALL_RE = re.compile(
+    r"""os\.system\s*\(\s*[fFrRbB]{0,2}['"][^'"]*?pip\s+install\s+[^'"]+['"]\s*\)""",
+)
+
+
+def _find_matching_paren(src: str, open_idx: int) -> int:
+    """Given the index of an opening `(` in src, return the index of the
+    matching `)`. Skips over parens inside string literals and comments.
+    Returns -1 if no match found."""
+    assert src[open_idx] == "("
+    depth = 1
+    i = open_idx + 1
+    n = len(src)
+    while i < n:
+        c = src[i]
+        # Comment — skip to end of line
+        if c == "#":
+            j = src.find("\n", i)
+            i = n if j == -1 else j + 1
+            continue
+        # Triple-quoted string (both flavours)
+        if (c in ('"', "'") and i + 2 < n and src[i + 1] == c and src[i + 2] == c):
+            marker = c * 3
+            j = src.find(marker, i + 3)
+            i = n if j == -1 else j + 3
+            continue
+        # Single-quoted string (escape-aware, terminates on unescaped newline
+        # to match Python's single-line-string semantics)
+        if c in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == c or src[j] == "\n":
+                    break
+                j += 1
+            i = n if j >= n else j + 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _python_active_ranges(src: str) -> list:
+    """Return (start, end) ranges outside Python string literals + comments.
+    Mirrors _scala_active_ranges but for Python: `#` line comments,
+    `'''...'''` / `\"\"\"...\"\"\"` triple-quoted, `'...'` / `"..."` single.
+    Escape-char aware for single-line strings.
+
+    KNOWN LIMITATION (P2-2 from 2026-07-28 review, deferred): does NOT
+    tokenize f-string interpolation `{...}`. `f"foo {bar['key']}"` will
+    close the "string" at the inner `'` inside `bar['key']`, treat `key`
+    as active code, then re-enter a string at the second `'`. In practice
+    this only matters if the same cell has BOTH an f-string with nested
+    quotes AND a subprocess pip install call — a rare combination — and
+    the concrete failure mode is at most a spurious rewrite decision on
+    ONE match. If encountered, either avoid the double-quoted key syntax
+    (`bar[key]` variable, or single-quote outer f-string) or file this
+    for a real f-string tokenizer upgrade."""
+    ranges = []
+    active_start = 0
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        # Line comment
+        if c == '#':
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = src.find('\n', i)
+            i = n if j == -1 else j + 1
+            active_start = i
+            continue
+        # Triple-quoted string (both flavours)
+        if (c in ('"', "'") and i + 2 < n
+                and src[i + 1] == c and src[i + 2] == c):
+            if i > active_start:
+                ranges.append((active_start, i))
+            marker = c * 3
+            j = src.find(marker, i + 3)
+            i = n if j == -1 else j + 3
+            active_start = i
+            continue
+        # Single-quoted string
+        if c in ('"', "'"):
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = i + 1
+            while j < n:
+                if src[j] == '\\':
+                    j += 2
+                    continue
+                if src[j] == c:
+                    break
+                if src[j] == '\n':  # unterminated single-line string ends at \n
+                    break
+                j += 1
+            i = n if j >= n else j + 1
+            active_start = i
+            continue
+        i += 1
+    if active_start < n:
+        ranges.append((active_start, n))
+    return ranges
+
+
+def _pos_in_active_range(pos: int, ranges: list) -> bool:
+    """True iff `pos` is inside one of the (start, end_exclusive) active
+    ranges (i.e. outside every string literal and comment)."""
+    for s, e in ranges:
+        if s <= pos < e:
+            return True
+    return False
+
+
+def _cell_is_python(src: str) -> bool:
+    """A cell is treated as Python when its first non-empty line is
+    `%python` OR when it carries no explicit magic (default). Non-Python
+    magic cells (%scala, %sql, %r, %sh) short-circuit to False so the
+    Python-specific active-position scanner doesn't misclassify their
+    comments/strings."""
+    first = src.lstrip()
+    for magic in ("%scala", "%sql", "%r", "%sh", "%md", "%fs"):
+        if first.startswith(magic):
+            return False
+    return True
+
+
+def _rewrite_subprocess_pip_install(source: str) -> str:
+    """Replace `subprocess.<...>([...pip install...])` and
+    `os.system("pip install ...")` calls with `None` + explanatory comment.
+
+    Only rewrites when:
+      (a) The cell looks like Python (guards `%scala`/`%sql`/etc. cells
+          whose comment syntax differs).
+      (b) The match's opening position is in active code (not inside a
+          Python string literal or `#` comment).
+      (c) For subprocess: the pip anchor is INSIDE the args list AND the
+          matching close-paren of the OUTER call can be found via
+          paren-balance walk (handles nested kwarg calls like
+          `env=os.environ.copy()` correctly — a P0 defect the initial
+          regex-only implementation could not).
+    """
+    # Fast path: neither pattern anywhere → return unchanged. Case-insensitive
+    # so `Pip Install X` (non-idiomatic but possible) still triggers the full
+    # regex pass. The regexes themselves stay case-sensitive on 'pip'/'install'
+    # (Python is case-sensitive; nobody writes `import Subprocess`) — the
+    # case-insensitive fast-path is just a wider gate to hit the regex layer.
+    _lower = source.lower()
+    if "pip" not in _lower or "install" not in _lower:
+        return source
+    # Language guard — %scala / %sql etc. must not be scanned as Python
+    if not _cell_is_python(source):
+        return source
+    if not (_SUBPROCESS_PIP_ANCHOR_RE.search(source)
+            or _OS_SYSTEM_PIP_INSTALL_RE.search(source)):
+        return source
+
+    ranges = _python_active_ranges(source)
+    if not ranges:
+        return source
+
+    _MARKER = ("None  # Oracle tool modification: pip install stripped — "
+               "packages pre-installed via cluster libraries")
+
+    # ── Collect all replacements as (start, end) pairs on the ORIGINAL source ──
+    # This avoids the stale-ranges bug (P1) where sequential .sub() calls would
+    # feed post-substitution positions to the second pass's active-range guard.
+    subs: list = []
+
+    # 1) subprocess anchor match, then paren-balance walk to find the true
+    #    close of the outer call.
+    for m in _SUBPROCESS_PIP_ANCHOR_RE.finditer(source):
+        # Must start in active code
+        if not _pos_in_active_range(m.start(), ranges):
+            continue
+        # Anchor guarantees '[...args...]' is captured; require the args to
+        # contain both 'pip' AND 'install' as separate quoted literals.
+        args_text = m.group(1)
+        if not (
+            re.search(r"""['"]pip['"]""", args_text)
+            and re.search(r"""['"]install['"]""", args_text)
+        ):
+            continue
+        # Find the `(` of the subprocess call — it's the char right after
+        # `subprocess.<method>` (before optional whitespace). Search
+        # backwards from m.start() to find it, but simpler: within m.group(0)
+        # the `(` is at position (`subprocess.<method>`).find('('). Actually
+        # `_SUBPROCESS_PIP_ANCHOR_RE` doesn't capture the `(`; recover from
+        # the raw source between m.start() and m.end().
+        open_paren_idx = source.find("(", m.start(), m.end())
+        if open_paren_idx < 0:
+            continue
+        close_paren_idx = _find_matching_paren(source, open_paren_idx)
+        if close_paren_idx < 0:
+            # Unbalanced — bail (safer than emitting broken code)
+            continue
+        subs.append((m.start(), close_paren_idx + 1))
+
+    # 2) os.system pip — single string arg, no nested parens possible on the
+    #    pip side; the regex already ends at the outer `)`.
+    for m in _OS_SYSTEM_PIP_INSTALL_RE.finditer(source):
+        if _pos_in_active_range(m.start(), ranges):
+            subs.append((m.start(), m.end()))
+
+    if not subs:
+        return source
+
+    # Apply substitutions from END → START so earlier indices stay valid
+    subs.sort(reverse=True)
+    out = source
+    for s, e in subs:
+        out = out[:s] + _MARKER + out[e:]
+    return out
+
+
 def _apply_field_learned_swaps(source: str) -> str:
     """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
 
@@ -4947,6 +5287,10 @@ def _apply_field_learned_swaps(source: str) -> str:
     """
     source = _rewrite_transformers_adamw(source)
     source = _comment_out_unsupported_magics(source)
+    # Fix 7c-ext L2: strip runtime subprocess pip install (packages pre-installed
+    # at cluster level via L1's pip_deps.txt aggregation). Prevents the
+    # Model_Mon 001_library_importing.ipynb 17-minute hang.
+    source = _rewrite_subprocess_pip_install(source)
     return source
 
 
@@ -4956,6 +5300,402 @@ _AIDP_IMPORT_LINE = (
     "from aidp_compat import dbutils, displayHTML, sql, translate_path"
     "  # Oracle tool modification: added by migration tool\n"
 )
+
+
+# ── OCI-SDK Scala dbutils.fs.ls helper ────────────────────────────────
+#
+# AIDP's Scala kernel has NO native `dbutils` (unlike Databricks). Scala
+# cells that call `dbutils.fs.ls(...)` fail with `not found: value dbutils`.
+#
+# Rewrite strategy (deterministic, no Opus):
+#   1. If any %scala cell in the notebook contains `dbutils.fs.ls(` in an
+#      ACTIVE (non-string, non-comment) position → inject the SDK helper as
+#      a top-of-notebook %scala cell.
+#   2. Rewrite every ACTIVE `dbutils.fs.ls(` → `OciFs.ls(` in %scala cells.
+#
+# The helper is wrapped in `object OciFs` so REPL redefinition (which
+# happens when a %run child ALSO has the helper injected) shadows silently
+# — a plain `case class FileInfo` at top level would create a new nominal
+# type on redefinition, breaking parent-created values.
+#
+# API-key auth via `OCI_CONFIG_PATH`. Semantics match Databricks: throws
+# FileNotFoundException on missing path, IllegalArgumentException on
+# non-oci:// URI.
+#
+# TODO(credential-store): the default value below is a customer-managed path
+# (Navi convention: `/Workspace/<customer>-connection-keys/Config`). Not
+# injectable via env var today because cluster init runs pre-user-shell, so
+# the OCI config file must already be at a known path when the Scala helper
+# is loaded. Move to a credential-store lookup (OCI Vault / AIDP secrets)
+# in a future release so this path convention doesn't live in production
+# code. Callers can override the constant before importing this module for
+# a per-customer path in the interim.
+OCI_CONFIG_PATH = "/Workspace/sachin-connection-keys/Config"
+
+
+def _oci_fs_ls_helper_source(config_path: str) -> str:
+    """Return the %scala cell source defining `object OciFs`. Config path is
+    interpolated into the Scala string literal — escape any `"` or `\\` first
+    so a customer path with those characters can't break Scala compilation."""
+    safe = config_path.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        '%scala\n'
+        '// Oracle tool modification: OCI SDK-based dbutils.fs.ls replacement.\n'
+        '// AIDP Scala kernel has no native dbutils; this helper (OCI Java SDK,\n'
+        '// API-key auth) returns FileInfo-shaped rows and throws\n'
+        '// FileNotFoundException on missing path (Databricks parity for\n'
+        '// try/catch patterns like isS3PathValid). Wrapped in `object OciFs`\n'
+        '// so REPL redefinition on %run child inlining is silent shadowing.\n'
+        'import scala.jdk.CollectionConverters._\n'
+        'import com.oracle.bmc.auth.ConfigFileAuthenticationDetailsProvider\n'
+        'import com.oracle.bmc.objectstorage.ObjectStorageClient\n'
+        'import com.oracle.bmc.objectstorage.requests.{ListObjectsRequest, HeadObjectRequest}\n'
+        '\n'
+        'object OciFs {\n'
+        '  case class FileInfo(path: String, name: String, size: Long, '
+        'modificationTime: Long, isDir: Boolean, isFile: Boolean)\n'
+        '\n'
+        '  lazy val client: ObjectStorageClient = try {\n'
+        '    val provider = new ConfigFileAuthenticationDetailsProvider(\n'
+        f'      "{safe}", "DEFAULT")\n'
+        '    ObjectStorageClient.builder().build(provider)\n'
+        '  } catch {\n'
+        '    case e: Throwable =>\n'
+        '      throw new RuntimeException(\n'
+        '        "OciFs auth init failed. Check that the OCI config file exists at " +\n'
+        f'        "{safe}" + " with a valid [DEFAULT] profile (tenancy, user, fingerprint, key_file, region). Root cause: " +\n'
+        '        e.getMessage, e)\n'
+        '  }\n'
+        '\n'
+        '  def ls(uri: String): Seq[FileInfo] = {\n'
+        '    val m = "^oci://([^@]+)@([^/]+)/(.*)$".r.findFirstMatchIn(uri).getOrElse {\n'
+        '      throw new IllegalArgumentException(\n'
+        '        "OciFs.ls: URI must be oci://<bucket>@<namespace>/<key> — got: " + uri + \n'
+        '        ". If this was s3://, dbfs:// or /Volumes, the migration should have translated it. " +\n'
+        '        "Check the bucket-mapping / _apply_s3_translations output for this notebook.")\n'
+        '    }\n'
+        '    val bucket = m.group(1); val ns = m.group(2)\n'
+        '    var key = m.group(3)\n'
+        '    val originalKey = key\n'
+        '    if (key.nonEmpty && !key.endsWith("/")) key = key + "/"\n'
+        '\n'
+        '    val out = new scala.collection.mutable.ArrayBuffer[FileInfo]()\n'
+        '    var start: String = null\n'
+        '    var first = true\n'
+        '    while (first || (start != null && start.nonEmpty)) {\n'
+        '      first = false\n'
+        '      val req = ListObjectsRequest.builder()\n'
+        '        .namespaceName(ns).bucketName(bucket)\n'
+        '        .prefix(if (key.isEmpty) null else key)\n'
+        '        .delimiter("/")\n'
+        '        .fields("name,size,timeModified")\n'
+        '        .start(start)\n'
+        '        .build()\n'
+        '      val resp = client.listObjects(req).getListObjects\n'
+        '      val objs = resp.getObjects\n'
+        '      if (objs != null) objs.asScala.foreach { o =>\n'
+        '        val name = if (key.nonEmpty && o.getName.startsWith(key)) o.getName.substring(key.length) else o.getName\n'
+        '        if (name.nonEmpty)\n'
+        '          out += FileInfo(s"oci://$bucket@$ns/${o.getName}", name,\n'
+        '            Option(o.getSize).map(_.longValue).getOrElse(0L),\n'
+        '            Option(o.getTimeModified).map(_.getTime).getOrElse(0L),\n'
+        '            false, true)\n'
+        '      }\n'
+        '      val prefixes = resp.getPrefixes\n'
+        '      if (prefixes != null) prefixes.asScala.foreach { p =>\n'
+        '        val name = if (key.nonEmpty && p.startsWith(key)) p.substring(key.length) else p\n'
+        '        out += FileInfo(s"oci://$bucket@$ns/$p", name.stripSuffix("/"), 0L, 0L, true, false)\n'
+        '      }\n'
+        '      start = resp.getNextStartWith\n'
+        '    }\n'
+        '\n'
+        '    if (out.isEmpty && originalKey.nonEmpty && !originalKey.endsWith("/")) {\n'
+        '      try {\n'
+        '        val head = client.headObject(\n'
+        '          HeadObjectRequest.builder().namespaceName(ns).bucketName(bucket).objectName(originalKey).build())\n'
+        '        val size = Option(head.getContentLength).map(_.longValue).getOrElse(0L)\n'
+        '        out += FileInfo(s"oci://$bucket@$ns/$originalKey", originalKey.split("/").last, size, 0L, false, true)\n'
+        '      } catch { case _: Throwable => /* fall through — file not found */ }\n'
+        '    }\n'
+        '    if (out.isEmpty)\n'
+        '      throw new java.io.FileNotFoundException(s"Path does not exist: $uri")\n'
+        '    out.toSeq\n'
+        '  }\n'
+        '}\n'
+    )
+
+
+def _scala_active_ranges(src: str) -> list:
+    """Return sorted list of (start, end_exclusive) ranges that are OUTSIDE
+    string literals and comments in Scala source. Handles: `//` line, `/* */`
+    block (nesting NOT supported — rare in migrated notebooks), `" "` string
+    with escape, `""" """` triple string."""
+    ranges = []
+    active_start = 0
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '/' and i + 1 < n and src[i + 1] == '/':
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = src.find('\n', i)
+            i = n if j == -1 else j + 1
+            active_start = i
+            continue
+        if c == '/' and i + 1 < n and src[i + 1] == '*':
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = src.find('*/', i + 2)
+            i = n if j == -1 else j + 2
+            active_start = i
+            continue
+        if c == '"' and i + 2 < n and src[i + 1] == '"' and src[i + 2] == '"':
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = src.find('"""', i + 3)
+            i = n if j == -1 else j + 3
+            active_start = i
+            continue
+        if c == '"':
+            if i > active_start:
+                ranges.append((active_start, i))
+            j = i + 1
+            while j < n:
+                if src[j] == '\\':
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    break
+                j += 1
+            i = n if j >= n else j + 1
+            active_start = i
+            continue
+        i += 1
+    if active_start < n:
+        ranges.append((active_start, n))
+    return ranges
+
+
+_SCALA_DBUTILS_FS_LS_RE = re.compile(r'\bdbutils\.fs\.ls\s*\(')
+# Also detect the POST-rewrite form. Used by save-back to decide whether the
+# helper cell needs to be injected — the on-failure retry-loop hook rewrites
+# `dbutils.fs.ls(` → `OciFs.ls(` in-place BEFORE cells reach save-back, so a
+# saved cell may only carry the OciFs.ls form yet still need the helper.
+_SCALA_OCIFS_LS_RE = re.compile(r'\bOciFs\.ls\s*\(')
+
+
+def _has_active_dbutils_fs_ls(src: str) -> bool:
+    """True iff `dbutils.fs.ls(` appears in an active position in the Scala source."""
+    for s, e in _scala_active_ranges(src):
+        if _SCALA_DBUTILS_FS_LS_RE.search(src, s, e):
+            return True
+    return False
+
+
+def _has_active_ocifs_ls(src: str) -> bool:
+    """True iff `OciFs.ls(` appears in an active position in the Scala source.
+    Used by save-back injection gate — a retry-loop hook that rewrote cells
+    in place leaves OciFs.ls calls that need the helper definition present."""
+    for s, e in _scala_active_ranges(src):
+        if _SCALA_OCIFS_LS_RE.search(src, s, e):
+            return True
+    return False
+
+
+def _rewrite_dbutils_fs_ls_active(src: str) -> str:
+    """Replace `dbutils.fs.ls(` with `OciFs.ls(` in active positions only."""
+    ranges = _scala_active_ranges(src)
+    if not ranges:
+        return src
+    out = []
+    last = 0
+    for s, e in ranges:
+        out.append(src[last:s])
+        out.append(_SCALA_DBUTILS_FS_LS_RE.sub("OciFs.ls(", src[s:e]))
+        last = e
+    out.append(src[last:])
+    return "".join(out)
+
+
+def _cell_looks_scala(src: str) -> bool:
+    """A code cell is treated as Scala when its first non-empty line is `%scala`."""
+    return src.lstrip().startswith("%scala")
+
+
+def _ensure_oci_fs_ls_helper(cells: list, config_path: str = None) -> list:
+    """Inject the `OciFs` helper object and rewrite active `dbutils.fs.ls(`
+    calls in `%scala` cells. Idempotent."""
+    if config_path is None:
+        config_path = OCI_CONFIG_PATH
+
+    # Already injected? (idempotent across repeated saves + re-migration)
+    for c in cells:
+        if c.get("cell_type") == "code" and "object OciFs" in "".join(c.get("source", [])):
+            return cells
+
+    # Two triggers for needing the helper:
+    #   1) An unresolved `dbutils.fs.ls(` — we need to rewrite AND define OciFs
+    #   2) An already-rewritten `OciFs.ls(` (from the retry-loop hook mutating
+    #      current_code in place) — code will call OciFs but the delivered
+    #      artifact would have no definition without this branch. That was the
+    #      P0 bug: without checking case (2), save-back saw only OciFs.ls calls
+    #      and skipped injection, producing broken notebooks.
+    needs_helper = False
+    for c in cells:
+        if c.get("cell_type") != "code":
+            continue
+        src = "".join(c.get("source", []))
+        if _cell_looks_scala(src) and (
+            _has_active_dbutils_fs_ls(src) or _has_active_ocifs_ls(src)
+        ):
+            needs_helper = True
+            break
+    if not needs_helper:
+        return cells
+
+    for c in cells:
+        if c.get("cell_type") != "code":
+            continue
+        src = "".join(c.get("source", []))
+        if _cell_looks_scala(src) and _has_active_dbutils_fs_ls(src):
+            c["source"] = [_rewrite_dbutils_fs_ls_active(src)]
+
+    helper_cell = {
+        "cell_type": "code",
+        "metadata": {},
+        "execution_count": None,
+        "outputs": [],
+        "source": [_oci_fs_ls_helper_source(config_path)],
+    }
+    insert_at = next(
+        (i for i, c in enumerate(cells) if c.get("cell_type") == "code"), 0
+    )
+    cells.insert(insert_at, helper_cell)
+    tprint(f"  [scala_oci_fs_ls] injected OciFs helper + rewrote dbutils.fs.ls calls")
+    return cells
+
+
+# ── Option C: on-failure deterministic rewrite for dbutils.fs.ls ──────
+#
+# Preserves execute-first: cell runs as-is → if it fails with the specific
+# "not found: value dbutils" signature AND contains an active dbutils.fs.ls,
+# apply the deterministic rewrite BEFORE calling Opus. Saves ~90k tokens per
+# occurrence.
+#
+# AIDP Scala kernel returns status="ok" even when the cell had a compile
+# error — the error text is in the output stream. Predicate scans output
+# text, not status.
+
+_DBUTILS_NOT_DEFINED_RE = re.compile(
+    r"not found:\s*value\s+dbutils",
+    re.IGNORECASE,
+)
+
+# `Command ID <uuid> failed with` is AIDP's Scala compile-error wrapper. Same
+# marker `_inline_child_notebook` (line 7085) and `process_notebook`'s scala
+# has_error (line 8299) both use. Retry-success check must reject it too;
+# without this a wrapped compile failure would be falsely marked success.
+_SCALA_COMMAND_FAILED_RE = re.compile(r"Command ID [0-9a-fA-F-]+ failed with")
+
+# Positive-assertion marker printed at end of the bootstrap cell. Confirms
+# OciFs was actually defined — a bootstrap output that's missing this marker
+# (e.g. missing SDK jar, invalid config path, compile error in the helper)
+# indicates a failed bootstrap. Predicate-based failure detection alone can
+# miss these because they don't produce the specific "not found: value
+# dbutils" text.
+_OCIFS_BOOTSTRAP_MARKER = "OCIFS_BOOTSTRAP_OK"
+
+
+def _cell_failed_with_dbutils_not_defined(output: str) -> bool:
+    """True iff cell output indicates the Scala kernel could not resolve
+    `dbutils` (the specific failure our deterministic rewrite can fix)."""
+    return bool(output) and bool(_DBUTILS_NOT_DEFINED_RE.search(output))
+
+
+async def _ensure_scala_ocifs_bootstrap(session, config_path: str = None) -> bool:
+    """Ensure `object OciFs` is defined on the current Scala kernel and return
+    True on success.
+
+    NOT cached via a session flag: the earlier flag-based cache was defeated
+    by `session.force_reconnect()` — the flag survived but the JVM did not,
+    so subsequent hook calls short-circuited while OciFs was actually gone
+    (P2 defect). Always executing the bootstrap costs ~200ms per fix call and
+    is silently idempotent (Scala REPL rebinds `object OciFs` on redefinition).
+
+    Positive-assertion completion check: the helper source ends with
+    `println("{_OCIFS_BOOTSTRAP_MARKER}")`. Only if that marker appears in
+    output do we consider bootstrap successful — catches missing-SDK-jar
+    and bad-config-path failures that the dbutils-not-defined predicate
+    would miss (P2 defect).
+    """
+    if config_path is None:
+        config_path = OCI_CONFIG_PATH
+    # Helper source ends with the marker print — see _oci_fs_ls_helper_source.
+    src = _oci_fs_ls_helper_source(config_path) + f'println("{_OCIFS_BOOTSTRAP_MARKER}")\n'
+    try:
+        result = await session.execute(src, timeout=45)
+        output = format_outputs(result.get("outputs", []))
+        if _OCIFS_BOOTSTRAP_MARKER not in (output or ""):
+            tprint(f"  [ocifs_bootstrap] FAILED — marker missing, will fall through to Opus. "
+                   f"output tail: {(output or '')[-300:]}")
+            return False
+        tprint(f"  [ocifs_bootstrap] OciFs helper installed / re-installed on kernel")
+        return True
+    except Exception as e:
+        tprint(f"  [ocifs_bootstrap] EXCEPTION: {e!r}")
+        return False
+
+
+async def _try_deterministic_dbutils_fs_ls_fix(
+    session, current_code: str, output: str, timeout: int = 14400,
+):
+    """Option C hook — call ONLY when a Scala cell has failed. If the failure
+    matches the dbutils-not-defined signature AND the code has an active
+    dbutils.fs.ls, bootstrap OciFs, rewrite the cell, and retry.
+
+    Returns:
+      - (True, new_code, new_result) — deterministic fix succeeded; caller
+        should treat this attempt as passing and skip Opus.
+      - (False, current_code, None) — hook did not apply; caller proceeds
+        to Opus as before.
+    """
+    if not _cell_looks_scala(current_code):
+        return (False, current_code, None)
+    if not _cell_failed_with_dbutils_not_defined(output):
+        return (False, current_code, None)
+    if not _has_active_dbutils_fs_ls(current_code):
+        return (False, current_code, None)
+
+    if not await _ensure_scala_ocifs_bootstrap(session):
+        return (False, current_code, None)
+
+    fixed = _rewrite_dbutils_fs_ls_active(current_code)
+    if fixed == current_code:
+        return (False, current_code, None)
+
+    try:
+        result = await session.execute(fixed, timeout=timeout)
+    except Exception as e:
+        tprint(f"  [ocifs_hook] retry threw {e!r} — falling through to Opus")
+        return (False, current_code, None)
+    retry_status = result.get("status", "error")
+    retry_output = format_outputs(result.get("outputs", []))
+    # Retry-success gate — must reject the SAME markers the surrounding
+    # retry loops treat as failure. AIDP reports Scala compile errors as
+    # status='ok' wrapped in either "Failing command:" or "Command ID
+    # <uuid> failed with" (both appear in the wild — see line ~8299 and
+    # ~7085 has_error checks). Without matching both, a wrapped compile
+    # failure would be falsely reported as success and bypass Opus.
+    if retry_status == "ok" and not (
+        _DBUTILS_NOT_DEFINED_RE.search(retry_output or "")
+        or "Failing command:" in (retry_output or "")
+        or _SCALA_COMMAND_FAILED_RE.search(retry_output or "")
+    ):
+        tprint(f"  [ocifs_hook] deterministic fix succeeded (dbutils.fs.ls → OciFs.ls)")
+        return (True, fixed, result)
+    tprint(f"  [ocifs_hook] deterministic fix retry FAILED — falling through to Opus. output tail: {(retry_output or '')[-200:]}")
+    return (False, current_code, None)
 
 
 # Known Databricks implicit imports that AIDP requires explicitly.
@@ -6079,12 +6819,25 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     return modified
 
 
-def _ensure_dbutils_import(cells: list) -> list:
+def _ensure_dbutils_import(cells: list, native_lang: str = "") -> list:
     """Prepend aidp_compat import to the first code cell if dbutils is used but not imported.
 
     Applied AFTER all cells are migrated, BEFORE notebook save.
     Safe to call multiple times — skips if import already present.
+
+    `native_lang` — the notebook's default language (from metadata). When
+    it's 'scala' or 'sql', this function is a NO-OP: every code cell in
+    such notebooks executes as %scala/%sql at runtime, and prepending a
+    Python `from aidp_compat import ...` would break the first cell's
+    compilation (observed: SPADE Utils.ipynb child-inline fail after
+    bare-cells were promoted to %scala with a Python import already
+    prepended). Bare Scala cells don't start with a %magic and would
+    otherwise pass the per-cell magic-prefix guard below, hence the
+    additional notebook-level early-out.
     """
+    if native_lang in ("scala", "sql"):
+        return cells
+
     uses_dbutils = any(
         "dbutils" in "".join(c.get("source", []))
         for c in cells if c.get("cell_type") == "code"
@@ -6868,6 +7621,30 @@ except Exception as e:
                     _missing_mod = _mnf_match.group(1)
                     log.log(f"    [child:{child_name}] [auto-install] Skipped '{_missing_mod}' — reached "
                             f"MAX_AUTO_INSTALLS ({MAX_AUTO_INSTALLS}). Falling through to Opus fix.")
+
+                # Option C: deterministic dbutils.fs.ls → OciFs.ls rewrite.
+                # Runs BEFORE Opus on a fail-first cell. Cheap regex + bootstrap;
+                # bypasses Opus entirely on success. Falls through on any failure
+                # (bootstrap error, non-oci variable path, syntax mismatch — Opus
+                # remains the safety net).
+                _det_ok, _det_code, _det_result = await _try_deterministic_dbutils_fs_ls_fix(
+                    session, current_code, output)
+                if _det_ok:
+                    current_code = _det_code
+                    # P1 fix: refresh `result` and `output` so downstream artifact
+                    # capture (child_cell_outputs at ~7448) records the SUCCESS
+                    # outputs from the retry, not the stale failure outputs from
+                    # the original attempt. Without this, delivered notebooks
+                    # would carry `not found: value dbutils` text in outputs of
+                    # a cell whose code was rewritten to succeed.
+                    result = _det_result
+                    output = format_outputs(result.get("outputs", []))
+                    fix_log.append("deterministic: dbutils.fs.ls → OciFs.ls (Opus bypassed)")
+                    cells_fixed += 1
+                    log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: OK "
+                            f"(deterministic dbutils.fs.ls → OciFs.ls, attempt {attempt+1})")
+                    cell_ok = True
+                    break
 
                 try:
                     bucket_ctx = get_bucket_mapping_context()
@@ -7785,6 +8562,7 @@ else:
                 # table), which run on AIDP unchanged. No Opus. Retry up to 2x
                 # for transient failures (WS drops, kernel restarts).
                 source = _apply_s3_translations(source)
+                source = _apply_dbfs_translations(source)
                 source = _rewrite_internal_paths(source, MIGRATED_BASE, notebook_path, dep_path_map)
                 cell["source"] = [source]
                 for _sql_attempt in range(2):
@@ -7838,6 +8616,7 @@ else:
                 # call_fix is Scala-aware: it fixes AS Scala and NEVER ports to
                 # Python. The deterministic regex still handles literal s3a://.
                 source = _apply_s3_translations(source)
+                source = _apply_dbfs_translations(source)
                 source = _rewrite_internal_paths(source, MIGRATED_BASE, notebook_path, dep_path_map)
                 if not source.lstrip().startswith("%scala"):
                     source = "%scala\n" + source
@@ -7966,6 +8745,22 @@ else:
                         break
                     # Real code/data error → hand to Opus (Scala-aware), keep %scala.
                     if _scala_attempt < _SCALA_RETRIES - 1:
+                        # Option C: deterministic dbutils.fs.ls → OciFs.ls rewrite
+                        # BEFORE Opus. Matches the child-inline hook. Applied only
+                        # when the failure signature matches AND the cell has an
+                        # active dbutils.fs.ls; falls through to Opus otherwise.
+                        _det_ok, _det_code, _det_result = await _try_deterministic_dbutils_fs_ls_fix(
+                            session, current_code, out or "")
+                        if _det_ok:
+                            current_code = _det_code
+                            cells_ok += 1
+                            cells_fixed += 1
+                            migration_notes.append(f"Cell {i}: deterministic dbutils.fs.ls → OciFs.ls (Opus bypassed)")
+                            log.log(f"Cell {i}/{total_cells}: OK (deterministic dbutils.fs.ls → OciFs.ls, attempt {_scala_attempt+1})")
+                            cell_results.append({"cell": i, "status": "ok", "code": current_code[:120], "note": "%scala deterministic OciFs.ls fix"})
+                            _resolved = True
+                            break
+
                         log.log(f"Cell {i}/{total_cells}: %scala error (attempt {_scala_attempt+1}/{_SCALA_RETRIES}) → Opus fix: {out[:200]}")
                         try:
                             current_code = await call_fix(
@@ -8185,6 +8980,7 @@ if _p and 'dbutils' in dir():
                     # SQL cell does fail at execution, the fix loop (FIX_PROMPT,
                     # already SQL-aware) repairs it.
                     migrated_code = _apply_s3_translations(source)
+                    migrated_code = _apply_dbfs_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _fix_path_replace_idempotency(migrated_code)
                     if migrated_code != source:
@@ -8219,6 +9015,7 @@ if _p and 'dbutils' in dir():
                     # Deterministic post-Opus transforms (safety net), same as the
                     # Python branch. _add_missing_imports is already Scala-aware.
                     migrated_code = _apply_s3_translations(migrated_code)
+                    migrated_code = _apply_dbfs_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _fix_path_replace_idempotency(migrated_code)
                     migrated_code = _add_missing_imports(migrated_code)
@@ -8240,6 +9037,7 @@ if _p and 'dbutils' in dir():
                     # invoke FIX_PROMPT (call_fix) if it actually fails. This
                     # eliminates over-migration on cells that work as-is.
                     _candidate = _apply_s3_translations(source)
+                    _candidate = _apply_dbfs_translations(_candidate)
                     _candidate = _rewrite_internal_paths(_candidate, MIGRATED_BASE, notebook_path, dep_path_map)
                     _candidate = _fix_path_replace_idempotency(_candidate)
 
@@ -8261,8 +9059,9 @@ if _p and 'dbutils' in dir():
                         # Clean response - extract code, strip explanation text
                         migrated_code = _extract_code_from_response(migrate_resp)
 
-                        # Deterministic post-Opus transforms (S3→OCI, path fix, missing imports)
+                        # Deterministic post-Opus transforms (S3→OCI, DBFS→Volumes, path fix, missing imports)
                         migrated_code = _apply_s3_translations(migrated_code)
+                        migrated_code = _apply_dbfs_translations(migrated_code)
                         migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                         migrated_code = _fix_path_replace_idempotency(migrated_code)
                         migrated_code = _detect_table_to_path_regression(source, migrated_code)
@@ -9428,6 +10227,7 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                         if _src.strip():
                             try:
                                 _migrated = _apply_s3_translations(_src)
+                                _migrated = _apply_dbfs_translations(_migrated)
                                 _migrated = _rewrite_internal_paths(_migrated, MIGRATED_BASE, notebook_path, dep_path_map)
                                 _migrated = _fix_path_replace_idempotency(_migrated)
                                 _migrated = _detect_table_to_path_regression(_src, _migrated)
@@ -9694,8 +10494,18 @@ WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream,
                     src = _strip_data_recovery_block(src)
                     cell["source"] = [src]
                 stripped_cells.append(cell)
-            # Ensure aidp_compat import is in first code cell if dbutils is used anywhere
-            stripped_cells = _ensure_dbutils_import(stripped_cells)
+            # Ensure aidp_compat import is in first code cell if dbutils is used anywhere.
+            # Pass native language so the helper can no-op for scala/sql notebooks —
+            # aidp_compat is Python-only, and any bare Scala cell in such a notebook
+            # will be promoted to %scala at child-inline time; a Python import
+            # prepended here would break the promoted cell's compilation.
+            stripped_cells = _ensure_dbutils_import(stripped_cells, _native_lang_from_nb(nb))
+            # Complementary Scala-side: if any %scala cell uses dbutils.fs.ls,
+            # inject the OCI SDK helper + rewrite the calls to `OciFs.ls`.
+            # AIDP Scala kernel has no native dbutils, so without this the cell
+            # errors with `not found: value dbutils`. Idempotent + no-op when
+            # no %scala cell references dbutils.fs.ls.
+            stripped_cells = _ensure_oci_fs_ls_helper(stripped_cells)
             # Inject inlined run_job_and_wait helper if any cell uses it (so the
             # migrated notebook is self-contained, no /Workspace/dbc dependency).
             stripped_cells = _ensure_invoke_job_helper(stripped_cells)

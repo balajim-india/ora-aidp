@@ -83,7 +83,12 @@ def deploy_wheel(wheel_path: str, cluster_id: str):
     from aidp_executor import AIDPSession
 
     async def _upload():
-        session = AIDPSession(cluster_id=cluster_id)
+        session = AIDPSession(
+            cluster_id=cluster_id,
+            lake_ocid=DATALAKE_OCID,
+            workspace_id=WORKSPACE_ID,
+            oci_profile=OCI_PROFILE,
+        )
         await session.connect()
 
         b64 = base64.b64encode(wheel_bytes).decode("ascii")
@@ -135,23 +140,35 @@ print(f"{{size}} bytes, valid={{valid}}")
     print(f"Installing on cluster {cluster_id}...")
     libs_url = f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/{WORKSPACE_ID}/clusters/{cluster_id}/libraries"
 
-    # First uninstall old version
-    uninstall_body = json.dumps({
-        "uninstallLibraries": [{
-            "pypi": {"package": "aidp_compat"}
-        }]
-    })
-    resp = requests.patch(libs_url, data=uninstall_body, auth=signer,
-                          headers={"Content-Type": "application/json"})
-    print(f"  Uninstall old: {resp.status_code}")
+    # AIDP libraries API contract (matches scripts/cluster_lifecycle.py which
+    # already ships working install code). One PATCH per operation is the
+    # expected shape — batching multiple items in one PATCH races per
+    # "Install cluster libraries sequentially" ops rule.
+    workspace_full = workspace_path if workspace_path.startswith("/") else f"/Workspace/{workspace_path}"
+
+    # Uninstall any existing aidp_compat first (by workspace path pattern)
+    list_resp = requests.get(libs_url, auth=signer)
+    if list_resp.status_code == 200:
+        existing = list_resp.json().get("items", [])
+        for lib in existing:
+            p = lib.get("path", "")
+            if "aidp_compat" in p and p.endswith(".whl"):
+                un_body = {"items": [{
+                    "operation": "UNINSTALL",
+                    "type": "WORKSPACE_FILE",
+                    "path": p,
+                }]}
+                r = requests.patch(libs_url, json=un_body, auth=signer,
+                                   headers={"Content-Type": "application/json"})
+                print(f"  Uninstall {p.rsplit('/', 1)[-1]}: {r.status_code}")
 
     # Install new version
-    install_body = json.dumps({
-        "installLibraries": [{
-            "whl": f"/Workspace/{workspace_path}"
-        }]
-    })
-    resp = requests.patch(libs_url, data=install_body, auth=signer,
+    install_body = {"items": [{
+        "operation": "INSTALL",
+        "type": "WORKSPACE_FILE",
+        "path": workspace_full,
+    }]}
+    resp = requests.patch(libs_url, json=install_body, auth=signer,
                           headers={"Content-Type": "application/json"})
     print(f"  Install new: {resp.status_code}")
 

@@ -163,6 +163,161 @@ _current_task_params: dict = {}   # merged params (task + job override), set per
 _current_compactor = None         # ContextCompactor for the active call_opus_with_tools call
 _compactor_history: list = []     # all compactors created this session (for cross-call file retrieval)
 
+# ─── run_on_cluster kernel-global shadow guard ───────────────────────────────
+#
+# `run_on_cluster` executes Opus's diagnostic in the SAME PySpark kernel that
+# runs the customer's migrated cells. If Opus's code rebinds a name AIDP's
+# per-command prologue depends on (most notoriously `sc`), every SUBSEQUENT
+# cell — including any recovery attempt — fails on the prologue call
+# `sc.setJobGroup(<cmd-id>, ...)`. The kernel becomes UNRECOVERABLE without
+# a restart (which loses ALL customer state).
+#
+# The prompt-side NAMESPACE HYGIENE block tells Opus not to use these names,
+# but has been violated in real runs:
+#   Navi AutoFL 2026-07-26:   `import aidp_compat.s3_compat as sc`
+#   Navi Model_Mon 2026-07-28: `sc = [c for c in df.columns if 'source' in c]`
+# Prompt discipline is probabilistic — this AST scanner makes prevention
+# deterministic. Runs BEFORE session.execute() so a bad diagnostic never
+# reaches the kernel.
+#
+# Heal-after-execute was tried and FAILED: the AIDP prologue fires BEFORE
+# the heal body, so on a poisoned kernel the heal itself can't execute.
+# See git history 2026-07-28 for that dead end. PREVENTION IS THE ONLY FIX.
+_RESERVED_KERNEL_GLOBALS = frozenset({"sc", "spark", "dbutils", "oidlUtils"})
+
+
+def _names_bound_at_module_scope(tree: 'ast.AST') -> set:
+    """Return the set of names that `tree` would bind at MODULE scope.
+
+    Walks the body of a Module (or any block that acts like module top-level),
+    collecting binding names from assignments, imports, defs, and loops.
+    Skips names inside FunctionDef / AsyncFunctionDef / ClassDef bodies —
+    those are function/class-local and don't leak to the kernel namespace.
+
+    Returns a set of str. Callers filter against _RESERVED_KERNEL_GLOBALS.
+    """
+    import ast
+    names: set = set()
+
+    def _add_from_target(t):
+        # A single assignment target may be a Name (simple), Tuple/List
+        # (unpacking), or Starred (a, *b = ...). Recurse for Tuple/List/Starred.
+        # Subscript / Attribute are NOT bindings of new names — skip them.
+        if isinstance(t, ast.Name):
+            names.add(t.id)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            for elt in t.elts:
+                _add_from_target(elt)
+        elif isinstance(t, ast.Starred):
+            _add_from_target(t.value)
+        # Subscript / Attribute intentionally ignored — those mutate an
+        # existing object, they don't bind a new global.
+
+    for node in tree.body:
+        # a) Simple / annotated / augmented assignment
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                _add_from_target(t)
+        elif isinstance(node, ast.AnnAssign):
+            _add_from_target(node.target)
+        elif isinstance(node, ast.AugAssign):
+            # `sc += 1` requires an existing binding, but Python semantically
+            # rebinds the name to the augmented value. For safety, treat as a
+            # binding — a user writing `sc += 1` in Opus's code is a red flag.
+            _add_from_target(node.target)
+
+        # b) Imports (name and alias forms)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                # For `import a.b` (no asname) the bound name is `a`.
+                if not alias.asname and "." in bound:
+                    bound = bound.split(".", 1)[0]
+                # `from x import *` uses "*" — nothing we can pre-flag reliably;
+                # skip so we don't over-block legitimate wildcard imports.
+                if bound != "*":
+                    names.add(bound)
+
+        # c) Function / async function / class definitions bind the def name
+        #    at MODULE scope; their bodies do NOT leak (that's the whole point
+        #    of function-scoping). Add only the def's own name.
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+
+        # d) for / while / with — the loop/with itself is at module level, so
+        #    both the loop variable / with-target AND the body's bindings leak
+        #    to the module namespace. Recurse into the body so a `sc = ...`
+        #    inside a `for` body gets flagged (the Model_Mon 2026-07-28 shape).
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _add_from_target(node.target)
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.body, type_ignores=[])))
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.orelse, type_ignores=[])))
+        elif isinstance(node, ast.While):
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.body, type_ignores=[])))
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.orelse, type_ignores=[])))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _add_from_target(item.optional_vars)
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.body, type_ignores=[])))
+
+        # e) try / if — recurse into their branches (module scope continues)
+        elif isinstance(node, ast.Try):
+            names.update(_names_bound_at_module_scope(node))  # walks node.body
+            for handler in node.handlers:
+                # `except Exception as e:` — `e` is bound in the handler.
+                if handler.name:
+                    names.add(handler.name)
+                # Recurse into handler body — bindings inside the except leak
+                names.update(_names_bound_at_module_scope(ast.Module(body=handler.body, type_ignores=[])))
+            for h_body in (node.orelse, node.finalbody):
+                names.update(_names_bound_at_module_scope(ast.Module(body=h_body, type_ignores=[])))
+        elif isinstance(node, ast.If):
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.body, type_ignores=[])))
+            names.update(_names_bound_at_module_scope(ast.Module(body=node.orelse, type_ignores=[])))
+
+        # Everything else (Expr, Return, Raise, etc.) doesn't bind.
+
+    return names
+
+
+def _detect_kernel_global_shadow(code: str):
+    """AST-scan `code` for top-level bindings of reserved kernel globals.
+
+    Returns None if `code` is safe. Returns a rejection message string if
+    `code` would poison the kernel by rebinding `sc`, `spark`, `dbutils`, or
+    `oidlUtils` at module scope.
+
+    Never raises — a SyntaxError in Opus's code is left to AIDP to report
+    (returning None here lets the normal execution path handle it).
+    """
+    import ast
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None  # AIDP kernel will surface the syntax error
+    bound = _names_bound_at_module_scope(tree)
+    shadowed = sorted(bound & _RESERVED_KERNEL_GLOBALS)
+    if not shadowed:
+        return None
+    return (
+        f"BLOCKED: your diagnostic code rebinds reserved kernel global(s) "
+        f"{shadowed} at module scope. AIDP's per-command prologue calls "
+        f"`sc.setJobGroup(<cmd-id>, ...)` — any rebinding here POISONS the "
+        f"kernel for every subsequent cell in this task and downstream tasks. "
+        f"NO recovery is possible short of a kernel restart (which loses ALL "
+        f"customer state — imports, variables, cached DataFrames).\n"
+        f"FIX: rename to a `_probe_`-prefixed name (e.g. `_probe_sc`, "
+        f"`_sc_local`), OR wrap your diagnostic in a function so bindings "
+        f"stay function-local:\n"
+        f"    def _probe():\n"
+        f"        {shadowed[0]} = ...   # local, doesn't leak\n"
+        f"        print(...)\n"
+        f"    _probe()\n"
+        f"Then re-submit."
+    )
+
+
 # ─── Pip Install Tracking ────────────────────────────────────────────────────
 
 _installed_packages: set = set()  # package names installed via pip during migration, cleared per job
@@ -549,6 +704,14 @@ reads — those stay as table reads (see the unconditional rule above).
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 
+# TODO(credential-store): FIX_PROMPT below embeds a hardcoded MLflow tracking
+# URI with inline credentials (see the `CRITICAL - MLFLOW` section, currently
+# `admin:...@mlflow-oci.prod.navi-sa.in`). This is intentional for the current
+# release: cluster creation is automated, and env-var-based injection would
+# still require the URL to live in code somewhere upstream. Move to a
+# credential-store lookup (OCI Vault / AIDP secrets / customer-supplied
+# secret path) in a future release. Do NOT add this TODO INSIDE the prompt
+# string — Opus reads the prompt and may copy TODO text into customer code.
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
 
@@ -774,6 +937,66 @@ DO NOT rewrite:
 
 Do NOT wrap the PermissionError in a bare try/except that swallows it — silently
 produces no file and downstream code fails on the missing artifact.
+
+
+CRITICAL — MLFLOW (execute-first fix path; mirrors CELL_MIGRATE_PROMPT):
+  When a %python cell fails with any of these signatures — treat them as the same
+  root cause: the customer's code is using MLflow but the tracking/registry URI
+  points at AIDP's default local file store instead of Navi's OCI MLflow server:
+    - `MlflowException: Registered Model with name=<X> not found`
+    - `MlflowException: RESOURCE_DOES_NOT_EXIST: Experiment '<X>' does not exist`
+    - `mlflow.get_tracking_uri() → 'file:///Workspace/mlruns'` (or any `file:` URI)
+    - Any `client.get_latest_versions(...)` / `client.search_registered_models(...)`
+      / `mlflow.start_run(...)` failing because the local file registry is empty
+  These are NOT DATA_UNAVAIL. The fix is deterministic — set the tracking URI:
+
+  1. Add mlflow.set_tracking_uri() ONCE in the first cell that references mlflow.
+     If the failing cell IS the first such cell, prepend both the import and the
+     tracking-URI call inside this cell:
+        import mlflow
+        mlflow.set_tracking_uri("https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in")
+     If an earlier cell already did `import mlflow` without set_tracking_uri, the
+     failure is downstream — the fix for THIS cell is still to set the URI at
+     the top of THIS cell (idempotent — subsequent calls with the same URI are
+     no-ops), because you can only edit the failing cell, not earlier ones.
+     Do NOT rewrite `os.environ["MLFLOW_TRACKING_URI"] = "..."` in place of
+     set_tracking_uri — mlflow reads set_tracking_uri lazily and the env var
+     may be ignored once the mlflow module is already imported.
+
+  2. Convert MLflow 2.x deprecated APIs to 3.x equivalents when they fail:
+     Stage-based APIs (`stages=['Production']`, `stages=['Staging']`) are
+     removed in MLflow 3.x. Replace with alias-based equivalents:
+
+       get_latest_versions(name, stages=['Production']) → get_model_version_by_alias(name, "<production-alias>")
+       get_latest_versions(name, stages=['Staging'])    → get_model_version_by_alias(name, "<staging-alias>")
+
+     The ALIAS NAME depends on the customer's registry convention. Try these
+     in order:
+       (a) Navi convention (empirically observed on Navi's OCI MLflow server):
+             Production → alias 'champion'
+             Staging    → alias 'challenger'
+       (b) Generic default (some setups mirror stage names as aliases):
+             Production → alias 'production'
+             Staging    → alias 'staging'
+       (c) If neither works, PROBE via run_on_cluster (ONE round trip):
+             _rm = client.get_registered_model(name)
+             print("aliases:", _rm.aliases)  # dict of alias → version
+           Then use whichever alias points at the intended version. If aliases
+           is empty, fall back to `get_latest_versions(name)` without a stage
+           filter and pick the latest version by number.
+
+     Save a round trip: try (a) FIRST for Navi jobs (the migration output-base
+     path typically contains "navi" or "ai_migration_phase"). Only fall back
+     to (b)/(c) if 'champion'/'challenger' return not-found.
+
+  3. Do NOT rewrite MLflow client calls to raw requests.post() REST API calls.
+  4. Do NOT mark the cell DATA_UNAVAIL for the empty-registry symptom — the
+     registry APPEARS empty because the URI is wrong. Setting the URI fixes it.
+  5. Do NOT wrap MLflow calls in try/except that swallows the error.
+  6. If MLflow tracking STILL fails after the URI fix (real network / auth
+     issue with the OCI server), THEN mark DATA_UNAVAIL — but only after
+     confirming via run_on_cluster that the URI is set AND
+     `client.search_registered_models(max_results=1)` still fails.
 
 
 THREADED notebook.run DISPATCH FAILURES (applies when the failing cell contains
@@ -2135,6 +2358,16 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         # Track any pip install commands
         for pkg in extract_pip_packages(code):
             _installed_packages.add(pkg)
+
+        # Reject shadowing of reserved kernel globals (sc / spark / dbutils /
+        # oidlUtils) BEFORE the code reaches the kernel. If Opus rebinds `sc`
+        # here, AIDP's per-command prologue `sc.setJobGroup(...)` fails and
+        # the kernel is unrecoverable. Returning a rejection message to Opus
+        # lets it retry with a `_probe_`-prefixed name — cheap and safe.
+        _shadow_msg = _detect_kernel_global_shadow(code)
+        if _shadow_msg:
+            return _shadow_msg
+
         if session:
             try:
                 result = await session.execute(code, timeout=1200)
