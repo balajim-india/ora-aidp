@@ -1058,46 +1058,60 @@ class TestUnverifiedShapes:
 
 
 class TestStrictModeRejectsUnverifiedShapes:
+    """Strict mode is enforced at the create CHOKEPOINT (top of every
+    attempt in _create_with_limits_heal, on the payload's shapes) — these
+    tests drive the real create wrapper end to end."""
+
     class _Cfg:
         lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
 
-    class _FakeAidp:
-        config = None  # set per test
+    def _fake(self, accept=True):
+        outer = self
 
-    def _fake(self):
-        fake = self._FakeAidp()
-        fake.config = self._Cfg()
-        return fake
+        class FakeAidp:
+            config = outer._Cfg()
+            def __init__(self):
+                self.calls = []
+            def create_cluster(self, p):
+                self.calls.append(p["workerConfig"]["workerShape"])
+                assert accept, "create must never be attempted in this test"
+                return {"key": "ok"}
+        return FakeAidp()
+
+    @staticmethod
+    def _payload_for(node_type_id):
+        from dbx_export.cluster_converter import convert_dbx_cluster
+        return convert_dbx_cluster(
+            {"node_type_id": node_type_id, "num_workers": 1},
+            "t", prefix="ai_tool").aidp_payload
 
     def test_gpu_job_rejected_against_committed_table(self):
         # gpu.a10 has NO verification record in the committed table — a GPU
         # job must not pass strict mode just because the table exists.
-        from dbx_export.cluster_converter import convert_dbx_cluster
         main_mod, _ = _import_main_module()
-        conv = convert_dbx_cluster(
-            {"node_type_id": "g5.4xlarge", "num_workers": 1}, "t", prefix="ai_tool")
-        report = _Report()
-        offenders = main_mod._strict_reject_unverified_shapes(
-            conv, self._fake(), lambda *a: None, report, "gpu_cluster")
-        assert offenders == {"gpu.a10": "unverified"}
+        fake, report = self._fake(accept=False), _Report()
+        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
+            main_mod._create_cluster_with_intel_fallback(
+                fake, self._payload_for("g5.4xlarge"), lambda *a: None,
+                report, require_verified_limits=True)
+        assert exc.value.offenders == {"gpu.a10": "unverified"}
+        assert fake.calls == []  # zero create attempts
         assert any("strict-verified-limits" in e for e in report.errors)
 
     def test_fully_verified_cpu_job_passes(self):
-        from dbx_export.cluster_converter import convert_dbx_cluster
         main_mod, _ = _import_main_module()
-        conv = convert_dbx_cluster(
-            {"node_type_id": "r5.xlarge", "num_workers": 1}, "t", prefix="ai_tool")
-        report = _Report()
-        offenders = main_mod._strict_reject_unverified_shapes(
-            conv, self._fake(), lambda *a: None, report, "cpu_cluster")
-        assert offenders == {}
+        fake, report = self._fake(), _Report()
+        result = main_mod._create_cluster_with_intel_fallback(
+            fake, self._payload_for("r5.xlarge"), lambda *a: None,
+            report, require_verified_limits=True)
+        assert result == {"key": "ok"}
+        assert fake.calls == ["intel.generic"]
         assert report.errors == []
 
     def test_partial_lazy_table_rejected(self, tmp_path, monkeypatch):
         # A table built only by lazy self-healing is marked partial — strict
         # mode must reject it even though the table exists and is labeled.
         import cluster_shape_mapping as csm
-        from dbx_export.cluster_converter import convert_dbx_cluster
         main_mod, _ = _import_main_module()
         monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
                             tmp_path / "aidp_shape_limits.json")
@@ -1107,11 +1121,13 @@ class TestStrictModeRejectsUnverifiedShapes:
                           "status": "partial", "source": "self-heal"}}},
             "intel.generic": {"memory_by_ocpu": {"2": [16, 32]}},
         }))
-        conv = convert_dbx_cluster(
-            {"node_type_id": "r5.xlarge", "num_workers": 1}, "t", prefix="ai_tool")
-        offenders = main_mod._strict_reject_unverified_shapes(
-            conv, self._fake(), lambda *a: None, _Report(), "cpu_cluster")
-        assert offenders == {"intel.generic": "partial"}
+        fake = self._fake(accept=False)
+        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
+            main_mod._create_cluster_with_intel_fallback(
+                fake, self._payload_for("r5.xlarge"), lambda *a: None,
+                _Report(), require_verified_limits=True)
+        assert exc.value.offenders == {"intel.generic": "partial"}
+        assert fake.calls == []
 
 
 class TestStrictModeStaleVerifiedTable:
@@ -1250,10 +1266,15 @@ class TestStrictModeCoversIntelFallback:
         }))
         fake = self._fake_intel_rejecting(AidpApiError)
         report = _Report()
-        with pytest.raises(AidpApiError, match="intel.generic shape is not supported"):
+        # The amd retry re-enters the heal chokepoint, which rejects the
+        # MUTATED payload's unverified amd shape — surfacing as the typed
+        # policy rejection (phase 3 converts it to a REJECTED status; this
+        # is the intended improvement over re-raising the Intel API error).
+        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
             main_mod._create_cluster_with_intel_fallback(
                 fake, self._intel_payload(), lambda *a: None, report,
                 require_verified_limits=True)
+        assert exc.value.offenders == {"amd.generic": "partial"}
         assert fake.calls == ["intel.generic"]  # AMD create never attempted
         assert any("strict-verified-limits" in e for e in report.errors)
 
@@ -1291,6 +1312,97 @@ class TestStrictModeCoversIntelFallback:
             fake, self._intel_payload(), lambda *a: None, _Report())
         assert result == {"key": "ok"}
         assert fake.calls == ["intel.generic", "amd.generic"]
+
+
+class TestPhase3StrictRejectionHandling:
+    """Criterion 2b: BOTH phase-3 catch sites (job_clusters loop AND
+    existing_cluster_id loop) must convert StrictLimitsRejected into a
+    graceful REJECTED status — the rejection must never escape
+    phase3_create_clusters_and_workflows() and kill the export, and no
+    workflow may be created on top of the rejection."""
+
+    class _Cfg:
+        lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
+
+    def _fakes(self):
+        import types
+        outer = self
+
+        class FakeAidp:
+            config = outer._Cfg()
+            def __init__(self):
+                self.creates = 0
+            def find_cluster_by_name(self, name):
+                return None
+            def find_workflow_by_name(self, name):
+                return None
+            def list_clusters(self):
+                return []
+            def create_cluster(self, payload):
+                self.creates += 1
+                raise AssertionError("create must never be attempted")
+
+        class FakeDbx:
+            def get_cluster(self, cid):
+                # GPU spec: gpu.a10 has no verification record -> strict
+                # rejects it at the chokepoint.
+                return {"cluster_name": f"ex_{cid}",
+                        "node_type_id": "g5.4xlarge", "num_workers": 1}
+
+        def graph_for(settings):
+            node = types.SimpleNamespace(
+                job_def={"settings": settings}, fetch_error=None)
+            return types.SimpleNamespace(jobs={"1": node}, files={})
+
+        return FakeAidp(), FakeDbx(), graph_for
+
+    def _run_phase3(self, main_mod, aidp, dbx, graph):
+        from dbx_export.report import Report
+        report = Report(run_id="t", dbx_root_job_id="1",
+                        target_base="/x", prefix="ai_tool")
+        # Must return normally — a StrictLimitsRejected escaping here would
+        # terminate the whole export instead of degrading to REJECTED.
+        main_mod.phase3_create_clusters_and_workflows(
+            aidp=aidp, dbx=dbx, graph=graph,
+            nb_target_paths={}, uri_to_aidp={},
+            target_base="/x", prefix="ai_tool",
+            overwrite_workflow=False, cluster_override_key=None,
+            report=report, require_verified_limits=True)
+        return report
+
+    def test_job_clusters_site_converts_to_rejected(self):
+        main_mod, _ = _import_main_module()
+        aidp, dbx, graph_for = self._fakes()
+        graph = graph_for({
+            "name": "job_a",
+            "job_clusters": [{"job_cluster_key": "jc1",
+                              "new_cluster": {"node_type_id": "g5.4xlarge",
+                                              "num_workers": 1}}],
+            "tasks": [],
+        })
+        report = self._run_phase3(main_mod, aidp, dbx, graph)
+        assert aidp.creates == 0
+        job = report.jobs[0]
+        assert "REJECTED (strict: unverified shape limits)" in job.cluster_status
+        # cluster_create_failed + no resolvable cluster -> the workflow is
+        # never created on top of the rejection.
+        assert job.status == "FAILED"
+        assert job.failure_reason == "no_cluster_available"
+
+    def test_existing_cluster_site_converts_to_rejected(self):
+        main_mod, _ = _import_main_module()
+        aidp, dbx, graph_for = self._fakes()
+        graph = graph_for({
+            "name": "job_b",
+            "job_clusters": [],
+            "tasks": [{"task_key": "t1", "existing_cluster_id": "c-123"}],
+        })
+        report = self._run_phase3(main_mod, aidp, dbx, graph)
+        assert aidp.creates == 0
+        job = report.jobs[0]
+        assert "REJECTED (strict: unverified shape limits)" in job.cluster_status
+        assert job.status == "FAILED"
+        assert job.failure_reason == "no_cluster_available"
 
 
 class TestStartupGateScope:

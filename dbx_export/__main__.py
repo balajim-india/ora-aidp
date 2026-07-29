@@ -995,6 +995,24 @@ def _limits_startup_gate(args, run_region) -> "Optional[ExitCode]":
     return None
 
 
+class StrictLimitsRejected(Exception):
+    """Strict mode (--require-verified-limits) refused a cluster create:
+    at least one shape the payload would use is not marked
+    verification[shape].status == 'verified' in the regional limits table.
+
+    Deliberately NOT an AidpApiError subclass (so API-error handling can
+    never swallow a policy rejection) and not a ShapeMappingError (it never
+    crosses module boundaries — raised by the create chokepoint below and
+    converted by phase 3 into the REJECTED status)."""
+
+    def __init__(self, offenders: dict, cluster_name: str):
+        self.offenders = offenders
+        self.cluster_name = cluster_name
+        detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
+        super().__init__(
+            f"cluster {cluster_name!r} rejected — unverified shape(s): {detail}")
+
+
 def _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name: str):
     """Strict mode (--require-verified-limits) core: every shape a create
     would use must have _meta.verification[shape].status == "verified" in
@@ -1016,15 +1034,6 @@ def _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name: str):
             f"strict-verified-limits: cluster {cluster_name!r} rejected — "
             f"unverified shape(s): {detail}")
     return offenders
-
-
-def _strict_reject_unverified_shapes(conv, aidp, tprint_fn, report,
-                                     cluster_name: str):
-    """Strict check for a conversion's resolved driver/worker shapes."""
-    shapes = {res.aidp_shape
-              for res in (conv.driver_shape_res, conv.worker_shape_res)
-              if res is not None}
-    return _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name)
 
 
 def _payload_shapes(payload) -> set:
@@ -1061,6 +1070,17 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
     limits message, nothing new could be learned, or the cycle cap is hit.
     """
     for cycle in range(MAX_LIMITS_HEAL_CYCLES + 1):
+        # Strict-mode chokepoint: the payload is the thing being created, so
+        # checking ITS shapes here, on every attempt, covers every caller and
+        # every payload-mutating recovery (e.g. the intel->amd fallback's
+        # retry re-enters this loop) by construction — no upstream site has
+        # to remember a re-check.
+        if require_verified_limits:
+            cluster_name = payload.get("displayName", "")
+            offenders = _strict_reject_shapes(
+                _payload_shapes(payload), aidp, tprint_fn, report, cluster_name)
+            if offenders:
+                raise StrictLimitsRejected(offenders, cluster_name)
         try:
             return aidp.create_cluster(payload)
         except AidpApiError as e:
@@ -1161,12 +1181,10 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report,
                 f"WARN shape-fallback: intel.generic → amd.generic ({', '.join(replaced)}) "
                 f"on cluster displayName={payload.get('displayName')!r}"
             )
-            if require_verified_limits and _strict_reject_shapes(
-                    _payload_shapes(payload), aidp, tprint_fn, report,
-                    payload.get("displayName", "")):
-                tprint_fn("    [strict-limits] AMD fallback blocked — "
-                          "re-raising the original Intel rejection")
-                raise
+            # The amd retry re-enters _create_with_limits_heal, whose
+            # strict-mode chokepoint re-checks the MUTATED payload's shapes
+            # by construction (raising StrictLimitsRejected if amd is not
+            # verified) — no explicit re-check needed here.
             return _create_with_limits_heal(aidp, payload, tprint_fn, report,
                                             require_verified_limits=require_verified_limits)
         raise
@@ -1344,12 +1362,6 @@ def phase3_create_clusters_and_workflows(
                 conv.library_refs.append({"requirements": _uri})
                 _aidp_path = uri_to_aidp.get(_uri, "<not uploaded>")
                 tprint(f"    [lib-from-notebook-pip] adding requirements to cluster libraries: {_aidp_path}")
-            if require_verified_limits and _strict_reject_unverified_shapes(
-                    conv, aidp, tprint, report, target_cluster_name):
-                cluster_create_failed = True
-                cluster_status_msgs.append(
-                    f"{jc_key} → REJECTED (strict: unverified shape limits)")
-                continue
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
@@ -1414,6 +1426,13 @@ def phase3_create_clusters_and_workflows(
                         # loudly so the operator can spot a systemic issue.
                         tprint(f"    [baseline] [WARN] baseline lib install on {aidp_key} failed: {e}")
                         report.errors.append(f"baseline-lib-install: {aidp_key}: {e}")
+            except StrictLimitsRejected:
+                # _strict_reject_shapes already printed the details and
+                # recorded the report error at the chokepoint.
+                cluster_create_failed = True
+                cluster_status_msgs.append(
+                    f"{jc_key} → REJECTED (strict: unverified shape limits)")
+                continue
             except AidpApiError as e:
                 cluster_create_failed = True
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
@@ -1477,12 +1496,6 @@ def phase3_create_clusters_and_workflows(
                 for _uri in conv.init_script_refs:
                     _aidp = uri_to_aidp.get(_uri, "<not uploaded>")
                     tprint(f"    [init-scripts]   {_uri} -> {_aidp}")
-            if require_verified_limits and _strict_reject_unverified_shapes(
-                    conv, aidp, tprint, report, target_cluster_name):
-                cluster_status_msgs.append(
-                    f"existing_cluster_id {existing_id} → REJECTED "
-                    f"(strict: unverified shape limits)")
-                continue
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
@@ -1501,6 +1514,13 @@ def phase3_create_clusters_and_workflows(
                     except AidpApiError as e:
                         tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
                         report.errors.append(f"library-install: {aidp_key}: {e}")
+            except StrictLimitsRejected:
+                # _strict_reject_shapes already printed the details and
+                # recorded the report error at the chokepoint.
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → REJECTED "
+                    f"(strict: unverified shape limits)")
+                continue
             except AidpApiError as e:
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
                 cluster_status_msgs.append(f"existing_cluster_id {existing_id} → FAILED ({e})")
