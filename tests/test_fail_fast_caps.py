@@ -24,31 +24,34 @@ JOB_MIGRATE = os.path.join(REPO, "scripts", "job_migrate.py")
 
 
 class TestConstantsDeclared(unittest.TestCase):
-    """The four caps must be declared with the right values in agent_migrate.py."""
+    """The four caps must be declared with the right DEFAULT values in
+    agent_migrate.py. PR-36 review: each cap is env-overridable
+    (AIDP_<NAME> env var), so the declaration shape is
+        NAME = int(os.environ.get("AIDP_NAME", "<default>"))
+    These tests assert the default embedded in that expression."""
+
+    _DECL = r'^%s\s*=\s*int\(os\.environ\.get\("AIDP_%s",\s*"(\d+)"\)\)'
 
     @classmethod
     def setUpClass(cls):
         cls.src = open(AGENT_MIGRATE).read()
 
-    def test_max_run_on_cluster_per_call_is_3(self):
-        m = re.search(r"^MAX_RUN_ON_CLUSTER_PER_CALL\s*=\s*(\d+)", self.src, re.MULTILINE)
-        self.assertIsNotNone(m, "MAX_RUN_ON_CLUSTER_PER_CALL constant missing")
-        self.assertEqual(int(m.group(1)), 3)
+    def _default_of(self, name):
+        m = re.search(self._DECL % (name, name), self.src, re.MULTILINE)
+        self.assertIsNotNone(m, f"{name} env-overridable declaration missing")
+        return int(m.group(1))
 
-    def test_max_tool_rounds_fix_is_5(self):
-        m = re.search(r"^MAX_TOOL_ROUNDS_FIX\s*=\s*(\d+)", self.src, re.MULTILINE)
-        self.assertIsNotNone(m, "MAX_TOOL_ROUNDS_FIX constant missing")
-        self.assertEqual(int(m.group(1)), 5)
+    def test_max_run_on_cluster_per_call_default_3(self):
+        self.assertEqual(self._default_of("MAX_RUN_ON_CLUSTER_PER_CALL"), 3)
 
-    def test_max_tool_rounds_migrate_is_5(self):
-        m = re.search(r"^MAX_TOOL_ROUNDS_MIGRATE\s*=\s*(\d+)", self.src, re.MULTILINE)
-        self.assertIsNotNone(m, "MAX_TOOL_ROUNDS_MIGRATE constant missing")
-        self.assertEqual(int(m.group(1)), 5)
+    def test_max_tool_rounds_fix_default_5(self):
+        self.assertEqual(self._default_of("MAX_TOOL_ROUNDS_FIX"), 5)
 
-    def test_max_fix_attempts_is_3(self):
-        m = re.search(r"^MAX_FIX_ATTEMPTS\s*=\s*(\d+)", self.src, re.MULTILINE)
-        self.assertIsNotNone(m, "MAX_FIX_ATTEMPTS constant missing")
-        self.assertEqual(int(m.group(1)), 3)
+    def test_max_tool_rounds_migrate_default_5(self):
+        self.assertEqual(self._default_of("MAX_TOOL_ROUNDS_MIGRATE"), 5)
+
+    def test_max_fix_attempts_default_3(self):
+        self.assertEqual(self._default_of("MAX_FIX_ATTEMPTS"), 3)
 
     def test_constants_block_documents_rationale(self):
         """The constants block must include the WHY — a future dev reading

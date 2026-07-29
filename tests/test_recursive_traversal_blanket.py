@@ -36,7 +36,7 @@ def _check_blanket_rule(code: str) -> str:
         r'|\.rglob\s*\('
         r'|\.glob\s*\(\s*["\'][^"\']*\*\*'
         r'|\bgrep\b[^\n]*?-[rR]'
-        r'|\bfind\b'
+        r'|\bfind\b(?!\s*\()'   # shell find; excludes Python str.find(...) calls
         r'|\bls\b[^\n]*?-R'
         r')'
     )
@@ -160,6 +160,77 @@ class TestSourceHasBlanketRule(unittest.TestCase):
         self.assertGreater(specific_pos, 0, "specific /Workspace|/aidp|/Volumes rule not found")
         self.assertGreater(blanket_pos, specific_pos,
                            "blanket rule must appear AFTER specific rules for better error messages")
+
+
+class TestFindMethodCallExcluded(unittest.TestCase):
+    """PR-36 review fix: `\\bfind\\b` must NOT match Python's str.find(...) —
+    a bounded string operation. Before the (?!\\s*\\() guard, ANY diagnostic
+    using str.find() plus an absolute path literal was falsely BLOCKED, and
+    the refusal still consumed one MAX_RUN_ON_CLUSTER_PER_CALL budget slot."""
+
+    def test_str_find_method_with_abs_path_allowed(self):
+        code = (
+            'with open("/Volumes/default/default/dbfs/config.ini") as f:\n'
+            '    text = f.read()\n'
+            'pos = text.find("threshold")\n'
+        )
+        self.assertEqual(_check_blanket_rule(code), "ALLOWED")
+
+    def test_str_find_spaced_call_allowed(self):
+        # `find (` with whitespace before the paren is still call syntax
+        code = 'idx = name.find ("x")\nprint("/data/out.csv")'
+        self.assertEqual(_check_blanket_rule(code), "ALLOWED")
+
+    def test_shell_find_in_subprocess_list_still_blocked(self):
+        code = 'import subprocess\nsubprocess.run(["find", "/Volumes/default", "-name", "*.ini"])'
+        self.assertEqual(_check_blanket_rule(code), "BLOCKED")
+
+    def test_known_gap_midstring_path_not_caught(self):
+        """KNOWN GAP (pre-existing, unchanged by the find-guard fix): the
+        abs-path detector requires the path literal to start immediately
+        after a quote (`"/data/..."`). A path embedded mid-string —
+        `os.system("find /data ...")` — is not quote-adjacent, so the
+        blanket rule does not fire. Same class as the documented
+        variable-driven-path gap in the PR body. This test pins the current
+        behavior; if the detector is ever widened, flip the expectation."""
+        # Security note: the os.system(...) below is a STRING FIXTURE fed to a
+        # regex classifier — it is never executed. It exists precisely because
+        # os.system is the risky pattern the production rule inspects.
+        code = 'import os\nos.system("find /data -name config.ini")'
+        self.assertEqual(_check_blanket_rule(code), "ALLOWED")
+
+    def test_production_regex_has_the_guard(self):
+        """Structural: the production pattern carries the (?!\\s*\\() guard at
+        BOTH find sites (the FUSE-gated rule and the blanket rule)."""
+        with open(AGENT_MIGRATE, encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(src.count(r"\bfind\b(?!\s*\()"), 2,
+                         "expected the str.find() exclusion guard at both find-rule sites")
+
+
+class TestCapsEnvOverridable(unittest.TestCase):
+    """PR-36 review fix: the Fix-7z caps must be overridable per-run via env
+    vars so a hard notebook can get deeper investigation without a code edit."""
+
+    def test_defaults_and_env_override(self):
+        import subprocess, sys, json
+        probe = (
+            "import sys, json; sys.path.insert(0, r'%s');"
+            "import agent_migrate as a;"
+            "print(json.dumps([a.MAX_FIX_ATTEMPTS, a.MAX_TOOL_ROUNDS_FIX,"
+            " a.MAX_TOOL_ROUNDS_MIGRATE, a.MAX_RUN_ON_CLUSTER_PER_CALL]))"
+            % os.path.join(REPO, "scripts")
+        )
+        env = dict(os.environ, PYTHONUTF8="1")
+        out = subprocess.run([sys.executable, "-c", probe], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [3, 5, 5, 3])
+
+        env2 = dict(env, AIDP_MAX_FIX_ATTEMPTS="10", AIDP_MAX_TOOL_ROUNDS_FIX="25",
+                    AIDP_MAX_TOOL_ROUNDS_MIGRATE="10", AIDP_MAX_RUN_ON_CLUSTER_PER_CALL="6")
+        out2 = subprocess.run([sys.executable, "-c", probe], env=env2,
+                              capture_output=True, text=True)
+        self.assertEqual(json.loads(out2.stdout.strip().splitlines()[-1]), [10, 25, 10, 6])
 
 
 if __name__ == "__main__":

@@ -103,30 +103,36 @@ OUTPUT_FOLDER = "agent-migrated"
 #
 # See PR <TBD> for full rationale and the Sigmoid log evidence.
 
+# All four caps are env-overridable (PR-36 review): the 10→3 / 25→5 tightening
+# is empirically grounded on Sigmoid/Model_Mon runs, but a hard notebook that
+# genuinely needs deeper investigation shouldn't require a code edit to
+# unblock. Operators can restore the old behavior per-run, e.g.:
+#   AIDP_MAX_FIX_ATTEMPTS=10 AIDP_MAX_TOOL_ROUNDS_FIX=25 python3 job_migrate_from_workflow.py ...
+
 # Max `run_on_cluster` calls per Opus call (one fix attempt = one Opus call).
 # After the cap, further `run_on_cluster` calls are refused by the tool with
 # a clear next-step message ("submit_code or make_note, do not keep
 # investigating"). Investigation phase ends here — commit to a fix.
-MAX_RUN_ON_CLUSTER_PER_CALL = 3
+MAX_RUN_ON_CLUSTER_PER_CALL = int(os.environ.get("AIDP_MAX_RUN_ON_CLUSTER_PER_CALL", "3"))
 
 # Max tool-use rounds per Opus call for the FIX phase. Covers ALL tools
 # combined (run_on_cluster + explore_path + describe_table + submit_code +
 # make_note + etc.). With MAX_RUN_ON_CLUSTER_PER_CALL=3, five rounds is:
 #   1 look at error + 3 investigations + 1 submit_code = 5. Sufficient.
 # Was 25 in call_fix; burned tokens on exploration that never converged.
-MAX_TOOL_ROUNDS_FIX = 5
+MAX_TOOL_ROUNDS_FIX = int(os.environ.get("AIDP_MAX_TOOL_ROUNDS_FIX", "5"))
 
 # Max tool-use rounds per Opus call for the MIGRATE phase (pre-execution
 # rewrite of Databricks APIs → AIDP). Was 10; migration cells rarely need
 # more than 2-3 rounds since the rewrite rules are deterministic.
-MAX_TOOL_ROUNDS_MIGRATE = 5
+MAX_TOOL_ROUNDS_MIGRATE = int(os.environ.get("AIDP_MAX_TOOL_ROUNDS_MIGRATE", "5"))
 
 # Max fix attempts per failing cell before it is marked FAIL/PARTIAL and
 # the job moves on. Was 10. Empirically 85% of fixable cells resolve in
 # ≤2 attempts; attempts 4+ almost never help. 3 keeps most fixable cases
 # while capping worst-case wasted-token cost at ~15 tool calls / cell
 # (down from 250 = 94% reduction).
-MAX_FIX_ATTEMPTS = 3
+MAX_FIX_ATTEMPTS = int(os.environ.get("AIDP_MAX_FIX_ATTEMPTS", "3"))
 
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -2528,7 +2534,12 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
                     "See FIX_PROMPT rules for the full list of banned patterns.")
 
         # 2. `find` command combined with a FUSE-mount path mention.
-        if _mentions_fuse_mount_path and _re_scan.search(r'\bfind\b', _active_code):
+        # (?!\s*\() excludes Python method-call syntax — `text.find("x")` /
+        # `s.find(...)` is a bounded string operation, not the shell `find`
+        # walker. Without it, any diagnostic using str.find() plus a FUSE
+        # path literal was falsely BLOCKED (and the refusal still consumed
+        # one of the MAX_RUN_ON_CLUSTER_PER_CALL budget slots).
+        if _mentions_fuse_mount_path and _re_scan.search(r'\bfind\b(?!\s*\()', _active_code):
             return ("BLOCKED: `find` combined with a /Workspace, /aidp, or /Volumes path "
                     "mention — walks the FUSE tree same as `grep -r`, hangs the kernel. Use "
                     "`os.path.exists(specific_path)` for existence checks or `explore_path` "
@@ -2580,7 +2591,7 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
             r'|\.rglob\s*\('
             r'|\.glob\s*\(\s*["\'][^"\']*\*\*'
             r'|\bgrep\b[^\n]*?-[rR]'
-            r'|\bfind\b'
+            r'|\bfind\b(?!\s*\()'   # shell find; excludes Python str.find(...) calls
             r'|\bls\b[^\n]*?-R'
             r')'
         )
