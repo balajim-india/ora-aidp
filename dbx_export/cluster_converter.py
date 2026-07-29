@@ -12,11 +12,28 @@ fetch and AIDP upload happen elsewhere — this module produces:
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
 from .node_type_catalog import ShapeResolution, format_mapping_log_line, resolve_shape
+
+# scripts/ is not a package — put it on the path for cluster_shape_mapping,
+# the live-verified AIDP OCPU/memory validity table + normalizer.
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "scripts"))
+from cluster_shape_mapping import (  # noqa: E402
+    AUTO_TERMINATION_MAX,
+    AUTO_TERMINATION_MIN,
+    MAX_WORKER_COUNT,
+    ShapeMappingError,
+    apply_learned_limits,
+    normalize_shape_config,
+    parse_limits_from_error,
+    update_shape_limits,
+)
 
 # ─── BEGIN: recommended-spark-config (baked into every AIDP cluster we create) ─
 # Introduced 2026-07-20 for Navi migration.
@@ -497,8 +514,9 @@ def _filter_spark_dict(
 # dbx_export/node_type_catalog.py::resolve_shape() which:
 #   - preserves architecture family (ARM → arm.generic, Intel → intel.generic,
 #     AMD → amd.generic, GPU → gpu.a10) instead of collapsing everything to AMD
-#   - preserves exact vCPU / memory from a 54-entry catalog derived from Navi's
-#     real compute-usage report
+#   - preserves exact vCPU / memory from the node-type catalog (derived from
+#     Navi's real compute-usage report + common-family fill-ins; the SINGLE
+#     node-type source of truth — see node_type_catalog.py)
 #   - applies the correct OCPU formula per family (ARM: 1:1, x86/GPU: vCPU/2)
 #   - falls back with a family-suffix parser for unknown DBX types
 #   - flags ambiguous x86-fleet pools (Intel vs AMD undetectable) as WARN
@@ -526,14 +544,189 @@ class ClusterConversion:
     translated_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
 
 
-def _shape_config(res: ShapeResolution) -> Dict[str, int]:
+def _shape_config(res: ShapeResolution, log_lines: Optional[List[str]] = None,
+                  role: str = "") -> Dict[str, int]:
     """AIDP driver/worker ShapeConfig from a resolved catalog entry.
-    GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0."""
+    GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0.
+
+    The catalog preserves the DBX vCPU/memory exactly, but AIDP only accepts
+    a discrete set of OCPU counts and, per OCPU count, a discrete list of
+    memory values — the create API rejects anything else with
+    "Invalid ...ShapeConfig.memoryInGBs. Valid values are: [...]" (e.g.
+    amd.generic 4 OCPU allows exactly [32, 64, 128] GB; live-verified
+    2026-07-29, tables in scripts/cluster_shape_mapping.py). Without snapping,
+    catalog entries like mg-fleet.xlarge (ARM 4 OCPU / 16 GB) are guaranteed
+    create-time 400s. We snap UP onto the nearest valid combo so the workload
+    never gets less than the DBX spec had. Shapes without a limits table
+    (e.g. gpu.a10) pass through unchanged.
+    """
+    try:
+        norm = normalize_shape_config(
+            res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus)
+    except ShapeMappingError:
+        # No limits table for this shape (gpu.a10 today) — pass through.
+        if log_lines is not None:
+            log_lines.append(
+                f"  [shape-normalize] {role}: no validity table for "
+                f"{res.aidp_shape} — {res.ocpus} OCPU / {res.memory_gb} GB "
+                f"passed through unvalidated")
+        return {"ocpus": res.ocpus, "gpus": res.gpus, "memoryInGBs": res.memory_gb}
+    if norm.was_adjusted and log_lines is not None:
+        log_lines.append(f"  [shape-normalize] {role}: {norm.describe()}")
     return {
-        "ocpus": res.ocpus,
+        "ocpus": norm.ocpus,
         "gpus": res.gpus,
-        "memoryInGBs": res.memory_gb,
+        "memoryInGBs": norm.memory_gb,
     }
+
+
+def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
+                                 region: Optional[str] = None) -> List[str]:
+    """Self-heal a create payload after a shape-validation 400.
+
+    The limits file can lag reality (different region, AIDP platform update,
+    or a shape with no table yet like gpu.a10). When the create API rejects a
+    payload, its 400 message states the truth ("Invalid ...ShapeConfig.
+    memoryInGBs. Valid values are: [32, 64, 128]."). This function:
+
+      1. parses the learned facts out of ``error_text`` for the role the
+         error names (driverShapeConfig vs executorShapeConfig — AIDP's name
+         for the worker side),
+      2. persists list-type facts into the region-keyed limits store
+         (aidp_shape_limits.<region>.json; precedence: explicit path >
+         --shape-limits-path override > $AIDP_SHAPE_LIMITS_PATH > regional
+         default) so every later cluster benefits,
+      3. applies the learned facts DIRECTLY to both roles' shape configs in
+         ``payload`` — direct application (not full re-normalization) so that
+         partial knowledge is still used: an OCPU-only error snaps OCPUs even
+         when no memory table exists yet for that shape; the memory list for
+         the new OCPU count then arrives on the next 400, converging in at
+         most two heal cycles.
+
+    Retry contract: returns non-empty log lines ONLY when the payload
+    actually changed. Learning/persisting alone never justifies a retry —
+    an unchanged payload would just produce the identical 400 again. An
+    empty return means the caller must re-raise the original error.
+
+    ``region`` (when known) routes persistence to the REGION-KEYED store
+    (aidp_shape_limits.<region>.json — created lazily on the first learned
+    value) and enforces the region invariant under the write lock. If an
+    explicitly-configured file turns out to be labeled for a different
+    region, the learned values are applied IN MEMORY ONLY — the payload is
+    still fixed and retried, but the mismatched table is never modified.
+    """
+    is_driver_err = "driverShapeConfig" in error_text
+    role_key, shape_key, cfg_key = (
+        ("driverConfig", "driverShape", "driverShapeConfig") if is_driver_err
+        else ("workerConfig", "workerShape", "workerShapeConfig"))
+    shape = payload[role_key][shape_key]
+    err_ocpus = payload[role_key][cfg_key].get("ocpus")
+
+    learned = parse_limits_from_error(error_text, ocpus=err_ocpus)
+    if not learned:
+        return []
+
+    lines: List[str] = []
+
+    # Persist list-type knowledge (valid OCPU counts / memory lists) via the
+    # interprocess-safe transaction: parallel exporters self-heal into the
+    # same file, and a plain load->apply->save here would let them lose each
+    # other's learned values. Bounds (memory_gb_min/max) are payload-level
+    # only: the table model has no consumer for them and the global floor is
+    # already encoded in cluster_shape_mapping.
+    state = {"changed": False}
+
+    def _apply(current_limits: dict) -> None:
+        state["changed"] = apply_learned_limits(
+            current_limits, shape, err_ocpus, learned)
+
+    def _mark_partial(current_meta: dict, _limits_after: dict) -> dict:
+        # Self-heal learns single facts from create errors — it never proves
+        # a full shape sweep. When a learned fact CHANGED the stored table,
+        # the shape is recorded as PARTIAL — even if discovery had marked it
+        # verified: the API just contradicted the stored data, which is
+        # proof the verification is STALE (platform change). Provenance must
+        # reflect reality so strict mode stops trusting it.
+        if not state["changed"]:
+            return {}
+        verification = dict(current_meta.get("verification") or {})
+        was_verified = (verification.get(shape) or {}).get("status") == "verified"
+        verification[shape] = {"status": "partial",
+                               "date": time.strftime("%Y-%m-%d"),
+                               "source": ("self-heal (stale verified table)"
+                                          if was_verified else "self-heal")}
+        return {"verification": verification}
+
+    try:
+        limits = update_shape_limits(_apply, region=region,
+                                     meta_updates=_mark_partial)
+        if state["changed"]:
+            lines.append(f"  [shape-learn] {shape}: learned {learned} from "
+                         f"create-API 400; limits file updated")
+    except ShapeMappingError as exc:
+        from cluster_shape_mapping import REGION_MISMATCH_MARKER, load_shape_limits
+        if REGION_MISMATCH_MARKER not in str(exc):
+            raise  # corrupt file etc. — never mask it
+        # Belt-and-braces: with region-keyed defaults a mismatch is only
+        # reachable via an explicitly-configured (env/--path) file labeled
+        # for another region. Fix THIS payload with the learned facts, but
+        # never write into the mismatched table.
+        limits = load_shape_limits(required=False)
+        state["changed"] = apply_learned_limits(limits, shape, err_ocpus, learned)
+        if state["changed"]:
+            lines.append(
+                f"  [shape-learn] {shape}: learned {learned} from create-API "
+                f"400 — applied IN MEMORY ONLY ({exc}). Point "
+                f"AIDP_SHAPE_LIMITS_PATH at the correct per-region file to "
+                f"persist limits for '{region}'.")
+
+    mutated = False
+    for r_key, s_key, c_key, role in (
+            ("driverConfig", "driverShape", "driverShapeConfig", "driver"),
+            ("workerConfig", "workerShape", "workerShapeConfig", "worker")):
+        if payload[r_key][s_key] != shape:
+            continue  # learned facts are shape-specific
+        c = payload[r_key][c_key]
+        before = (c["ocpus"], c["memoryInGBs"])
+
+        # 1) Direct application of the learned facts (partial-table safe).
+        if "ocpus_valid" in learned and c["ocpus"] not in learned["ocpus_valid"]:
+            valid = sorted(learned["ocpus_valid"])
+            c["ocpus"] = next((v for v in valid if v >= c["ocpus"]), valid[-1])
+        if ("memory_valid_values" in learned
+                and before[0] == err_ocpus and c["ocpus"] == err_ocpus
+                and c["memoryInGBs"] not in learned["memory_valid_values"]):
+            # The memory list is specific to the OCPU count the error was
+            # about — only apply it to a role still at that count.
+            valid = sorted(learned["memory_valid_values"])
+            c["memoryInGBs"] = next(
+                (v for v in valid if v >= c["memoryInGBs"]), valid[-1])
+        if "memory_gb_min" in learned and c["memoryInGBs"] < learned["memory_gb_min"]:
+            c["memoryInGBs"] = learned["memory_gb_min"]
+        if "memory_gb_max" in learned and c["memoryInGBs"] > learned["memory_gb_max"]:
+            c["memoryInGBs"] = learned["memory_gb_max"]
+
+        # 2) Best-effort full normalization on top, now that the persisted
+        # table may cover this shape — harmonizes with any previously
+        # learned facts. Shapes still lacking a usable table keep the
+        # directly-applied values from step 1.
+        try:
+            norm = normalize_shape_config(
+                c["ocpus"], c["memoryInGBs"], shape=shape,
+                gpus=c.get("gpus", 0), limits=limits)
+            c["ocpus"], c["memoryInGBs"] = norm.ocpus, norm.memory_gb
+        except ShapeMappingError:
+            pass
+
+        if (c["ocpus"], c["memoryInGBs"]) != before:
+            mutated = True
+            lines.append(
+                f"  [shape-learn] {role}: {before[0]} OCPU / {before[1]} GB "
+                f"-> {c['ocpus']} OCPU / {c['memoryInGBs']} GB")
+
+    if not mutated:
+        return []  # identical payload -> identical 400; caller must re-raise
+    return lines
 
 
 def convert_dbx_cluster(
@@ -637,6 +830,40 @@ def convert_dbx_cluster(
         spark_conf[_k] = _rec_v
     # ─── END: recommended-spark-config merge + auto-heal ──────────────────
 
+    # Clamp worker counts into AIDP's live-verified bounds (min >= 1 is
+    # already guaranteed above; max <= 2000 per the API's own 400 message).
+    min_workers = int(min_workers)
+    max_workers = int(max_workers)
+    if max_workers > MAX_WORKER_COUNT:
+        shape_log_lines.append(
+            f"  [shape-normalize] maxWorkerCount {max_workers} -> "
+            f"{MAX_WORKER_COUNT} (AIDP maximum)")
+        max_workers = MAX_WORKER_COUNT
+    if min_workers > max_workers:
+        min_workers = max_workers
+
+    # autoTerminationMinutes semantics differ between platforms:
+    #   DBX 0            = "never terminate"  -> AIDP always-on = OMIT the key
+    #   DBX missing      -> default 30 min (fresh export sits idle otherwise)
+    #   AIDP effective range is [15, 44640] (live-verified business rule —
+    #   the schema claims [5, 59940] but a stricter layer rejects outside
+    #   15..44640 with "Please set an idle timeout between 15 minutes and
+    #   44640 minutes only").
+    _dbx_att = new_cluster.get("autotermination_minutes", 30)
+    auto_termination: Optional[int]
+    if not _dbx_att:  # 0 or None -> never terminate
+        auto_termination = None
+        shape_log_lines.append(
+            "  [shape-normalize] DBX autotermination_minutes=0 (never) -> "
+            "autoTerminationMinutes omitted (AIDP always-on)")
+    else:
+        auto_termination = min(AUTO_TERMINATION_MAX, max(AUTO_TERMINATION_MIN, int(_dbx_att)))
+        if auto_termination != int(_dbx_att):
+            shape_log_lines.append(
+                f"  [shape-normalize] autoTerminationMinutes {_dbx_att} -> "
+                f"{auto_termination} (AIDP allows [{AUTO_TERMINATION_MIN}, "
+                f"{AUTO_TERMINATION_MAX}])")
+
     aidp_payload: Dict[str, Any] = {
         "displayName": name,
         "description": f"Exported from DBX cluster: {cluster_display_name}",
@@ -644,19 +871,14 @@ def convert_dbx_cluster(
         "driverConfig": {
             "driverNodeType": driver_res.aidp_shape,
             "driverShape": driver_res.aidp_shape,
-            "driverShapeConfig": _shape_config(driver_res),
+            "driverShapeConfig": _shape_config(driver_res, shape_log_lines, "driver"),
         },
         "workerConfig": {
             "workerShape": worker_res.aidp_shape,
-            "workerShapeConfig": _shape_config(worker_res),
-            "minWorkerCount": int(min_workers),
-            "maxWorkerCount": int(max_workers),
+            "workerShapeConfig": _shape_config(worker_res, shape_log_lines, "worker"),
+            "minWorkerCount": min_workers,
+            "maxWorkerCount": max_workers,
         },
-        # Default auto-termination to 30 min when DBX cluster has none — a
-        # freshly-created AIDP cluster from an export sits idle by default
-        # (the migrated workflow hasn't been triggered yet); a shorter idle
-        # window avoids leaving compute running unattended.
-        "autoTerminationMinutes": new_cluster.get("autotermination_minutes", 30),
         "clusterRuntimeConfig": {
             "type": "SPARK",
             "sparkVersion": AIDP_SPARK_VERSION,
@@ -665,6 +887,9 @@ def convert_dbx_cluster(
             "initScripts": [],  # filled in later, after init scripts are uploaded
         },
     }
+
+    if auto_termination is not None:
+        aidp_payload["autoTerminationMinutes"] = auto_termination
 
     # Collect init script refs for later upload/translation.
     init_refs: List[str] = []
