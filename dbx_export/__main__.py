@@ -1137,12 +1137,13 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report,
     400 on the amd-substituted payload still self-heals. WARN loudly so
     operators know the fallback fired.
 
-    ``require_verified_limits``: strict mode was already enforced on the
-    PRE-fallback shapes by the caller, but the fallback MUTATES the payload
-    to amd.generic — so the mutated payload's shapes are re-checked here
-    before the AMD retry. Intel being verified says nothing about AMD; an
-    unverified AMD must never be created under strict mode (the original
-    Intel rejection is re-raised instead).
+    ``require_verified_limits``: strict mode is enforced at the CHOKEPOINT
+    inside _create_with_limits_heal(), which both the initial Intel request
+    and the mutated AMD retry pass through — this wrapper performs no strict
+    checks of its own. Intel being verified says nothing about AMD: when the
+    fallback substitutes amd.generic and AMD is not verified, the AMD
+    retry's chokepoint check raises StrictLimitsRejected before any create
+    attempt (phase 3 converts it to the REJECTED status).
 
     Any other create failure propagates unchanged (fail-loud).
     """
