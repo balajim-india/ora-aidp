@@ -62,6 +62,80 @@ DEFAULT_CLUSTER = None
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OUTPUT_FOLDER = "agent-migrated"
 
+# ═══════════════════════════════════════════════════════════════════════
+# FAIL-FAST INVESTIGATION CAPS (Fix 7z, 2026-07-29)
+# ═══════════════════════════════════════════════════════════════════════
+#
+# WHY THESE EXIST
+# ---------------
+# Historical trigger: Sigmoid_Txn_Budget_Monitoring / 01_budget_deviation_tracking
+# Cell 10 — Opus's fix-loop `run_on_cluster` fired
+# `glob.glob('/Volumes/**/hourly_config.ini', recursive=True)`. The FUSE mount
+# walk hung the kernel for 20 minutes (Python-side timeout), then the kernel
+# remained wedged (AIDP does not expose `/kernels/{id}/interrupt`, HTTP 404)
+# so all subsequent execute_requests queued indefinitely — the whole migration
+# was effectively dead until manual restart.
+#
+# ROOT CAUSE
+# ----------
+# The fix-loop had NO structural cap on `run_on_cluster` calls, and the outer
+# loop allowed up to 25 tool rounds × 10 fix attempts = 250 tool calls per
+# cell. The `FIX_PROMPT` said "no more than 3 run_on_cluster calls per error"
+# — but that was advisory only. Opus routinely violated it.
+#
+# EMPIRICAL BASELINE (from PR-32 / PR-34 Sigmoid runs)
+# ----------------------------------------------------
+#   ~70% of fixable cells converge in 1 attempt
+#   ~15%                            in 2 attempts
+#   ~5%                             in 3 attempts
+#   ~10% never converge (genuinely broken data — must be skipped)
+#
+# Beyond attempt 3, Opus mostly resubmits noise-variations of prior failures.
+# 10 attempts was ~2× the useful ceiling; 25 tool rounds was ~5× the useful
+# ceiling. The cost was token spend on doomed cells plus the runaway hang risk.
+#
+# DESIGN
+# ------
+# Hard-cap `run_on_cluster` at 3 per Opus call (matches the prompt rule, now
+# structurally enforced). Tighten tool-round and fix-attempt budgets so the
+# loop bounds are aligned with empirical usefulness — not aspirational
+# investigation depth.
+#
+# See PR <TBD> for full rationale and the Sigmoid log evidence.
+
+# All four caps are env-overridable (PR-36 review): the 10→3 / 25→5 tightening
+# is empirically grounded on Sigmoid/Model_Mon runs, but a hard notebook that
+# genuinely needs deeper investigation shouldn't require a code edit to
+# unblock. Operators can restore the old behavior per-run, e.g.:
+#   AIDP_MAX_FIX_ATTEMPTS=10 AIDP_MAX_TOOL_ROUNDS_FIX=25 python3 job_migrate_from_workflow.py ...
+
+# Max `run_on_cluster` calls per Opus call (one fix attempt = one Opus call).
+# After the cap, further `run_on_cluster` calls are refused by the tool with
+# a clear next-step message ("submit_code or make_note, do not keep
+# investigating"). Investigation phase ends here — commit to a fix.
+MAX_RUN_ON_CLUSTER_PER_CALL = int(os.environ.get("AIDP_MAX_RUN_ON_CLUSTER_PER_CALL", "3"))
+
+# Max tool-use rounds per Opus call for the FIX phase. Covers ALL tools
+# combined (run_on_cluster + explore_path + describe_table + submit_code +
+# make_note + etc.). With MAX_RUN_ON_CLUSTER_PER_CALL=3, five rounds is:
+#   1 look at error + 3 investigations + 1 submit_code = 5. Sufficient.
+# Was 25 in call_fix; burned tokens on exploration that never converged.
+MAX_TOOL_ROUNDS_FIX = int(os.environ.get("AIDP_MAX_TOOL_ROUNDS_FIX", "5"))
+
+# Max tool-use rounds per Opus call for the MIGRATE phase (pre-execution
+# rewrite of Databricks APIs → AIDP). Was 10; migration cells rarely need
+# more than 2-3 rounds since the rewrite rules are deterministic.
+MAX_TOOL_ROUNDS_MIGRATE = int(os.environ.get("AIDP_MAX_TOOL_ROUNDS_MIGRATE", "5"))
+
+# Max fix attempts per failing cell before it is marked FAIL/PARTIAL and
+# the job moves on. Was 10. Empirically 85% of fixable cells resolve in
+# ≤2 attempts; attempts 4+ almost never help. 3 keeps most fixable cases
+# while capping worst-case wasted-token cost at ~15 tool calls / cell
+# (down from 250 = 94% reduction).
+MAX_FIX_ATTEMPTS = int(os.environ.get("AIDP_MAX_FIX_ATTEMPTS", "3"))
+
+# ═══════════════════════════════════════════════════════════════════════
+
 # ─── OCI Auth ─────────────────────────────────────────────────────────
 
 def get_signer():
@@ -860,14 +934,16 @@ is BANNED. Two failure modes and one general reason:
      actually source code.
 
 STRICTLY FORBIDDEN in `run_on_cluster` (this list is exhaustive — assume
-anything similar is also banned):
-- `subprocess.run(["grep", ..., <any /Workspace/*.ipynb>])` — single file
-  OR multi-file, recursive OR not.
-- `subprocess.run(["find", "/Workspace/...", ...])`, `["ls", "-R", ...]`,
-  `["ripgrep"/"rg", ...]` on /Workspace.
-- `os.walk("/Workspace/...")`, `pathlib.Path("/Workspace/...").rglob(...)`,
-  `.glob("**/…")`, `glob.glob("/Workspace/**", recursive=True)`.
-- ANY recursive traversal, ANY depth, ANY subtree of /Workspace.
+anything similar is also banned). /Workspace, /aidp, and /Volumes are ALL
+FUSE mounts — apply these bans to all three:
+- `subprocess.run(["grep", ..., <any /Workspace|/aidp|/Volumes /*.ipynb>])` —
+  single file OR multi-file, recursive OR not.
+- `subprocess.run(["find", "/Workspace|/aidp|/Volumes/...", ...])`,
+  `["ls", "-R", ...]`, `["ripgrep"/"rg", ...]` on those paths.
+- `os.walk("/Workspace|/aidp|/Volumes/...")`,
+  `pathlib.Path("/Workspace|/aidp|/Volumes/...").rglob(...)`,
+  `.glob("**/…")`, `glob.glob("/Workspace|/aidp|/Volumes/**", recursive=True)`.
+- ANY recursive traversal, ANY depth, ANY subtree of /Workspace, /aidp, /Volumes.
 - Reading a notebook via `open().read()` + Python-side `in` / regex to
   look for something — use the `read_notebook_source` tool instead
   (bounded, cached, returns the parsed source cell-by-cell).
@@ -1653,8 +1729,8 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Missing packages are auto-installed via the AIDP cluster libraries API by the migration tool.
   If a module is still missing after auto-install, use make_note to record it and keep original code.
 - NEVER run recursive filesystem scans via run_on_cluster:
-  No glob.glob(..., recursive=True) on /Workspace or /aidp — FUSE mounts, hangs forever.
-  No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
+  No glob.glob(..., recursive=True) on /Workspace, /aidp, or /Volumes — FUSE mounts, hangs forever.
+  No os.walk('/Workspace/...'), os.walk('/aidp/...'), or os.walk('/Volumes/...') — same reason.
   Use read_notebook_source or explore_path for targeted lookups instead.
 # (DISABLED 2026-04-11: FUSE issues resolved) FileNotFoundError on /Volumes — was FUSE cache bug, no longer applicable
 - SparkOutOfMemoryError / OOM / driver memory exceeded:
@@ -1703,15 +1779,43 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
 - FileNotFoundError / "No such file or directory" writing a pandas file to /Volumes or /dbfs:
   The parent dir is not auto-created. Add os.makedirs(os.path.dirname(path), exist_ok=True) before the write.
 
-INVESTIGATION LIMIT: Do NOT spend more than 3 run_on_cluster calls investigating the same error.
-If the error is in the KNOWN AIDP ERROR PATTERNS above, fix it directly on the first attempt — zero investigation needed.
-After 3 investigation rounds, you MUST submit a fix or use make_note. Do not keep inspecting.
+═══════════════════════════════════════════════════════════════════════
+DATA UNAVAILABILITY IS NOT A CODE BUG — THE FAIL-FAST DOCTRINE
+═══════════════════════════════════════════════════════════════════════
+When a file, table, path, or config is missing OR you don't know where it is:
+1. Do NOT search for it. Recursive scans on FUSE mounts hang for HOURS.
+2. Do NOT try alternative paths hoping to find it.
+3. Do NOT retry the same command with slight variations.
+4. Use `make_note("DATA_UNAVAIL: <resource> not found at <expected_path>")` then:
+   (a) Submit best-effort code based on what you already know, OR
+   (b) Comment the failing lines if the cell depends on missing data, OR
+   (c) Submit the original code unchanged with a make_note explaining why.
+5. Move on. Do not linger. The next cell may work.
+
+The ONLY exploratory tool allowed is `explore_path(specific_path)` with a
+KNOWN one-level directory. All recursive/wildcard traversal via `run_on_cluster`
+is STRUCTURALLY BLOCKED — the tool WILL REFUSE.
+
+INVESTIGATION BUDGET (STRUCTURAL — HARD LIMIT):
+- Maximum <MAX_RUN_ON_CLUSTER_PER_CALL> `run_on_cluster` calls per Opus turn. The tool will refuse further calls.
+- Maximum <MAX_TOOL_ROUNDS_FIX> total tool rounds per Opus turn (all tools combined).
+- Maximum <MAX_FIX_ATTEMPTS> Opus fix-attempts per cell. After that, cell is marked FAIL/PARTIAL.
+These are enforced by the migration tool — NOT advisory. If you exceed them,
+you get REFUSED responses and lose the round. Commit to a fix EARLY.
+
+If the error matches KNOWN AIDP ERROR PATTERNS above, fix it directly on
+attempt 1 with ZERO investigation. Only investigate when the error is
+genuinely unfamiliar.
 
 NEVER run recursive filesystem scans on the cluster:
-- No glob.glob(..., recursive=True) on /Workspace or /aidp — these are FUSE mounts and will hang forever.
-- No os.walk('/Workspace/...') or os.walk('/aidp/...') — same reason.
-- If you need a notebook path, use read_notebook_source with the known path. If it fails, check the cell history
-  or use explore_path on the specific directory — do NOT scan the entire workspace."""
+- Recursive traversal is BLOCKED on every absolute path EXCEPT /tmp/.
+- No glob.glob(..., recursive=True), os.walk('/...'), .rglob(), .glob('**'),
+  grep -r, find, or ls -R on any non-/tmp/ path — the tool will refuse.
+- /tmp is allowed because pre-migration UUID-unique subfolders exist there
+  and legitimate cells may need to walk to find them.
+- If you need a notebook path, use read_notebook_source with the known path.
+  If unknown, check the cell history or use explore_path on the specific
+  directory — do NOT scan the workspace."""
 
 # Substitute the MLflow tracking URI placeholder ONCE at module load. See
 # _MLFLOW_TRACKING_URI above for rationale. This keeps Opus's fix guidance
@@ -1719,6 +1823,18 @@ NEVER run recursive filesystem scans on the cluster:
 # writes the cell) while avoiding literal-credential fanout in the prompt
 # source. Same treatment in scripts/job_migrate.py's CELL_MIGRATE_PROMPT.
 FIX_PROMPT = FIX_PROMPT.replace("<MLFLOW_TRACKING_URI>", _MLFLOW_TRACKING_URI)
+
+# Fix 7z (2026-07-29): substitute the fail-fast cap values from the constants
+# above so the prompt cannot drift out of sync with the enforced numbers.
+# If MAX_RUN_ON_CLUSTER_PER_CALL / MAX_TOOL_ROUNDS_FIX / MAX_FIX_ATTEMPTS are
+# tuned, the prompt automatically reflects the new values without a manual
+# edit — silent-failure guard.
+FIX_PROMPT = (
+    FIX_PROMPT
+    .replace("<MAX_RUN_ON_CLUSTER_PER_CALL>", str(MAX_RUN_ON_CLUSTER_PER_CALL))
+    .replace("<MAX_TOOL_ROUNDS_FIX>", str(MAX_TOOL_ROUNDS_FIX))
+    .replace("<MAX_FIX_ATTEMPTS>", str(MAX_FIX_ATTEMPTS))
+)
 
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
@@ -2356,8 +2472,11 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         #   session — every subsequent operation was 5–30× slower than normal.
         #
         # SCOPE: we only block patterns that combine (a) a recursive traversal
-        # primitive with (b) a target under /Workspace or /aidp (both FUSE mounts).
+        # primitive with (b) a target under /Workspace, /aidp, or /Volumes (all
+        # FUSE mounts on AIDP — each readdir is an HTTP roundtrip).
         # Single-file, single-directory-listing, and local /tmp/ scans are allowed.
+        # /Volumes added 2026-07-28 after a run_on_cluster diagnostic hung the
+        # kernel for 20 minutes with glob.glob('/Volumes/**/...', recursive=True).
         #
         # False-positive avoidance: strip `#`-commented lines before matching so
         # a comment mentioning "grep -r /Workspace" doesn't block a legit cell.
@@ -2372,11 +2491,11 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
         # Existing rules (kept — targeted at the specific forms we saw earlier).
         if _re_scan.search(r'glob\.glob\s*\([^)]*recursive\s*=\s*True', _active_code) and \
-           _re_scan.search(r'["\']/(Workspace|aidp)', _active_code):
-            return ("BLOCKED: Recursive glob on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+           _re_scan.search(r'["\']/(Workspace|aidp|Volumes)', _active_code):
+            return ("BLOCKED: Recursive glob on /Workspace, /aidp, or /Volumes hangs indefinitely (FUSE mount). "
                     "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
-        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp))', _active_code):
-            return ("BLOCKED: os.walk on /Workspace or /aidp hangs indefinitely (FUSE mount). "
+        if _re_scan.search(r'os\.walk\s*\(\s*[\'"](/(Workspace|aidp|Volumes))', _active_code):
+            return ("BLOCKED: os.walk on /Workspace, /aidp, or /Volumes hangs indefinitely (FUSE mount). "
                     "Use read_notebook_source with the correct path, or explore_path for targeted lookups.")
 
         # Fix 7a additions — subprocess-based recursive scans:
@@ -2397,35 +2516,40 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
         # inside a single `run_on_cluster` call is not a normal use case — Opus
         # either does the walk or doesn't. Erring toward false-positive keeps
         # this simple + prevents kernel damage.
-        _mentions_workspace_path = bool(
-            _re_scan.search(r'/(Workspace|aidp)\b', _active_code)
+        _mentions_fuse_mount_path = bool(
+            _re_scan.search(r'/(Workspace|aidp|Volumes)\b', _active_code)
         )
 
         # 1. `grep -r` / `-R` / `-rl` / `-rn` (any -r variant) — combined with
-        #    a /Workspace mention. Matches argv AND shell forms uniformly.
-        if _mentions_workspace_path and _re_scan.search(
+        #    a FUSE-mount path mention. Matches argv AND shell forms uniformly.
+        if _mentions_fuse_mount_path and _re_scan.search(
             r'\bgrep\b[^\n]*?(?:-[rR]|["\']-[rR])[rRlLnN]*\b', _active_code,
         ):
-            return ("BLOCKED: recursive grep (grep -r / -R / -rl / -rn) with a /Workspace or "
-                    "/aidp path mentioned anywhere in the submitted code — hangs the kernel "
-                    "indefinitely (FUSE mount, each readdir = one HTTP roundtrip). "
+            return ("BLOCKED: recursive grep (grep -r / -R / -rl / -rn) with a /Workspace, "
+                    "/aidp, or /Volumes path mentioned anywhere in the submitted code — hangs "
+                    "the kernel indefinitely (FUSE mount, each readdir = one HTTP roundtrip). "
                     "Use single-file grep — e.g. subprocess.run(['grep','-c','pattern', "
                     "'/Workspace/known/single/file.ipynb']) — or the `explore_path` tool with a "
                     "specific path, or `read_notebook_source` when you know the file. "
                     "See FIX_PROMPT rules for the full list of banned patterns.")
 
-        # 2. `find` command combined with a /Workspace mention.
-        if _mentions_workspace_path and _re_scan.search(r'\bfind\b', _active_code):
-            return ("BLOCKED: `find` combined with a /Workspace or /aidp path mention — walks "
-                    "the FUSE tree same as `grep -r`, hangs the kernel. Use "
+        # 2. `find` command combined with a FUSE-mount path mention.
+        # (?!\s*\() excludes Python method-call syntax — `text.find("x")` /
+        # `s.find(...)` is a bounded string operation, not the shell `find`
+        # walker. Without it, any diagnostic using str.find() plus a FUSE
+        # path literal was falsely BLOCKED (and the refusal still consumed
+        # one of the MAX_RUN_ON_CLUSTER_PER_CALL budget slots).
+        if _mentions_fuse_mount_path and _re_scan.search(r'\bfind\b(?!\s*\()', _active_code):
+            return ("BLOCKED: `find` combined with a /Workspace, /aidp, or /Volumes path "
+                    "mention — walks the FUSE tree same as `grep -r`, hangs the kernel. Use "
                     "`os.path.exists(specific_path)` for existence checks or `explore_path` "
                     "with a bounded directory.")
 
-        # 3. `ls -R` combined with a /Workspace mention.
-        if _mentions_workspace_path and _re_scan.search(r'\bls\b[^\n]*?-R[a-zA-Z]*\b', _active_code):
-            return ("BLOCKED: `ls -R` combined with a /Workspace or /aidp path mention — same "
-                    "FUSE-recursive hang. Use `os.listdir(specific_dir)` for a single directory "
-                    "or `explore_path` for a targeted lookup.")
+        # 3. `ls -R` combined with a FUSE-mount path mention.
+        if _mentions_fuse_mount_path and _re_scan.search(r'\bls\b[^\n]*?-R[a-zA-Z]*\b', _active_code):
+            return ("BLOCKED: `ls -R` combined with a /Workspace, /aidp, or /Volumes path "
+                    "mention — same FUSE-recursive hang. Use `os.listdir(specific_dir)` for a "
+                    "single directory or `explore_path` for a targeted lookup.")
 
         # 4. pathlib.Path(...).rglob(...) — recursive glob at pathlib level.
         #    Any use of .rglob is unsafe on FUSE regardless of target because the
@@ -2444,10 +2568,49 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
         # 6. `glob.glob('/Workspace/**', ...)` explicit-** form (complements the
         #    existing recursive=True check above, which requires the keyword arg).
-        if _re_scan.search(r'''glob\.glob\s*\(\s*["'][^"']*/(Workspace|aidp)[^"']*\*\*''', _active_code):
-            return ("BLOCKED: `glob.glob('/Workspace/**', ...)` recursively walks the "
-                    "FUSE mount and hangs indefinitely. Use a bounded, single-level pattern or "
+        if _re_scan.search(r'''glob\.glob\s*\(\s*["'][^"']*/(Workspace|aidp|Volumes)[^"']*\*\*''', _active_code):
+            return ("BLOCKED: `glob.glob('/Workspace|/aidp|/Volumes/**', ...)` recursively walks "
+                    "the FUSE mount and hangs indefinitely. Use a bounded, single-level pattern or "
                     "`explore_path` with a specific directory.")
+
+        # Fix 7z (2026-07-29): BLANKET fail-fast rule. Recursive traversal is
+        # restricted to /tmp/ ONLY on the cluster. Every other absolute path is
+        # either a FUSE mount (walks hang for hours) or a system dir (/etc, /opt,
+        # /usr — irrelevant to migration). This is a SUPERSET of the specific
+        # /Workspace|/aidp|/Volumes rules above — those give more targeted error
+        # messages when they match; this catches everything else, including any
+        # future mount AIDP adds without a code change here.
+        #
+        # /tmp/ is exempted because pre-migration UUID-unique subfolders are
+        # created and subsequent cells legitimately need to walk to find them
+        # (the subsequent cell doesn't know the exact UUID path). Local /tmp
+        # is not FUSE — walks complete quickly.
+        _recursive_primitive_pat = (
+            r'(glob\.glob\s*\([^)]*recursive\s*=\s*True'
+            r'|os\.walk\s*\('
+            r'|\.rglob\s*\('
+            r'|\.glob\s*\(\s*["\'][^"\']*\*\*'
+            r'|\bgrep\b[^\n]*?-[rR]'
+            r'|\bfind\b(?!\s*\()'   # shell find; excludes Python str.find(...) calls
+            r'|\bls\b[^\n]*?-R'
+            r')'
+        )
+        # Absolute path literal that is NOT under /tmp/ (or bare /tmp).
+        # Negative lookahead: `/` followed by not-`tmp`-followed-by-quote-or-slash.
+        # This intentionally over-matches paths like `/tmpfile` (which look
+        # like /tmp but aren't) — blocking those is a safe over-approximation.
+        _abs_path_not_tmp_pat = r'''["']/(?!tmp[/"'])[a-zA-Z][^"']*'''
+        if _re_scan.search(_recursive_primitive_pat, _active_code) and \
+           _re_scan.search(_abs_path_not_tmp_pat, _active_code):
+            return (
+                "BLOCKED: recursive traversal restricted to /tmp/ ONLY on the cluster. "
+                "Every other absolute path is a FUSE mount (walks hang for hours) or "
+                "system dir (irrelevant to migration). "
+                "If you cannot find a data path: use "
+                "`make_note(\"DATA_UNAVAIL: <resource>\")` and submit best-effort code "
+                "OR skip the cell. Do NOT exploratory-scan — the tool will keep refusing."
+            )
+
         # Track any pip install commands
         for pkg in extract_pip_packages(code):
             _installed_packages.add(pkg)
@@ -2908,7 +3071,11 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
 
 
 async def call_opus_with_tools(system: str, user_content: str, session=None,
-                                max_tokens: int = 128000, max_tool_rounds: int = 20,
+                                # Fix 7z (2026-07-29): default lowered from 20 → 5 to
+                                # align with MAX_TOOL_ROUNDS_FIX/MIGRATE. All known
+                                # callers now pass an explicit value; the default
+                                # protects against future callers that forget.
+                                max_tokens: int = 128000, max_tool_rounds: int = 5,
                                 log_fn=None) -> Tuple[str, dict]:
     """Call Claude Opus 4.8 with tool use for path exploration.
     Handles the tool-use loop: Opus can call tools, we execute them on cluster, send results back.
@@ -2963,6 +3130,15 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     ]
 
     loop = asyncio.get_event_loop()
+
+    # Fix 7z (2026-07-29): STRUCTURAL cap on run_on_cluster calls per Opus call.
+    # The FIX_PROMPT rule "no more than 3 run_on_cluster calls per error" was
+    # advisory only — Opus routinely violated it, leading to runaway
+    # investigation and the Sigmoid /Volumes hang. This counter (per
+    # call_opus_with_tools invocation) enforces the cap tool-side. See the
+    # MAX_RUN_ON_CLUSTER_PER_CALL constant block at the top of this file for
+    # rationale.
+    _run_on_cluster_count = 0
 
     for round_num in range(max_tool_rounds + 1):
         # Apply context compaction before each API call
@@ -3079,6 +3255,32 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
                     tool_input_str = tool_input_str[:120] + "..."
                 _log(f"Round {round_num+1}: {block.name}({tool_input_str})")
 
+                # Fix 7z (2026-07-29): enforce MAX_RUN_ON_CLUSTER_PER_CALL BEFORE dispatch.
+                # After the cap, further run_on_cluster calls are refused with a clear
+                # next-step message. Opus's next round reads the refusal and pivots to
+                # submit_code / make_note. See constant declaration for full rationale.
+                if block.name == "run_on_cluster":
+                    _run_on_cluster_count += 1
+                    if _run_on_cluster_count > MAX_RUN_ON_CLUSTER_PER_CALL:
+                        _refusal = (
+                            f"REFUSED: run_on_cluster budget exhausted "
+                            f"(cap {MAX_RUN_ON_CLUSTER_PER_CALL} calls/Opus-turn, "
+                            f"you attempted call #{_run_on_cluster_count}). "
+                            "Investigation phase is over. You MUST now do ONE of:\n"
+                            "  (a) submit_code with your best fix based on what you already know\n"
+                            "  (b) make_note('DATA_UNAVAIL: <resource>') + submit best-effort code\n"
+                            "  (c) make_note('CANNOT_FIX: <why>') + submit the original code unchanged\n"
+                            "Do NOT keep investigating. This is a hard tool-side cap; further "
+                            "run_on_cluster calls in this turn will also be refused."
+                        )
+                        _log(f"  -> REFUSED: run_on_cluster budget exhausted (call #{_run_on_cluster_count} > cap {MAX_RUN_ON_CLUSTER_PER_CALL})")
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,
+                            "content": _refusal
+                        })
+                        continue
+
                 import time as _time
                 t0 = _time.time()
                 result_str = await _handle_tool_call(block.name, block.input, session=session, log_fn=log_fn)
@@ -3158,7 +3360,7 @@ async def call_fix(code: str, error: str, context: List[str], attempt: int,
         for i, c in enumerate(context):
             ctx += f"### Cell {i} (executed OK):\n```python\n{c}\n```\n\n"
 
-    fix_input = f"""Fix this cell (attempt {attempt}/10).
+    fix_input = f"""Fix this cell (attempt {attempt}/{MAX_FIX_ATTEMPTS}).
 
 The code:
 ```python
@@ -3180,7 +3382,14 @@ The code field must contain ONLY valid executable Python."""
     if session:
         # Tool-enabled path: call_opus_with_tools extracts code via submit_code,
         # so the returned string is already clean Python — no further processing needed.
-        resp, _ = await call_opus_with_tools(FIX_PROMPT, fix_input, session=session, max_tokens=128000, max_tool_rounds=25, log_fn=log_fn)
+        # Fix 7z (2026-07-29): capped at MAX_TOOL_ROUNDS_FIX (was 25). Combined
+        # with MAX_RUN_ON_CLUSTER_PER_CALL=3, this bounds worst-case per-attempt
+        # to 5 tool calls (1 look + 3 investigations + 1 submit). See the
+        # constants block header for empirical justification.
+        resp, _ = await call_opus_with_tools(
+            FIX_PROMPT, fix_input, session=session,
+            max_tokens=128000, max_tool_rounds=MAX_TOOL_ROUNDS_FIX, log_fn=log_fn,
+        )
         # Safety check: if tool rounds exhausted, Opus may return prose instead of code.
         # Detect PROSE explicitly (language-agnostic) rather than whitelisting Python
         # prefixes. A Python-only whitelist drops valid non-Python fixes — code
@@ -3347,9 +3556,12 @@ Identify the table, date column, and date-holding variables in this cell. Confir
     # Call Opus with the recovery prompt. call_opus_with_tools returns the
     # plan as a JSON-encoded string when submit_data_recovery_plan is called.
     try:
+        # Fix 7z (2026-07-29): capped at MAX_TOOL_ROUNDS_MIGRATE (was 10). Data
+        # recovery has a narrow, deterministic scope (identify date column,
+        # confirm table, propose substitution) — 5 rounds is enough.
         resp, _ = await call_opus_with_tools(
             DATA_RECOVERY_PROMPT, recovery_input,
-            session=session, max_tokens=64000, max_tool_rounds=10, log_fn=log_fn,
+            session=session, max_tokens=64000, max_tool_rounds=MAX_TOOL_ROUNDS_MIGRATE, log_fn=log_fn,
         )
     except Exception as e:
         _log(f"[data-recovery] Opus call failed: {str(e)[:200]}")
