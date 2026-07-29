@@ -222,7 +222,14 @@ CLIENT = None
 def claude():
     global CLIENT
     if not CLIENT:
-        CLIENT = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        # Keep the SDK's transport-layer retries LOW (2, the default). Each SDK
+        # retry can burn up to the per-call `timeout` (600s on the big tool-loop
+        # calls) waiting on a hung connect, so a high value multiplies with the
+        # outer retry loop into 20-min-per-attempt grinds during a sustained
+        # outage. The patient, logged, capped-backoff retries are owned by
+        # _create_message_with_529_retry (is_conn branch) — the client just
+        # smooths over sub-second hiccups.
+        CLIENT = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, max_retries=2)
     return CLIENT
 
 
@@ -2973,7 +2980,8 @@ def _extract_output(result: dict) -> str:
 async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                                           max_retries: int = 5,
                                           grammar_max_retries: int = 3,
-                                          rate_limit_max_retries: int = 5):
+                                          rate_limit_max_retries: int = 5,
+                                          conn_max_retries: int = 6):
     """Run an Anthropic messages.create call with retries on transient errors.
 
     create_fn: a no-arg callable that synchronously invokes claude().messages.create(...)
@@ -2984,10 +2992,19 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
     grammar_max_retries: retry ATTEMPTS for "Grammar compilation timed out" (default 3).
     rate_limit_max_retries: retry ATTEMPTS for 429 rate_limit_error (default 5).
                 Rate limits are minute-windowed so waits start at 30s not 1s.
+    conn_max_retries: retry ATTEMPTS for APIConnectionError / APITimeoutError (default 6).
+                These are transport-level blips (laptop wifi/DNS hiccup, dropped TLS
+                mid-call) that the SDK client already retries internally; this outer
+                layer is a second, more patient net (waits 5/10/20/40/80/120s) so a
+                blip that outlasts the SDK's budget doesn't abort an entire notebook
+                task mid-migration. The failure surfaces as a bare "Connection error."
+                with no HTTP status, so match on the SDK exception type, not a string.
 
     Behavior:
     - On success, returns the response.
     - On Anthropic 529 ("Overloaded"), waits with exponential backoff + jitter and retries.
+    - On APIConnectionError / APITimeoutError (transient transport failure), waits with
+      exponential backoff (capped at 120s) and retries up to conn_max_retries.
     - On Anthropic 429 ("rate_limit_error", org input-token/minute cap): honors the
       response's `retry-after` header when present; else waits 30s * 2^attempt (30/60/120/240/480s).
       Without this handler, an org-cap 429 in the tool-loop was silently caught by the
@@ -3008,6 +3025,7 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
     attempt_529 = 0
     attempt_grammar = 0
     attempt_429 = 0
+    attempt_conn = 0
     while True:
         try:
             return await loop.run_in_executor(None, create_fn)
@@ -3019,6 +3037,10 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
             is_529 = ("Error code: 529" in exc_str) or ("overloaded_error" in exc_str)
             is_429 = ("Error code: 429" in exc_str) or ("rate_limit_error" in exc_str)
             is_grammar = "Grammar compilation timed out" in exc_str
+            # Transport-level failure (no HTTP status): dropped connection / timeout.
+            # Match on the SDK exception type — the message is a bare "Connection error."
+            is_conn = isinstance(exc, (anthropic.APIConnectionError,
+                                       anthropic.APITimeoutError))
             if is_529:
                 if attempt_529 >= max_retries:
                     raise RuntimeError(
@@ -3061,6 +3083,16 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                 label = (f"Anthropic Grammar compilation timed out (transient) — "
                          f"retry {attempt_grammar + 1}/{grammar_max_retries} in {wait:.1f}s")
                 attempt_grammar += 1
+            elif is_conn:
+                if attempt_conn >= conn_max_retries:
+                    raise RuntimeError(
+                        f"Anthropic connection error persisted after {conn_max_retries} "
+                        f"retries (transport-level; likely a network blip). Last error: {exc}"
+                    ) from exc
+                wait = min(120.0, 5.0 * (2 ** attempt_conn)) + random.random()
+                label = (f"Anthropic connection error ({type(exc).__name__}) — "
+                         f"retry {attempt_conn + 1}/{conn_max_retries} in {wait:.1f}s")
+                attempt_conn += 1
             else:
                 raise
             if log_fn:
