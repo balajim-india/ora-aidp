@@ -18,12 +18,18 @@ DEFAULT_LAKE_OCID = (
 )
 DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 
+# Legacy 3-letter region codes -> canonical OCI region names. MUST stay in
+# sync with scripts/aidp_executor.py::REGION_MAP: both maps feed
+# region_from_ocid-style helpers whose result keys the region-scoped
+# shape-limits store (aidp_shape_limits.<region>.json) — if they disagree,
+# discovery labels a file with one name and the exporter resolves another,
+# producing guaranteed "missing"/"mismatch" failures. A test asserts they
+# are identical (tests/test_cluster_shape_mapping.py).
 REGION_MAP = {
-    "bom": "ap-mumbai-1",
-    "iad": "us-ashburn-1",
-    "phx": "us-phoenix-1",
-    "lhr": "uk-london-1",
-    "fra": "eu-frankfurt-1",
+    "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
+    "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
+    "sin": "ap-singapore-1", "nrt": "ap-tokyo-1", "syd": "ap-sydney-1",
+    "gru": "sa-saopaulo-1", "yyz": "ca-toronto-1", "icn": "ap-seoul-1",
 }
 
 

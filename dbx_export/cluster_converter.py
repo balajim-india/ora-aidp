@@ -28,8 +28,11 @@ from cluster_shape_mapping import (  # noqa: E402
     AUTO_TERMINATION_MAX,
     AUTO_TERMINATION_MIN,
     MAX_WORKER_COUNT,
+    RegionMismatchError,
     ShapeMappingError,
+    _snap_up,
     apply_learned_limits,
+    load_shape_limits,
     normalize_shape_config,
     parse_limits_from_error,
     update_shape_limits,
@@ -544,8 +547,8 @@ class ClusterConversion:
     translated_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
 
 
-def _shape_config(res: ShapeResolution, log_lines: Optional[List[str]] = None,
-                  role: str = "") -> Dict[str, int]:
+def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
+                  limits: Optional[dict]) -> Dict[str, int]:
     """AIDP driver/worker ShapeConfig from a resolved catalog entry.
     GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0.
 
@@ -562,16 +565,16 @@ def _shape_config(res: ShapeResolution, log_lines: Optional[List[str]] = None,
     """
     try:
         norm = normalize_shape_config(
-            res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus)
+            res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus,
+            limits=limits)
     except ShapeMappingError:
         # No limits table for this shape (gpu.a10 today) — pass through.
-        if log_lines is not None:
-            log_lines.append(
-                f"  [shape-normalize] {role}: no validity table for "
-                f"{res.aidp_shape} — {res.ocpus} OCPU / {res.memory_gb} GB "
-                f"passed through unvalidated")
+        log_lines.append(
+            f"  [shape-normalize] {role}: no validity table for "
+            f"{res.aidp_shape} — {res.ocpus} OCPU / {res.memory_gb} GB "
+            f"passed through unvalidated")
         return {"ocpus": res.ocpus, "gpus": res.gpus, "memoryInGBs": res.memory_gb}
-    if norm.was_adjusted and log_lines is not None:
+    if norm.was_adjusted:
         log_lines.append(f"  [shape-normalize] {role}: {norm.describe()}")
     return {
         "ocpus": norm.ocpus,
@@ -663,10 +666,8 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
         if state["changed"]:
             lines.append(f"  [shape-learn] {shape}: learned {learned} from "
                          f"create-API 400; limits file updated")
-    except ShapeMappingError as exc:
-        from cluster_shape_mapping import REGION_MISMATCH_MARKER, load_shape_limits
-        if REGION_MISMATCH_MARKER not in str(exc):
-            raise  # corrupt file etc. — never mask it
+    except RegionMismatchError as exc:
+        # (any other ShapeMappingError — corrupt file etc. — propagates.)
         # Belt-and-braces: with region-keyed defaults a mismatch is only
         # reachable via an explicitly-configured (env/--path) file labeled
         # for another region. Fix THIS payload with the learned facts, but
@@ -691,16 +692,14 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
 
         # 1) Direct application of the learned facts (partial-table safe).
         if "ocpus_valid" in learned and c["ocpus"] not in learned["ocpus_valid"]:
-            valid = sorted(learned["ocpus_valid"])
-            c["ocpus"] = next((v for v in valid if v >= c["ocpus"]), valid[-1])
+            c["ocpus"] = _snap_up(c["ocpus"], learned["ocpus_valid"])
         if ("memory_valid_values" in learned
                 and before[0] == err_ocpus and c["ocpus"] == err_ocpus
                 and c["memoryInGBs"] not in learned["memory_valid_values"]):
             # The memory list is specific to the OCPU count the error was
             # about — only apply it to a role still at that count.
-            valid = sorted(learned["memory_valid_values"])
-            c["memoryInGBs"] = next(
-                (v for v in valid if v >= c["memoryInGBs"]), valid[-1])
+            c["memoryInGBs"] = _snap_up(c["memoryInGBs"],
+                                        learned["memory_valid_values"])
         if "memory_gb_min" in learned and c["memoryInGBs"] < learned["memory_gb_min"]:
             c["memoryInGBs"] = learned["memory_gb_min"]
         if "memory_gb_max" in learned and c["memoryInGBs"] > learned["memory_gb_max"]:
@@ -864,6 +863,10 @@ def convert_dbx_cluster(
                 f"{auto_termination} (AIDP allows [{AUTO_TERMINATION_MIN}, "
                 f"{AUTO_TERMINATION_MAX}])")
 
+    # One table read per conversion: driver and worker snap against the same
+    # snapshot ({} -> None keeps normalize's missing-table pass-through).
+    _limits_snapshot = load_shape_limits(required=False) or None
+
     aidp_payload: Dict[str, Any] = {
         "displayName": name,
         "description": f"Exported from DBX cluster: {cluster_display_name}",
@@ -871,11 +874,13 @@ def convert_dbx_cluster(
         "driverConfig": {
             "driverNodeType": driver_res.aidp_shape,
             "driverShape": driver_res.aidp_shape,
-            "driverShapeConfig": _shape_config(driver_res, shape_log_lines, "driver"),
+            "driverShapeConfig": _shape_config(driver_res, shape_log_lines,
+                                               "driver", _limits_snapshot),
         },
         "workerConfig": {
             "workerShape": worker_res.aidp_shape,
-            "workerShapeConfig": _shape_config(worker_res, shape_log_lines, "worker"),
+            "workerShapeConfig": _shape_config(worker_res, shape_log_lines,
+                                               "worker", _limits_snapshot),
             "minWorkerCount": min_workers,
             "maxWorkerCount": max_workers,
         },

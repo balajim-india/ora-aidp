@@ -45,6 +45,9 @@ DEFAULT_WORKSPACE_ID = None
 DEFAULT_CLUSTER_ID = None
 DEFAULT_OCI_PROFILE = "DEFAULT"
 
+# MUST stay in sync with dbx_export/auth.py::REGION_MAP — both feed the
+# region-keyed shape-limits store; a drift produces mislabeled/mismatched
+# regional tables. A test asserts they are identical.
 REGION_MAP = {
     "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
     "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",

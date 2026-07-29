@@ -16,13 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # for dbx_expor
 
 from cluster_shape_mapping import (  # noqa: E402
     ShapeMappingError,
-    SUPPORTED_SPARK_VERSIONS,
     apply_learned_limits,
     load_shape_limits,
-    normalize_cluster_settings,
     normalize_shape_config,
     parse_limits_from_error,
-    save_shape_limits,
+    update_shape_limits,
 )
 
 # The committed, live-verified table (region-keyed store; us-ashburn-1).
@@ -102,10 +100,6 @@ class TestNormalizeShapeConfig:
         assert result.gpus == 1
         assert result.ocpus == 15
 
-    def test_to_shape_config_matches_rest_payload(self):
-        result = normalize_shape_config(4, 16)
-        assert result.to_shape_config() == {"ocpus": 4, "memoryInGBs": 32, "gpus": 0}
-
     def test_describe_mentions_adjustment(self):
         assert "adjusted" in normalize_shape_config(4, 16).describe()
         assert "unchanged" in normalize_shape_config(2, 16).describe()
@@ -115,34 +109,32 @@ class TestNormalizeShapeConfig:
 # Cluster-level settings
 # ---------------------------------------------------------------------------
 
-class TestNormalizeClusterSettings:
-    def test_valid_settings_untouched(self):
-        mw, xw, att, sv, adj = normalize_cluster_settings(1, 4, 120, "3.5.0")
-        assert (mw, xw, att, sv) == (1, 4, 120, "3.5.0")
-        assert not adj
+class TestConverterClusterLevelClamps:
+    """Cluster-level bounds are enforced by the PRODUCTION path
+    (convert_dbx_cluster's inline clamps), not by a separate helper."""
 
-    def test_min_workers_raised_to_1(self):
-        mw, _, _, _, adj = normalize_cluster_settings(0, 4)
-        assert mw == 1 and adj
+    @staticmethod
+    def _convert(spec):
+        from dbx_export.cluster_converter import convert_dbx_cluster
+        return convert_dbx_cluster(spec, "t", prefix="ai_tool").aidp_payload
 
     def test_max_workers_clamped_to_2000(self):
-        _, xw, _, _, _ = normalize_cluster_settings(1, 99999)
-        assert xw == 2000
+        p = self._convert({"node_type_id": "m5.xlarge",
+                           "autoscale": {"min_workers": 2, "max_workers": 99999}})
+        assert p["workerConfig"]["maxWorkerCount"] == 2000
 
-    def test_max_raised_to_min(self):
-        mw, xw, _, _, _ = normalize_cluster_settings(5, 2)
-        assert xw >= mw
+    def test_auto_termination_clamped_into_live_window(self):
+        p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1,
+                           "autotermination_minutes": 5})
+        assert p["autoTerminationMinutes"] == 15
+        p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1,
+                           "autotermination_minutes": 100000})
+        assert p["autoTerminationMinutes"] == 44640
 
-    def test_auto_termination_clamped(self):
-        # Effective business rule (live-verified): 15..44640 minutes.
-        _, _, att, _, _ = normalize_cluster_settings(1, 1, 0)
-        assert att == 15
-        _, _, att, _, _ = normalize_cluster_settings(1, 1, 100000)
-        assert att == 44640
-
-    def test_unsupported_spark_version_replaced(self):
-        _, _, _, sv, adj = normalize_cluster_settings(1, 1, 120, "9.9.9")
-        assert sv in SUPPORTED_SPARK_VERSIONS and adj
+    def test_dbx_never_terminate_omits_key(self):
+        p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1,
+                           "autotermination_minutes": 0})
+        assert "autoTerminationMinutes" not in p
 
 
 # ---------------------------------------------------------------------------
@@ -272,19 +264,22 @@ class TestLimitsConfig:
             update_shape_limits(lambda limits: None, cfg)
         assert cfg.read_text() == "{not json"  # untouched, not clobbered
 
-    def test_save_preserves_metadata(self, tmp_path):
+    def test_update_preserves_metadata(self, tmp_path):
         cfg = tmp_path / "limits.json"
         cfg.write_text(json.dumps({"_meta": {"verified": "2026-07-29"},
                                    "amd.generic": {"ocpus_valid": [1]}}))
-        save_shape_limits({"amd.generic": {"ocpus_valid": [1, 2]}}, cfg)
+        update_shape_limits(
+            lambda limits: limits.update({"amd.generic": {"ocpus_valid": [1, 2]}}),
+            cfg)
         raw = json.loads(cfg.read_text())
         assert raw["_meta"]["verified"] == "2026-07-29"
         assert raw["amd.generic"]["ocpus_valid"] == [1, 2]
 
-    def test_save_then_load_round_trip(self, tmp_path):
+    def test_update_then_load_round_trip(self, tmp_path):
         cfg = tmp_path / "sub" / "limits.json"
-        save_shape_limits(
-            {"amd.generic": {"ocpus_valid": [2], "memory_by_ocpu": {"2": [32]}}},
+        update_shape_limits(
+            lambda limits: limits.update(
+                {"amd.generic": {"ocpus_valid": [2], "memory_by_ocpu": {"2": [32]}}}),
             cfg)
         assert load_shape_limits(cfg)["amd.generic"]["ocpus_valid"] == [2]
 
@@ -474,24 +469,27 @@ class TestLearnLimitsAndRenormalize:
 # Discovery probe cleanup (leaked-cluster protection)
 # ---------------------------------------------------------------------------
 
-def _import_discover_module():
-    """Import discover_shape_limits with stubs for the heavy SDK imports that
-    aren't needed by the cleanup logic under test (oci / websocket are only
-    used at runtime by aidp_executor, not at import time of the functions we
-    test). Stubs are removed from sys.modules afterwards so other test files
-    can still import the real packages where they exist."""
+def _import_with_sdk_stubs(module_name, stubs):
+    """Import a module with temporary stubs for heavy SDK imports that the
+    logic under test never calls (oci/websocket/requests are only used at
+    runtime). Stubs are removed from sys.modules afterwards so other test
+    files can still import the real packages where they exist."""
+    import importlib
     import types
     stubbed = []
-    for mod in ("oci", "websocket"):
+    for mod in stubs:
         if mod not in sys.modules:
             sys.modules[mod] = types.ModuleType(mod)
             stubbed.append(mod)
     try:
-        import discover_shape_limits as dsl
+        return importlib.import_module(module_name)
     finally:
         for mod in stubbed:
             sys.modules.pop(mod, None)
-    return dsl
+
+
+def _import_discover_module():
+    return _import_with_sdk_stubs("discover_shape_limits", ("oci", "websocket"))
 
 
 class _FakeResponse:
@@ -925,6 +923,26 @@ class TestRegionDerivation:
         from dbx_export.auth import region_from_ocid
         assert region_from_ocid("ocid1.datalake.oc1.iad.aaaa") == "us-ashburn-1"
         assert region_from_ocid("ocid1.datalake.oc1.bom.aaaa") == "ap-mumbai-1"
+
+    def test_region_maps_never_drift(self):
+        # Two REGION_MAP copies exist (dbx_export/auth.py for the exporter,
+        # scripts/aidp_executor.py for discovery). Both feed the region-keyed
+        # limits store: if they disagree, discovery labels a file with one
+        # region name and the exporter resolves another -> guaranteed
+        # "missing"/"mismatch" failures. This tripwire keeps them identical.
+        from dbx_export.auth import REGION_MAP as exporter_map
+        aidp_executor = _import_with_sdk_stubs("aidp_executor",
+                                               ("oci", "websocket"))
+        assert exporter_map == aidp_executor.REGION_MAP
+
+    def test_discovery_and_exporter_derive_same_region(self):
+        from dbx_export.auth import region_from_ocid
+        aidp_executor = _import_with_sdk_stubs("aidp_executor",
+                                               ("oci", "websocket"))
+        for ocid in ("ocid1.datalake.oc1.hyd.x",       # legacy code
+                     "ocid1.datalake.oc1.ap-mumbai-1.x"):  # full name
+            assert region_from_ocid(ocid) == \
+                aidp_executor.get_region_from_ocid(ocid)
 
 
 class TestLimitsPathResolution:
@@ -1604,20 +1622,9 @@ class TestDiscoveryPartialRuns:
 # ---------------------------------------------------------------------------
 
 def _import_main_module():
-    """Import dbx_export.__main__ with stubs for SDK imports not needed by
-    the create-wrapper logic under test. Stubs are removed afterwards."""
-    import types
-    stubbed = []
-    for mod in ("oci", "websocket", "requests"):
-        if mod not in sys.modules:
-            sys.modules[mod] = types.ModuleType(mod)
-            stubbed.append(mod)
-    try:
-        import dbx_export.__main__ as main_mod
-        from dbx_export.aidp_client import AidpApiError
-    finally:
-        for mod in stubbed:
-            sys.modules.pop(mod, None)
+    main_mod = _import_with_sdk_stubs(
+        "dbx_export.__main__", ("oci", "websocket", "requests"))
+    from dbx_export.aidp_client import AidpApiError
     return main_mod, AidpApiError
 
 

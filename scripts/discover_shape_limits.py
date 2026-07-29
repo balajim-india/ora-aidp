@@ -76,6 +76,13 @@ def _new_probe_name() -> str:
     return f"{PROBE_NAME_PREFIX}_{uuid.uuid4().hex[:8]}"
 
 
+def _clusters_url(session_args: dict, key: str = "") -> str:
+    """The workspace clusters endpoint (single home for the URL format)."""
+    url = (f"{session_args['base']}/dataLakes/{session_args['lake']}"
+           f"/workspaces/{session_args['ws']}/clusters")
+    return f"{url}/{key}" if key else url
+
+
 def build_create_body(shape: str, ocpus: int, memory_gb: int,
                       display_name: str) -> dict:
     cfg = {"ocpus": ocpus, "memoryInGBs": memory_gb, "gpus": 0}
@@ -125,8 +132,7 @@ def probe(session_args: dict, shape: str, ocpus: int, memory_gb: int) -> tuple:
     On exhausted retries returns the last (status, text) — status 0 means
     the request never got a response.
     """
-    url = (f"{session_args['base']}/dataLakes/{session_args['lake']}"
-           f"/workspaces/{session_args['ws']}/clusters")
+    url = _clusters_url(session_args)
     probe_name = _new_probe_name()
     retry_token = uuid.uuid4().hex  # stable across this probe's retries
     last_status, last_text = 0, "no response"
@@ -183,8 +189,7 @@ def _confirm_cluster_gone(session_args: dict, key: str, deadline: float) -> bool
     deleted terminal state. Used after an asynchronous DELETE acceptance —
     per the AIDP API, HTTP 202 only means the deletion was QUEUED; it can
     still fail later, leaving the cluster billable."""
-    url = (f"{session_args['base']}/dataLakes/{session_args['lake']}"
-           f"/workspaces/{session_args['ws']}/clusters/{key}")
+    url = _clusters_url(session_args, key)
     while time.time() < deadline:
         try:
             resp = requests.get(url, auth=session_args["signer"], timeout=60)
@@ -219,8 +224,7 @@ def _delete_cluster_with_retry(session_args: dict, key: str) -> bool:
     only queued, so it is followed by GET-polling until 404/DELETED. Returns
     True only when the cluster is confirmed deleted.
     """
-    url = (f"{session_args['base']}/dataLakes/{session_args['lake']}"
-           f"/workspaces/{session_args['ws']}/clusters/{key}")
+    url = _clusters_url(session_args, key)
     deadline = time.time() + DELETE_RETRY_BUDGET_SEC
     while True:
         try:
@@ -285,8 +289,7 @@ def _find_clusters_by_name(session_args: dict, exact: str = None,
     UNKNOWN state (never as "no clusters"), because this function exists to
     decide whether a non-idempotent create can be safely retried.
     """
-    url = (f"{session_args['base']}/dataLakes/{session_args['lake']}"
-           f"/workspaces/{session_args['ws']}/clusters")
+    url = _clusters_url(session_args)
     keys, page = [], None
     while True:
         try:
@@ -342,6 +345,15 @@ def _abort_leaked_probe(shape: str) -> None:
     sys.exit(1)
 
 
+def _handle_accepted_probe(session_args: dict, text: str, shape: str) -> None:
+    """Common handling when a probe was unexpectedly ACCEPTED: text holds the
+    create response (delete by key), or is empty when probe() already
+    reconciled-and-deleted the cluster after an ambiguous POST failure.
+    Aborts the sweep if the cluster cannot be confirmed deleted."""
+    if text and not cleanup_probe_cluster(session_args, text):
+        _abort_leaked_probe(shape)
+
+
 def discover_shape(session_args: dict, shape: str) -> tuple:
     """Discover ocpus_valid + memory_by_ocpu for one shape.
 
@@ -355,11 +367,7 @@ def discover_shape(session_args: dict, shape: str) -> tuple:
     """
     status, text = probe(session_args, shape, INVALID_OCPUS, 32)
     if 200 <= status < 300:
-        # text is empty when probe() already reconciled-and-deleted the
-        # cluster after an ambiguous POST failure; otherwise we hold the
-        # create response and must delete by its key.
-        if text and not cleanup_probe_cluster(session_args, text):
-            _abort_leaked_probe(shape)
+        _handle_accepted_probe(session_args, text, shape)
         print(f"  !! ocpus={INVALID_OCPUS} was accepted?! cannot discover {shape}")
         return {}, ["ocpus-list"]
     if "not supported" in text:
@@ -380,9 +388,7 @@ def discover_shape(session_args: dict, shape: str) -> tuple:
         if 200 <= status < 300:
             print(f"  !! {oc} OCPU / {INVALID_MEM_GB} GB unexpectedly accepted "
                   f"(so {INVALID_MEM_GB} is a valid step)")
-            # Empty text = probe() already reconciled-and-deleted the cluster.
-            if text and not cleanup_probe_cluster(session_args, text):
-                _abort_leaked_probe(shape)
+            _handle_accepted_probe(session_args, text, shape)
             failed_probes.append(oc)  # list for this count remains unverified
             continue
         learned = parse_limits_from_error(text, ocpus=oc)
@@ -498,22 +504,6 @@ def main() -> None:
         for shape, entry in discovered:
             merge_shape_entry(limits, shape, entry)
 
-    # Region guard (checked under the same lock, before anything changes):
-    # merging this run's values into a table labeled for a DIFFERENT region
-    # would produce a mixed-region table falsely relabeled as this region —
-    # unverified shapes/OCPUs would keep the other region's values. Refuse,
-    # unless --replace-region explicitly starts the file fresh.
-    def _region_guard(current_meta: dict) -> None:
-        existing = (current_meta or {}).get("region")
-        if existing and existing != region:
-            raise ShapeMappingError(
-                f"limits file {_limits_path(output_path)} is labeled region "
-                f"'{existing}' but this run targets '{region}'. Merging would "
-                f"produce a mixed-region table. Use a per-region file "
-                f"(AIDP_SHAPE_LIMITS_PATH or --output), or pass "
-                f"--replace-region to DISCARD the '{existing}' table in this "
-                f"file and start fresh for '{region}'.")
-
     # Provenance is only claimed for what this run actually proved.
     # Computed INSIDE the locked transaction (callable form) against the
     # file's current state, using the per-shape verification schema:
@@ -545,12 +535,14 @@ def main() -> None:
         return out
 
     try:
+        # The transaction's built-in region invariant (checked under the
+        # lock) refuses to merge into a table labeled for a different region
+        # — --replace-region IS the operator's answer to a mismatch: the
+        # guard is skipped and the table starts fresh instead.
         update_shape_limits(
             _apply, output_path,
             meta_updates=_meta_updates,
-            # --replace-region IS the operator's answer to the mismatch, so
-            # the guard is skipped and the table starts fresh instead.
-            meta_guard=None if args.replace_region else _region_guard,
+            region=region,
             replace=args.replace_region)
     except ShapeMappingError as exc:
         print(f"\nABORTING without writing: {exc}")

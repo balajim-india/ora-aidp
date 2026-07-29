@@ -909,11 +909,13 @@ def phase2_upload_files(
 MAX_LIMITS_HEAL_CYCLES = 3
 
 
-def _is_limits_validation_error(msg: str) -> bool:
-    """True for AIDP create 400s that state shape limits we can learn from."""
-    return ("valid values are" in msg
-            or "must be greater than or equal" in msg
-            or "must be less than or equal" in msg)
+def _is_limits_validation_error(error_text: str) -> bool:
+    """True for AIDP create errors that state shape limits we can learn from.
+    Delegates to cluster_shape_mapping.is_limits_validation_error — defined
+    via the SAME regexes as the parser, so the detector and the learner can
+    never drift apart when AIDP rewords its messages."""
+    from cluster_shape_mapping import is_limits_validation_error
+    return is_limits_validation_error(error_text)
 
 
 def _aidp_region(aidp) -> "Optional[str]":
@@ -1001,7 +1003,7 @@ def _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name: str):
     probe data, must be rejected BEFORE the create. Returns the
     {shape: status} dict of offenders (empty = OK), recording rejections."""
     from cluster_shape_mapping import unverified_shapes
-    offenders = unverified_shapes(set(shapes), region=_aidp_region(aidp))
+    offenders = unverified_shapes(shapes, region=_aidp_region(aidp))
     if offenders:
         detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
         tprint_fn(f"    [strict-limits][ERROR] refusing to create cluster "
@@ -1062,8 +1064,8 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
         try:
             return aidp.create_cluster(payload)
         except AidpApiError as e:
-            msg = str(e).lower()
-            if not _is_limits_validation_error(msg) or cycle >= MAX_LIMITS_HEAL_CYCLES:
+            if (not _is_limits_validation_error(str(e))
+                    or cycle >= MAX_LIMITS_HEAL_CYCLES):
                 raise
             learned_lines = learn_limits_and_renormalize(
                 payload, str(e), region=_aidp_region(aidp))

@@ -40,10 +40,10 @@ This module owns the mapping and the fix:
 2. ``normalize_shape_config()`` — snaps any requested (ocpus, memory) onto
    the nearest valid combo (never downsizing below the request when a bigger
    valid value exists) and returns an audit trail of every adjustment.
-3. ``normalize_cluster_settings()`` — clamps the cluster-level knobs
-   (worker counts, autoTerminationMinutes, sparkVersion).
-4. ``parse_limits_from_error()`` — extracts valid values from an AIDP 400
-   message so callers can self-heal the limits file and retry.
+3. ``parse_limits_from_error()`` / ``is_limits_validation_error()`` —
+   extract valid values from an AIDP 400 message so callers can self-heal
+   the limits file and retry (the detector is defined via the parser, so
+   the AIDP-wording knowledge has exactly one home).
 
 Scope note: this module is only about VALIDITY (what AIDP accepts). The
 Databricks node_type_id -> shape/OCPU/memory TRANSLATION lives exclusively in
@@ -113,8 +113,9 @@ except ImportError:  # pragma: no cover - degraded environments only
         def __exit__(self, *exc):
             return False
 
-# Cluster-level constraints (all LIVE-VERIFIED 2026-07-29)
-MIN_WORKER_COUNT = 1          # "minWorkerCount should be >= 1 for spark cluster"
+# Cluster-level constraints (all LIVE-VERIFIED 2026-07-29). Enforced by the
+# converter (dbx_export/cluster_converter.py), which also owns the
+# DBX-specific semantics (autotermination_minutes=0 -> omit the key).
 MAX_WORKER_COUNT = 2000       # "maxWorkerCount must be <= 2000"
 # Two validation layers exist for autoTerminationMinutes: a schema bound of
 # [5, 59940] AND a stricter business rule "Please set an idle timeout between
@@ -122,9 +123,9 @@ MAX_WORKER_COUNT = 2000       # "maxWorkerCount must be <= 2000"
 # The stricter rule is the effective one.
 AUTO_TERMINATION_MIN = 15     # minutes
 AUTO_TERMINATION_MAX = 44640  # minutes (31 days)
-SUPPORTED_SPARK_VERSIONS = ["2.4.4", "3.0.2", "3.0.2_runtime_v2", "3.2.1", "3.5.0"]
+# Supported Spark versions (live-verified): 2.4.4, 3.0.2, 3.0.2_runtime_v2,
+# 3.2.1, 3.5.0 — the exporter pins AIDP_SPARK_VERSION and never selects.
 GLOBAL_MEMORY_GB_MIN = 16     # schema-level floor, overrides per-OCPU lists
-GLOBAL_MEMORY_GB_MAX = 2000   # schema-level cap (per-OCPU lists cap lower anyway)
 
 
 def _limits_path(config_path: Optional[Path] = None,
@@ -199,9 +200,9 @@ def check_limits_table(region: str, config_path: Optional[Path] = None) -> dict:
         raw = _read_limits_file(path, required=False)
     except ShapeMappingError:
         return {"path": path, "status": "corrupt", "table_region": None}
-    if not raw and not path.exists():
+    if not path.exists():
         return {"path": path, "status": "missing", "table_region": None}
-    meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
+    meta = _meta_of(raw)
     table_region = meta.get("region")
     shapes = {k for k, v in raw.items()
               if not k.startswith("_") and isinstance(v, dict)}
@@ -230,7 +231,7 @@ def unverified_shapes(shapes, region: Optional[str] = None,
         raw = _read_limits_file(path, required=False)
     except ShapeMappingError:
         return {s: "corrupt-table" for s in set(shapes)}
-    meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
+    meta = _meta_of(raw)
     verification = meta.get("verification") or {}
     out: dict = {}
     for s in set(shapes):
@@ -238,18 +239,6 @@ def unverified_shapes(shapes, region: Optional[str] = None,
         if record.get("status") != "verified":
             out[s] = record.get("status") or "unverified"
     return out
-
-
-def read_limits_meta(config_path: Optional[Path] = None) -> dict:
-    """Advisory read of the limits file's ``_meta`` block; {} when the file
-    is missing or unreadable. For validation/warning paths only — data
-    decisions must go through load_shape_limits/update_shape_limits."""
-    try:
-        raw = _read_limits_file(_limits_path(config_path), required=False)
-    except ShapeMappingError:
-        return {}
-    meta = raw.get("_meta")
-    return meta if isinstance(meta, dict) else {}
 
 
 def load_shape_limits(config_path: Optional[Path] = None,
@@ -268,35 +257,9 @@ def load_shape_limits(config_path: Optional[Path] = None,
             if not shape.startswith("_") and isinstance(vals, dict)}
 
 
-def save_shape_limits(limits: dict, config_path: Optional[Path] = None) -> Path:
-    """Persist a limits table, preserving existing metadata keys (``_meta``).
-
-    Interprocess-safe: takes the file lock for the read-merge-write and
-    replaces the file atomically. NOTE: this writes the caller's table over
-    the shapes it contains — when the intent is "apply a change on top of
-    whatever is CURRENTLY in the file", use update_shape_limits() instead,
-    which re-reads inside the lock so concurrent writers can't lose each
-    other's learned values.
-    """
-    path = _limits_path(config_path)
-    with _InterprocessFileLock(str(path)):
-        try:
-            existing = _read_limits_file(path, required=False)
-        except ShapeMappingError:
-            existing = {}  # corrupt: caller explicitly chose to overwrite
-        out = {k: v for k, v in existing.items() if k.startswith("_")}
-        out.update({k: v for k, v in limits.items() if not k.startswith("_")})
-        _atomic_write_json(path, out)
-    return path
-
-
-REGION_MISMATCH_MARKER = "REGION-MISMATCH"
-
-
 def update_shape_limits(updater: Callable[[dict], None],
                         config_path: Optional[Path] = None,
                         meta_updates: Optional[dict] = None,
-                        meta_guard: Optional[Callable[[dict], None]] = None,
                         replace: bool = False,
                         region: Optional[str] = None) -> dict:
     """Interprocess-safe read-modify-write TRANSACTION on the limits file.
@@ -305,11 +268,6 @@ def update_shape_limits(updater: Callable[[dict], None],
     concurrent process are preserved), applies ``updater(limits)`` in place,
     and writes the result atomically (metadata keys preserved). Returns the
     updated table. A corrupt file raises — it is never clobbered.
-
-    ``meta_guard`` (if given) receives the file's CURRENT ``_meta`` dict
-    inside the lock, BEFORE anything is modified, and may raise
-    ShapeMappingError to abort the transaction — used to refuse merging
-    values into a table labeled for a different region.
 
     ``replace=True`` discards the existing table AND metadata and starts
     from empty (the updater sees {}). Used with an explicit operator
@@ -324,23 +282,24 @@ def update_shape_limits(updater: Callable[[dict], None],
 
     ``region`` (when known) enforces the region invariant UNDER THE LOCK on
     every update: the target file resolves region-keyed (see _limits_path),
-    a mismatched ``_meta.region`` raises (message carries
-    REGION_MISMATCH_MARKER), and the written file is stamped with the region
-    so lazily-created regional tables are labeled from their first write.
+    a mismatched ``_meta.region`` raises RegionMismatchError, and the written
+    file is stamped with the region so lazily-created regional tables are
+    labeled from their first write.
     """
     path = _limits_path(config_path, region=region)
     with _InterprocessFileLock(str(path)):
         raw = _read_limits_file(path, required=False)
-        current_meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
+        current_meta = _meta_of(raw)
         if region and not replace:
             existing_region = current_meta.get("region")
             if existing_region and existing_region != region:
-                raise ShapeMappingError(
-                    f"{REGION_MISMATCH_MARKER}: limits file {path} is labeled "
-                    f"region '{existing_region}' but this update targets "
-                    f"'{region}' — refusing to mix regions")
-        if meta_guard is not None:
-            meta_guard(current_meta)
+                raise RegionMismatchError(
+                    f"limits file {path} is labeled region "
+                    f"'{existing_region}' but this update targets '{region}' "
+                    f"— refusing to mix regions. Use a per-region file "
+                    f"(AIDP_SHAPE_LIMITS_PATH / --output / "
+                    f"--shape-limits-path), or start this file fresh for "
+                    f"'{region}' (discovery: --replace-region)")
         if replace:
             meta = {}
             limits: dict = {}
@@ -391,10 +350,6 @@ class NormalizedShape:
     def was_adjusted(self) -> bool:
         return bool(self.adjustments)
 
-    def to_shape_config(self) -> dict:
-        """The exact ``driverShapeConfig``/``workerShapeConfig`` REST payload."""
-        return {"ocpus": self.ocpus, "memoryInGBs": self.memory_gb, "gpus": self.gpus}
-
     def describe(self) -> str:
         if not self.adjustments:
             return f"{self.shape}: {self.ocpus} OCPU / {self.memory_gb} GB (unchanged)"
@@ -407,6 +362,19 @@ class NormalizedShape:
 
 class ShapeMappingError(ValueError):
     """Raised when a request cannot be normalized into any valid combo."""
+
+
+class RegionMismatchError(ShapeMappingError):
+    """The limits file is labeled for a DIFFERENT region than the update
+    targets. Callers that can proceed without persisting (e.g. the exporter's
+    in-memory self-heal fallback) catch exactly this type; every other
+    ShapeMappingError (corrupt file, unknown shape, ...) must propagate."""
+
+
+def _meta_of(raw: dict) -> dict:
+    """The ``_meta`` block of a raw limits file, or {}."""
+    meta = raw.get("_meta")
+    return meta if isinstance(meta, dict) else {}
 
 
 def _snap_up(value: float, valid: list) -> int:
@@ -442,7 +410,7 @@ def normalize_shape_config(
     # --- GPU shapes: snap to the nearest fixed bundle -----------------------
     if "fixed_combos" in rules:
         combos = rules["fixed_combos"]
-        want_gpus = max(1, int(gpus) or 1)
+        want_gpus = max(1, int(gpus))
         combo = min(combos, key=lambda c: (abs(c["gpus"] - want_gpus), c["gpus"]))
         if combo["gpus"] != gpus:
             adjustments.append(ShapeAdjustment(
@@ -502,50 +470,6 @@ def normalize_shape_config(
     return NormalizedShape(shape, oc, mem, 0, adjustments)
 
 
-def normalize_cluster_settings(
-    min_workers: int = 1,
-    max_workers: int = 1,
-    auto_termination_minutes: Optional[int] = 120,
-    spark_version: str = "3.5.0",
-) -> tuple:
-    """Clamp cluster-level settings into AIDP's live-verified bounds.
-
-    Returns (min_workers, max_workers, auto_termination_minutes,
-    spark_version, adjustments).
-    """
-    adjustments: list = []
-    mw = max(MIN_WORKER_COUNT, int(min_workers))
-    if mw != min_workers:
-        adjustments.append(ShapeAdjustment(
-            "min_workers", min_workers, mw,
-            f"AIDP requires minWorkerCount >= {MIN_WORKER_COUNT}"))
-    xw = min(MAX_WORKER_COUNT, max(int(max_workers), mw))
-    if xw != max_workers:
-        reason = (f"maxWorkerCount must be <= {MAX_WORKER_COUNT}"
-                  if max_workers > MAX_WORKER_COUNT
-                  else "maxWorkerCount must be >= minWorkerCount")
-        adjustments.append(ShapeAdjustment("max_workers", max_workers, xw, reason))
-
-    att = auto_termination_minutes
-    if att is not None:
-        att_clamped = min(AUTO_TERMINATION_MAX, max(AUTO_TERMINATION_MIN, int(att)))
-        if att_clamped != att:
-            adjustments.append(ShapeAdjustment(
-                "auto_termination_minutes", att, att_clamped,
-                f"autoTerminationMinutes must be within "
-                f"[{AUTO_TERMINATION_MIN}, {AUTO_TERMINATION_MAX}]"))
-        att = att_clamped
-
-    sv = spark_version
-    if sv not in SUPPORTED_SPARK_VERSIONS:
-        sv = SUPPORTED_SPARK_VERSIONS[-1]  # newest (3.5.0)
-        adjustments.append(ShapeAdjustment(
-            "spark_version", 0, 0,
-            f"'{spark_version}' unsupported; supported: "
-            f"{SUPPORTED_SPARK_VERSIONS} — using {sv}"))
-    return mw, xw, att, sv, adjustments
-
-
 # ---------------------------------------------------------------------------
 # Self-healing: learn real limits from AIDP 400 validation messages
 # ---------------------------------------------------------------------------
@@ -561,6 +485,15 @@ _VALID_VALUES_RE = re.compile(
     r"\[([0-9,\s]+)\]", re.I)
 _GE_RE = re.compile(r"memoryInGBs\s+must\s+be\s+greater\s+than\s+or\s+equal\s+to\s+(\d+)", re.I)
 _LE_RE = re.compile(r"memoryInGBs\s+must\s+be\s+less\s+than\s+or\s+equal\s+to\s+(\d+)", re.I)
+
+
+def is_limits_validation_error(error_text: str) -> bool:
+    """True when an AIDP create error carries learnable shape limits — i.e.
+    parse_limits_from_error() would extract something. This is the ONLY gate
+    callers may use to decide whether a 400 is a limits error: keeping the
+    detector defined in terms of the parser means AIDP wording changes can
+    never make them drift apart."""
+    return bool(parse_limits_from_error(error_text))
 
 
 def parse_limits_from_error(error_text: str, ocpus: Optional[int] = None) -> dict:
