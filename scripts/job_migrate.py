@@ -434,6 +434,9 @@ from agent_migrate import (
     _cell_history, _current_cell_notes, register_replay_fn, _summarize_cell_code,
     set_current_task_key, set_job_manifest, set_current_task_params,
     extract_pip_packages, _installed_packages, clear_installed_packages, get_installed_packages,
+    # Fix 7z (2026-07-29): fail-fast investigation caps — see agent_migrate.py
+    # constants block for rationale.
+    MAX_FIX_ATTEMPTS, MAX_TOOL_ROUNDS_FIX, MAX_TOOL_ROUNDS_MIGRATE,
 )
 from context_tools import get_bucket_mapping_context
 
@@ -483,7 +486,10 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
     """
     from agent_migrate import _cell_history as _ch, _summarize_cell_code as _summarize
     current_code = entry["final_code"].split("\n# === AIDP MIGRATION FIX LOG ===")[0].rstrip()
-    MAX_REPLAY_RETRIES = 5
+    # Fix 7z (2026-07-29): aligned with MAX_FIX_ATTEMPTS. Replay fix loop
+    # has the same convergence characteristics as the main fix loop —
+    # empirically 85% succeed in ≤2 attempts.
+    MAX_REPLAY_RETRIES = MAX_FIX_ATTEMPTS
     output = ""
     final_status = "error"
 
@@ -3589,6 +3595,17 @@ _SLACK_TIER1_RE = re.compile(
     |WebhookClient\s*\([^)]*\)\s*\.send
     |\bsend_slack\s*\(
     |\bslack_alert\s*\(
+    # Fix 7o''' (2026-07-28): compound verb+slack function names — customer
+    # helpers named `send_data_to_slack`, `post_to_slack`, `notify_slack_channel`,
+    # `slack_notify`, `slack_send`, etc. The original `\bsend_slack\s*\(` required
+    # the literal prefix `send_slack` and missed Navi's `send_data_to_slack` (root
+    # cause: `_data_to_` between `send` and `slack`). Two shapes added:
+    #   (a) verb + optional-any-chars + `slack` + optional-any-chars + `(`
+    #   (b) `slack_` + verb + `(`
+    # Definitions (`def send_data_to_slack(...)`) are not matched — scope-tracker
+    # in _neutralize_slack_execution skips lines inside def/class blocks.
+    |\b(?:send|post|push|publish|notify|alert|deliver|dispatch|broadcast|message|msg|write|ping|report|chat)\w*slack\w*\s*\(
+    |\bslack_(?:send|post|push|publish|notify|alert|deliver|dispatch|broadcast|notification|message|msg|write|ping|report|chat|call|api)\s*\(
     """,
     re.VERBOSE,
 )
@@ -7413,8 +7430,10 @@ except Exception as e:
         code_preview = stripped[:80].replace('\n', ' ')
         log.log(f"    [child:{child_name}] Cell {ci}/{len(child_cells)}: exec ({len(stripped)} chars): {code_preview}")
 
-        # Execute + fix loop (up to 5 attempts)
-        MAX_CHILD_RETRIES = 5
+        # Execute + fix loop — capped at MAX_FIX_ATTEMPTS (Fix 7z, 2026-07-29).
+        # Child cells share the same convergence pattern as parent cells;
+        # attempts beyond ~3 rarely help. See agent_migrate.py constants block.
+        MAX_CHILD_RETRIES = MAX_FIX_ATTEMPTS
         cell_ok = False
         _current_cell_notes.clear()
         for attempt in range(MAX_CHILD_RETRIES):
@@ -9010,9 +9029,12 @@ if _p and 'dbutils' in dir():
                         "(oidlUtils.* / aidp_compat). Leave plain table reads as table reads.\n"
                         "- Any tool-added comment lines MUST use Scala // syntax (never #).\n\n"
                     )
+                    # Fix 7z (2026-07-29): cap at MAX_TOOL_ROUNDS_MIGRATE (was implicit
+                    # default 20 from the signature). Deterministic rewrite rules mean
+                    # migration cells rarely need >2-3 rounds; 5 is comfortable.
                     migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
                         f"{_scala_directive}Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```scala\n{source}\n```",
-                        session=session, max_tokens=128000, log_fn=log.log)
+                        session=session, max_tokens=128000, max_tool_rounds=MAX_TOOL_ROUNDS_MIGRATE, log_fn=log.log)
                     total_tokens += usage["input"] + usage["output"]
 
                     migrated_code = _extract_code_from_response(migrate_resp)
@@ -9056,9 +9078,10 @@ if _p and 'dbutils' in dir():
                             migration_notes.append(f"Cell {i}: deterministic transforms only (no Opus)")
                     else:
                         # ── Migrate this cell with Opus (with tool use for path exploration) ──
+                        # Fix 7z (2026-07-29): capped at MAX_TOOL_ROUNDS_MIGRATE.
                         migrate_resp, usage = await call_opus_with_tools(CELL_MIGRATE_PROMPT,
                             f"Migrate cell {i}/{total_cells} from {notebook_path}:\n\n{cell_migrate_context}\n\n```python\n{source}\n```",
-                            session=session, max_tokens=128000, log_fn=log.log)
+                            session=session, max_tokens=128000, max_tool_rounds=MAX_TOOL_ROUNDS_MIGRATE, log_fn=log.log)
                         total_tokens += usage["input"] + usage["output"]
 
                         # Clean response - extract code, strip explanation text
@@ -9456,8 +9479,12 @@ if _p and 'dbutils' in dir():
                         log.log(f"  Cell {i}: manifest_params restore warning: {str(_e)[:80]}")
             # ── END notebook.run INLINE for Python cells ───────────────────
 
-            # ── Execute + Verify + Fix loop (up to 10 attempts) ──
-            MAX_CELL_RETRIES = 5
+            # ── Execute + Verify + Fix loop — capped at MAX_FIX_ATTEMPTS ──
+            # Fix 7z (2026-07-29): reduced from historical 5/10 to MAX_FIX_ATTEMPTS
+            # (currently 3). Empirical basis: ~85% of fixable cells resolve in
+            # ≤2 attempts; attempt 4+ almost never converges — just burns tokens.
+            # See agent_migrate.py constants block for the full rationale.
+            MAX_CELL_RETRIES = MAX_FIX_ATTEMPTS
             current_code = migrated_code
             cell_passed = False
             orig_output = original_outputs[i] if i < len(original_outputs) else None
@@ -9686,13 +9713,16 @@ EXECUTION CONTEXT: You are evaluating cell output in a sequential kernel. All pr
 The job execution history (last 100 cells) is shown above. If the error traces back to an upstream cell,
 call get_cell_history to scan and fixup_cell to rewind — but verify idempotency first (replay re-executes
 all cells from start_index forward). Use make_note to record migration concerns.
-WHEN TO REWIND: If this is attempt 7+ and the root cause appears to be upstream, prefer fixup_cell."""
+WHEN TO REWIND: If this is the final attempt and the root cause appears to be upstream, prefer fixup_cell."""
                         eval_resp, eval_usage = await call_opus_with_tools(
                             eval_prompt,
                                                         # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
                             # Full catalog: f"...Catalog (available tables):\n{catalog_context}"
                             f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{_compact_output_for_llm(output)}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
-                            session=session, max_tokens=4000, max_tool_rounds=10, log_fn=log.log
+                            # Fix 7z (2026-07-29): cap eval Opus at MAX_TOOL_ROUNDS_MIGRATE.
+                            # PASS/ISSUE verdict is a simple classification — doesn't
+                            # need deep investigation. Combined with MAX_RUN_ON_CLUSTER_PER_CALL=3.
+                            session=session, max_tokens=4000, max_tool_rounds=MAX_TOOL_ROUNDS_MIGRATE, log_fn=log.log
                         )
                         total_tokens += eval_usage["input"] + eval_usage["output"]
                         eval_line = eval_resp.strip().split("\n")[0]
