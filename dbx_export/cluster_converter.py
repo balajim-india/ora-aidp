@@ -19,12 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import sanitizer
 from .node_type_catalog import ShapeResolution, format_mapping_log_line, resolve_shape
 
-# scripts/ is not a package — put it on the path for cluster_shape_mapping,
-# the live-verified AIDP OCPU/memory validity table + normalizer.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "scripts"))
-from cluster_shape_mapping import (  # noqa: E402
+from .cluster_shape_mapping import (
     AUTO_TERMINATION_MAX,
     AUTO_TERMINATION_MIN,
     MAX_WORKER_COUNT,
@@ -558,7 +553,7 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     memory values — the create API rejects anything else with
     "Invalid ...ShapeConfig.memoryInGBs. Valid values are: [...]" (e.g.
     amd.generic 4 OCPU allows exactly [32, 64, 128] GB; live-verified
-    2026-07-29, tables in scripts/cluster_shape_mapping.py). Without snapping,
+    2026-07-29, tables in config/aidp_shape_limits.<region>.json). Without snapping,
     catalog entries like mg-fleet.xlarge (ARM 4 OCPU / 16 GB) are guaranteed
     create-time 400s. We snap UP onto the nearest valid combo so the workload
     never gets less than the DBX spec had; a request above the shape maximum

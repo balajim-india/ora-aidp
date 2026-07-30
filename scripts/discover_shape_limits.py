@@ -54,9 +54,12 @@ from pathlib import Path
 
 import requests
 
+# Entry-point path setup (same pattern as build_dag_from_workflow.py):
+# scripts/ for sibling modules, repo root for the dbx_export package.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from aidp_executor import get_oci_signer, get_region_from_ocid  # noqa: E402
-from cluster_shape_mapping import (  # noqa: E402
+from dbx_export.cluster_shape_mapping import (  # noqa: E402
     GLOBAL_MEMORY_GB_MIN,
     ShapeMappingError,
     _limits_path,

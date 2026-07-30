@@ -97,21 +97,9 @@ def set_limits_path_override(path) -> None:
     _PATH_OVERRIDE = Path(path) if path else None
 
 # Interprocess lock for the limits file (parallel exporters/migrations all
-# self-heal into the same store). Reuses the throttle coordinator's
-# portalocker/msvcrt/fcntl lock; degraded no-op fallback only if that module
-# is unavailable.
-try:
-    from throttle_coordinator import _FileLock as _InterprocessFileLock
-except ImportError:  # pragma: no cover - degraded environments only
-    class _InterprocessFileLock:  # type: ignore
-        def __init__(self, path):
-            self.path = path
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
+# self-heal into the same store). Shared, always-real lock — no silent no-op
+# fallback (see dbx_export/file_lock.py).
+from .file_lock import FileLock as _InterprocessFileLock
 
 # Cluster-level constraints (all LIVE-VERIFIED 2026-07-29). Enforced by the
 # converter (dbx_export/cluster_converter.py), which also owns the

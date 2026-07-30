@@ -915,7 +915,7 @@ def _is_limits_validation_error(error_text: str) -> bool:
     Delegates to cluster_shape_mapping.is_limits_validation_error — defined
     via the SAME regexes as the parser, so the detector and the learner can
     never drift apart when AIDP rewords its messages."""
-    from cluster_shape_mapping import is_limits_validation_error
+    from .cluster_shape_mapping import is_limits_validation_error
     return is_limits_validation_error(error_text)
 
 
@@ -953,7 +953,7 @@ def _limits_startup_gate(args, run_region) -> "Optional[ExitCode]":
     can_create_clusters = not args.notebook_only and not args.cluster_key
     if not run_region or not can_create_clusters:
         return None
-    import cluster_shape_mapping as _csm
+    from . import cluster_shape_mapping as _csm
     if args.shape_limits_path:
         _csm.set_limits_path_override(args.shape_limits_path)
     _csm.set_active_region(run_region)
@@ -1021,7 +1021,7 @@ def _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name: str):
     THESE shapes — a lazily-built partial table, or a GPU shape with no
     probe data, must be rejected BEFORE the create. Returns the
     {shape: status} dict of offenders (empty = OK), recording rejections."""
-    from cluster_shape_mapping import unverified_shapes
+    from .cluster_shape_mapping import unverified_shapes
     offenders = unverified_shapes(shapes, region=_aidp_region(aidp))
     if offenders:
         detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
