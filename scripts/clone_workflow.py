@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -238,7 +239,7 @@ def clone_workflow(job_data, registry):
         else:
             unresolved.append((task["taskKey"], original_path))
 
-        cloned_task = dict(task)
+        cloned_task = copy.deepcopy(task)
         if migrated:
             cloned_task["notebookPath"] = migrated
         cloned_tasks.append(cloned_task)
@@ -259,6 +260,82 @@ def clone_workflow(job_data, registry):
     return payload, resolved, unresolved
 
 
+def parse_parameter_overrides(raw_values):
+    """Parse repeatable CLI key=value strings into a validated dictionary."""
+    overrides = {}
+    for raw in raw_values or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --param {raw!r}; expected key=value")
+        key, value = raw.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --param {raw!r}; parameter name is empty")
+        overrides[key] = value
+    return overrides
+
+
+def apply_parameter_overrides(payload, overrides):
+    """Apply runbook overrides as job parameters and matching task parameters.
+
+    AIDP task parameters are lists of ``{"name": ..., "value": ...}``
+    objects. The source workflow can declare the names with empty values;
+    copying it verbatim therefore loses the concrete values used during
+    migration. Every runbook override is added to the cloned workflow's
+    job-level parameters so it is visible in the workflow UI and available to
+    every task. Matching task declarations are also populated for compatibility
+    with notebook-task parameter injection.
+
+    Returns ``(applied, unmatched)`` where applied contains
+    ``(scope, name, value)`` tuples for audit logging.
+    """
+    if not overrides:
+        return [], []
+
+    applied = []
+    matched_names = set()
+
+    def apply_list(parameters, scope):
+        if not isinstance(parameters, list):
+            return
+        for parameter in parameters:
+            if not isinstance(parameter, dict):
+                continue
+            name = parameter.get("name")
+            if name not in overrides:
+                continue
+            value = str(overrides[name])
+            parameter["value"] = value
+            matched_names.add(name)
+            applied.append((scope, name, value))
+
+    job_parameters = payload.setdefault("parameters", [])
+    if not isinstance(job_parameters, list):
+        job_parameters = []
+        payload["parameters"] = job_parameters
+    job_by_name = {
+        parameter.get("name"): parameter
+        for parameter in job_parameters
+        if isinstance(parameter, dict) and parameter.get("name")
+    }
+    for name, raw_value in overrides.items():
+        value = str(raw_value)
+        parameter = job_by_name.get(name)
+        if parameter is None:
+            parameter = {"name": name, "value": value}
+            job_parameters.append(parameter)
+            job_by_name[name] = parameter
+        else:
+            parameter["value"] = value
+        matched_names.add(name)
+        applied.append(("job", name, value))
+
+    for task in payload.get("tasks", []):
+        apply_list(task.get("parameters"), f"task:{task.get('taskKey', '?')}")
+
+    unmatched = sorted(set(overrides) - matched_names)
+    return applied, unmatched
+
+
 # ─── Main ─────────────────────────────────────────────────────────────
 
 def main():
@@ -276,6 +353,16 @@ def main():
                         help="AIDP workspace UUID (default: NAVI)")
     parser.add_argument("--oci-profile", default=DEFAULT_OCI_PROFILE,
                         help="OCI config profile (default: NAVI)")
+    parser.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help=(
+            "Override a matching job/task parameter value in the clone. "
+            "Repeat for multiple parameters."
+        ),
+    )
     args = parser.parse_args()
 
     # Step 1: Fetch existing workflow
@@ -289,6 +376,13 @@ def main():
 
     # Step 3: Build cloned payload with migrated paths
     payload, resolved, unresolved = clone_workflow(job_data, registry)
+    try:
+        parameter_overrides = parse_parameter_overrides(args.param)
+    except ValueError as exc:
+        parser.error(str(exc))
+    applied_parameters, unmatched_parameters = apply_parameter_overrides(
+        payload, parameter_overrides
+    )
 
     # Print mapping summary
     tprint(f"\nPath mappings ({len(resolved)} resolved, {len(unresolved)} unresolved):")
@@ -299,6 +393,16 @@ def main():
     for task_key, orig in unresolved:
         print(f"  MISSING  {task_key}")
         print(f"           {orig}")
+
+    if parameter_overrides:
+        tprint(f"\nParameter overrides ({len(applied_parameters)} applied):")
+        for scope, name, value in applied_parameters:
+            print(f"  OK  {scope}  {name}={value}")
+        for name in unmatched_parameters:
+            print(
+                f"  SKIP  {name}={parameter_overrides[name]} "
+                "(not declared by the source workflow)"
+            )
 
     if unresolved:
         print(f"\nERROR: {len(unresolved)} task(s) have no migrated path in registry. Cannot clone.")
