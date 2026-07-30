@@ -43,16 +43,14 @@ class TestContextCompactorTier1:
     def test_long_result_saved_to_disk(self):
         long_result = "y" * 20000
         self.compactor.save_and_truncate("explore_path", long_result)
-        call_id = self.compactor.call_id
-        save_dir = f"/tmp/aidp_context/{call_id}/"
+        save_dir = self.compactor._base_dir
         files = os.listdir(save_dir)
         assert any("explore_path" in f for f in files)
 
     def test_saved_file_contains_full_content(self):
         long_result = "z" * 20000
         self.compactor.save_and_truncate("describe_table", long_result)
-        call_id = self.compactor.call_id
-        save_dir = f"/tmp/aidp_context/{call_id}/"
+        save_dir = self.compactor._base_dir
         files = [f for f in os.listdir(save_dir) if "describe_table" in f]
         assert files
         content = open(os.path.join(save_dir, files[0])).read()
@@ -61,8 +59,7 @@ class TestContextCompactorTier1:
     def test_counter_increments(self):
         self.compactor.save_and_truncate("tool_a", "x" * 20000)
         self.compactor.save_and_truncate("tool_b", "x" * 20000)
-        call_id = self.compactor.call_id
-        files = sorted(os.listdir(f"/tmp/aidp_context/{call_id}/"))
+        files = sorted(os.listdir(self.compactor._base_dir))
         assert files[0].startswith("tool_000")
         assert files[1].startswith("tool_001")
 
@@ -70,8 +67,7 @@ class TestContextCompactorTier1:
         long_result = "full content " * 2000
         out = self.compactor.save_and_truncate("run_on_cluster", long_result)
         # Extract filename from truncation notice
-        call_id = self.compactor.call_id
-        files = os.listdir(f"/tmp/aidp_context/{call_id}/")
+        files = os.listdir(self.compactor._base_dir)
         assert files
         recovered = self.compactor.get_saved_output(files[0])
         assert recovered == long_result
@@ -79,6 +75,19 @@ class TestContextCompactorTier1:
     def test_get_saved_output_missing_file(self):
         result = self.compactor.get_saved_output("nonexistent.txt")
         assert "not found" in result.lower() or "error" in result.lower()
+
+    def test_inaccessible_aidp_tmp_dir_falls_back(self, monkeypatch, tmp_path):
+        from context_compactor import ContextCompactor
+
+        blocked_root = tmp_path / "not-a-directory"
+        blocked_root.write_text("blocked")
+        monkeypatch.setenv("AIDP_TMP_DIR", str(blocked_root))
+
+        compactor = ContextCompactor(call_id="test-fallback", log_fn=print)
+        assert compactor._base_dir is not None
+        assert not compactor._base_dir.startswith(str(blocked_root))
+        compactor.save_and_truncate("tool", "x" * 20_000)
+        assert os.listdir(compactor._base_dir)
 
 
 class TestContextCompactorTokenEstimate:
