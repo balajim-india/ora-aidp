@@ -945,80 +945,22 @@ def _limits_startup_gate(args) -> "Optional[ExitCode]":
         # var the module already resolves — no module-global state needed.
         os.environ["AIDP_SHAPE_LIMITS_PATH"] = str(args.shape_limits_path)
     check = _csm.check_limits_table()
-    discovery_cmd = (
-        f"python3 scripts/discover_shape_limits.py "
-        f"--lake-ocid {args.lake_ocid} --workspace-id {args.workspace_id}")
     if check["status"] == "broken":
         print(f"ERROR: shape-limits table {check['path']} is corrupt — "
               f"refusing to run (and it will never be overwritten). "
-              f"Fix or delete it, then optionally rebuild:\n"
-              f"  {discovery_cmd}", file=sys.stderr)
+              f"Fix or delete it, or restore the committed "
+              f"config/aidp_shape_limits.json.", file=sys.stderr)
         return ExitCode.BAD_ARGS
     if check["status"] == "missing":
-        if args.require_verified_limits:
-            print(f"ERROR: no shape-limits table exists "
-                  f"({check['path']}) and --require-verified-limits is "
-                  f"set. Build one:\n  {discovery_cmd}", file=sys.stderr)
-            return ExitCode.BAD_ARGS
         print(f"WARNING: no shape-limits table exists ({check['path']}). "
               f"Continuing with lazy API-error learning — cluster specs "
               f"pass through unvalidated and learned limits build the "
-              f"table incrementally (marked partial). To pre-discover "
-              f"all limits, run:\n  {discovery_cmd}")
+              f"table incrementally (marked partial). The committed "
+              f"config/aidp_shape_limits.json covers the standard shapes.")
     return None
 
 
-class StrictLimitsRejected(Exception):
-    """Strict mode (--require-verified-limits) refused a cluster create:
-    at least one shape the payload would use is not marked
-    verification[shape].status == 'verified' in the limits table.
-
-    Deliberately NOT an AidpApiError subclass (so API-error handling can
-    never swallow a policy rejection) and not a ShapeMappingError (it never
-    crosses module boundaries — raised by the create chokepoint below and
-    converted by phase 3 into the REJECTED status)."""
-
-    def __init__(self, offenders: dict, cluster_name: str):
-        self.offenders = offenders
-        self.cluster_name = cluster_name
-        detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
-        super().__init__(
-            f"cluster {cluster_name!r} rejected — unverified shape(s): {detail}")
-
-
-def _strict_reject_shapes(shapes, tprint_fn, report, cluster_name: str):
-    """Strict mode (--require-verified-limits) core: every shape a create
-    would use must have _meta.verification[shape].status == "verified" in
-    the limits table. A present table says nothing about THESE shapes — a
-    lazily-built partial table, or a GPU shape with no probe data, must be
-    rejected BEFORE the create. Returns the {shape: status} dict of
-    offenders (empty = OK), recording rejections."""
-    from .cluster_shape_mapping import unverified_shapes
-    offenders = unverified_shapes(shapes)
-    if offenders:
-        detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
-        tprint_fn(f"    [strict-limits][ERROR] refusing to create cluster "
-                  f"{cluster_name!r}: shape(s) not verified in the "
-                  f"limits table: {detail}. Verify them first:\n"
-                  f"      python3 scripts/discover_shape_limits.py "
-                  f"--lake-ocid <LAKE_OCID> --workspace-id <WORKSPACE_ID> "
-                  f"--shapes {','.join(sorted(offenders))}")
-        report.errors.append(
-            f"strict-verified-limits: cluster {cluster_name!r} rejected — "
-            f"unverified shape(s): {detail}")
-    return offenders
-
-
-def _payload_shapes(payload) -> set:
-    """The shape names a create payload would actually use."""
-    return {s for s in (
-        payload.get("driverConfig", {}).get("driverShape"),
-        payload.get("workerConfig", {}).get("workerShape"),
-    ) if s}
-
-
-def _create_with_limits_heal(aidp, payload, tprint_fn, report,
-                             require_verified_limits: bool = False):
+def _create_with_limits_heal(aidp, payload, tprint_fn, report):
     """aidp.create_cluster with bounded shape-limits self-healing.
 
     OCPU/memory are pre-snapped onto the limits table
@@ -1032,28 +974,10 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
     MAX_LIMITS_HEAL_CYCLES times. Convergence typically takes one cycle
     (stale table) or two (unknown shape: OCPU list, then memory list).
 
-    ``require_verified_limits`` (strict mode): a limits 400 here means the
-    "verified" table was STALE — the API just contradicted it. The learned
-    fact is still persisted (and the shape downgraded to 'partial' by the
-    learn transaction), but the create is NOT retried: strict mode never
-    creates from single-error knowledge. The original 400 is re-raised so
-    the operator re-verifies with discovery.
-
     Raises the underlying AidpApiError unchanged when the error isn't a
     limits message, nothing new could be learned, or the cycle cap is hit.
     """
     for cycle in range(MAX_LIMITS_HEAL_CYCLES + 1):
-        # Strict-mode chokepoint: the payload is the thing being created, so
-        # checking ITS shapes here, on every attempt, covers every caller and
-        # every payload-mutating recovery (e.g. the intel->amd fallback's
-        # retry re-enters this loop) by construction — no upstream site has
-        # to remember a re-check.
-        if require_verified_limits:
-            cluster_name = payload.get("displayName", "")
-            offenders = _strict_reject_shapes(
-                _payload_shapes(payload), tprint_fn, report, cluster_name)
-            if offenders:
-                raise StrictLimitsRejected(offenders, cluster_name)
         try:
             return aidp.create_cluster(payload)
         except AidpApiError as e:
@@ -1061,22 +985,6 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
                     or cycle >= MAX_LIMITS_HEAL_CYCLES):
                 raise
             learned_lines = learn_limits_and_renormalize(payload, str(e))
-            if require_verified_limits:
-                for line in learned_lines:
-                    tprint_fn(f"    [shape][WARN]{line}")
-                tprint_fn("    [strict-limits][ERROR] shape validation "
-                          "rejected a create although strict mode had "
-                          "approved the shape — the limits table "
-                          "was STALE. The learned fact was persisted and "
-                          "the shape downgraded to 'partial'; strict mode "
-                          "does not retry from single-error knowledge. "
-                          "Re-verify with scripts/discover_shape_limits.py, "
-                          "then re-run.")
-                report.errors.append(
-                    f"strict-verified-limits: stale table detected on "
-                    f"cluster displayName={payload.get('displayName')!r} — "
-                    f"create aborted, shape downgraded to partial")
-                raise
             if not learned_lines:
                 raise  # nothing new / no mutation — a retry would be identical
             for line in learned_lines:
@@ -1092,8 +1000,7 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
     raise RuntimeError("unreachable: heal loop must return or raise")
 
 
-def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report,
-                                        require_verified_limits: bool = False):
+def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
     """Create a cluster with both recovery mechanisms layered.
 
     Shape-limits self-healing is handled by _create_with_limits_heal (bounded
@@ -1109,19 +1016,10 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report,
     400 on the amd-substituted payload still self-heals. WARN loudly so
     operators know the fallback fired.
 
-    ``require_verified_limits``: strict mode is enforced at the CHOKEPOINT
-    inside _create_with_limits_heal(), which both the initial Intel request
-    and the mutated AMD retry pass through — this wrapper performs no strict
-    checks of its own. Intel being verified says nothing about AMD: when the
-    fallback substitutes amd.generic and AMD is not verified, the AMD
-    retry's chokepoint check raises StrictLimitsRejected before any create
-    attempt (phase 3 converts it to the REJECTED status).
-
     Any other create failure propagates unchanged (fail-loud).
     """
     try:
-        return _create_with_limits_heal(aidp, payload, tprint_fn, report,
-                                        require_verified_limits=require_verified_limits)
+        return _create_with_limits_heal(aidp, payload, tprint_fn, report)
     except AidpApiError as e:
         msg = str(e).lower()
         used_intel = (
@@ -1154,12 +1052,7 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report,
                 f"WARN shape-fallback: intel.generic → amd.generic ({', '.join(replaced)}) "
                 f"on cluster displayName={payload.get('displayName')!r}"
             )
-            # The amd retry re-enters _create_with_limits_heal, whose
-            # strict-mode chokepoint re-checks the MUTATED payload's shapes
-            # by construction (raising StrictLimitsRejected if amd is not
-            # verified) — no explicit re-check needed here.
-            return _create_with_limits_heal(aidp, payload, tprint_fn, report,
-                                            require_verified_limits=require_verified_limits)
+            return _create_with_limits_heal(aidp, payload, tprint_fn, report)
         raise
 
 
@@ -1203,7 +1096,6 @@ def phase3_create_clusters_and_workflows(
     cluster_override_key: Optional[str],
     report: Report,
     force_pause_schedule: bool = True,
-    require_verified_limits: bool = False,
 ) -> None:
     """For each job in the graph, build cluster registry + workflow payload, create."""
     for job_id, job_node in graph.jobs.items():
@@ -1349,7 +1241,6 @@ def phase3_create_clusters_and_workflows(
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
-                    require_verified_limits=require_verified_limits,
                 )
                 aidp_key = created.get("key")
                 dbx_key_to_aidp_key[jc_key] = aidp_key
@@ -1410,13 +1301,6 @@ def phase3_create_clusters_and_workflows(
                         # loudly so the operator can spot a systemic issue.
                         tprint(f"    [baseline] [WARN] baseline lib install on {aidp_key} failed: {e}")
                         report.errors.append(f"baseline-lib-install: {aidp_key}: {e}")
-            except StrictLimitsRejected:
-                # _strict_reject_shapes already printed the details and
-                # recorded the report error at the chokepoint.
-                cluster_create_failed = True
-                cluster_status_msgs.append(
-                    f"{jc_key} → REJECTED (strict: unverified shape limits)")
-                continue
             except ShapeCapacityError as e:
                 # Self-heal parsed API-stated limits that prove the request
                 # impossible for this shape — fail, never clamp down.
@@ -1503,7 +1387,6 @@ def phase3_create_clusters_and_workflows(
             try:
                 created = _create_cluster_with_intel_fallback(
                     aidp, conv.aidp_payload, tprint, report,
-                    require_verified_limits=require_verified_limits,
                 )
                 aidp_key = created.get("key")
                 dbx_existing_to_aidp_key[existing_id] = aidp_key
@@ -1518,23 +1401,6 @@ def phase3_create_clusters_and_workflows(
                     except AidpApiError as e:
                         tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
                         report.errors.append(f"library-install: {aidp_key}: {e}")
-            except StrictLimitsRejected:
-                # _strict_reject_shapes already printed the details and
-                # recorded the report error at the chokepoint. Spell out WHY
-                # a "reuse" reference was gated: the referenced DBX cluster
-                # has no AIDP counterpart, so satisfying it means CREATING
-                # one — and strict mode gates every create. True reuse
-                # (cluster already on AIDP, or --cluster-key) never gets here.
-                tprint(f"    [strict-limits] existing_cluster_id {existing_id}: "
-                       f"no AIDP cluster named {target_cluster_name!r} exists, "
-                       f"and creating one requires verified shape limits — "
-                       f"pre-create it on AIDP (it will be REUSED) or run "
-                       f"without --require-verified-limits")
-                cluster_status_msgs.append(
-                    f"existing_cluster_id {existing_id} → REJECTED "
-                    f"(strict: creating the missing AIDP counterpart needs "
-                    f"verified shape limits)")
-                continue
             except ShapeCapacityError as e:
                 # Self-heal parsed API-stated limits that prove the request
                 # impossible for this shape — fail, never clamp down.
@@ -1826,18 +1692,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "Default resolution: $AIDP_SHAPE_LIMITS_PATH, else the "
              "committed config/aidp_shape_limits.json.",
     )
-    p.add_argument(
-        "--require-verified-limits", action="store_true",
-        help="Strict mode: fail at startup when no shape-limits table "
-             "exists; reject each cluster create whose "
-             "resolved driver/worker shape is not marked "
-             "verification[shape].status=='verified' in that table (a "
-             "partial lazily-learned entry does not count); and disable "
-             "retry-from-single-400 healing — a shape-validation 400 on an "
-             "approved shape proves the table is stale, so the learned fact "
-             "is persisted, the shape downgraded to 'partial', and the "
-             "create aborted. Prints the discovery command in each case.",
-    )
     # Behavior
     p.add_argument("--overwrite", action="store_true",
                    help="Force re-upload of notebooks/files under <target_base> and re-create workflows.")
@@ -2050,7 +1904,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         cluster_override_key=args.cluster_key,
         report=report,
         force_pause_schedule=not args.preserve_schedule_status,
-        require_verified_limits=args.require_verified_limits,
     )
 
     # ─── Done ─────────────────────────────────────────────────────

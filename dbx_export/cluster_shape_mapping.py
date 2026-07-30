@@ -27,9 +27,11 @@ and ONE global table serves every region. Example messages:
     Unsupported Spark version: ... Supported versions are: 2.4.4, 3.0.2,
     3.0.2_runtime_v2, 3.2.1, 3.5.0
 
-To re-verify the table (e.g. after an AIDP platform update), run
-scripts/discover_shape_limits.py — it repeats the same probes and updates
-the table + its verification metadata.
+To re-verify the table by hand (e.g. after an AIDP platform update, or to
+add a shape like gpu.a10): POST an intentionally invalid create body
+(ocpus=999, then memoryInGBs=17 per valid OCPU count) to
+.../workspaces/<ws>/clusters and copy the valid lists out of the 400
+messages — the probes create nothing. See _meta.method in the table.
 
 This module owns the mapping and the fix:
 
@@ -111,8 +113,7 @@ def _read_limits_file(path: Path, required: bool) -> dict:
             return {}
         raise ShapeMappingError(
             f"Shape limits file unavailable ({path}): {exc}. "
-            f"Regenerate it with scripts/discover_shape_limits.py "
-            f"--lake-ocid <OCID> --workspace-id <WS>"
+            f"Restore the committed config/aidp_shape_limits.json"
         ) from exc
     try:
         raw = json.loads(text)
@@ -121,8 +122,8 @@ def _read_limits_file(path: Path, required: bool) -> dict:
     except ValueError as exc:
         raise ShapeMappingError(
             f"Shape limits file is CORRUPT ({path}): {exc}. Refusing to treat "
-            f"it as empty — inspect/fix it, or delete it and regenerate with "
-            f"scripts/discover_shape_limits.py"
+            f"it as empty — inspect/fix it, or restore the committed "
+            f"config/aidp_shape_limits.json"
         ) from exc
     return raw
 
@@ -153,31 +154,6 @@ def check_limits_table(config_path: Optional[Path] = None) -> dict:
     if not shapes:
         return {"path": path, "status": "missing"}
     return {"path": path, "status": "usable"}
-
-
-def unverified_shapes(shapes, config_path: Optional[Path] = None) -> dict:
-    """Per-shape verification check against the resolved limits table.
-
-    Returns ``{shape: status}`` for every requested shape whose
-    ``_meta.verification[shape].status`` is not ``"verified"`` — status is
-    ``"partial"``, ``"unverified"`` (no record), or ``"corrupt-table"``.
-    Empty dict means every requested shape is fully verified. This is what
-    strict mode (--require-verified-limits) must consult: a table being
-    present says nothing about whether THESE shapes were probed.
-    """
-    path = _limits_path(config_path)
-    try:
-        raw = _read_limits_file(path, required=False)
-    except ShapeMappingError:
-        return {s: "corrupt-table" for s in set(shapes)}
-    meta = _meta_of(raw)
-    verification = meta.get("verification") or {}
-    out: dict = {}
-    for s in set(shapes):
-        record = verification.get(s) or {}
-        if record.get("status") != "verified":
-            out[s] = record.get("status") or "unverified"
-    return out
 
 
 def load_shape_limits(config_path: Optional[Path] = None,
@@ -380,8 +356,8 @@ def normalize_shape_config(
     if not valid_mem:
         raise ShapeMappingError(
             f"Limits table for '{shape}' has no memory list for {oc} OCPU — "
-            f"regenerate the limits table with "
-            f"discover_shape_limits.py"
+            f"restore the committed config/aidp_shape_limits.json or let "
+            f"lazy API-error learning fill it in"
         )
     # Enforce the schema-level global floor on top of the per-OCPU list
     # (live-verified: the API lists 8 GB for 1 OCPU but rejects < 16 GB).

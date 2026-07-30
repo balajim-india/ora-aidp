@@ -3,7 +3,7 @@
 The expected values in these tests mirror the LIVE-VERIFIED limits captured on
 2026-07-29 from the AIDP create-cluster API's own validation messages
 (e.g. "Invalid driverShapeConfig.memoryInGBs. Valid values are: [32, 64, 128]."
-for amd.generic at 4 OCPU). Re-derive with scripts/discover_shape_limits.py.
+for amd.generic at 4 OCPU). Re-derivation recipe: _meta.method in the table.
 """
 import json
 import os
@@ -232,7 +232,7 @@ class TestLimitsConfig:
         assert limits["amd.generic"]["ocpus_valid"] == [1, 2, 4]
 
     def test_missing_file_raises_with_guidance(self, tmp_path):
-        with pytest.raises(ShapeMappingError, match="discover_shape_limits"):
+        with pytest.raises(ShapeMappingError, match="Restore the committed"):
             load_shape_limits(tmp_path / "missing.json")
 
     def test_missing_file_optional_returns_empty(self, tmp_path):
@@ -487,10 +487,6 @@ class TestLearnLimitsAndRenormalize:
         assert payload["driverConfig"]["driverShapeConfig"]["memoryInGBs"] == 48
 
 
-# ---------------------------------------------------------------------------
-# Discovery probe cleanup (leaked-cluster protection)
-# ---------------------------------------------------------------------------
-
 def _import_with_sdk_stubs(module_name, stubs):
     """Import a module with temporary stubs for heavy SDK imports that the
     logic under test never calls (oci/websocket/requests are only used at
@@ -510,390 +506,6 @@ def _import_with_sdk_stubs(module_name, stubs):
             sys.modules.pop(mod, None)
 
 
-def _import_discover_module():
-    return _import_with_sdk_stubs("discover_shape_limits", ("oci", "websocket"))
-
-
-class _FakeResponse:
-    def __init__(self, status_code, text="", json_body=None, headers=None):
-        self.status_code = status_code
-        self.text = text
-        self._json = json_body if json_body is not None else {}
-        self.headers = headers or {}
-
-    def json(self):
-        return self._json
-
-
-class TestCleanupProbeCluster:
-    SESSION = {"base": "https://x", "lake": "l", "ws": "w", "signer": None}
-    ACCEPTED = '{"key": "abc-123"}'
-
-    def test_retries_through_409s_until_deleted(self, monkeypatch):
-        # Live-observed behavior: DELETE 409s while the cluster is CREATING
-        # (~6 min), then succeeds. Cleanup must retry, not fire-and-forget.
-        dsl = _import_discover_module()
-        responses = [_FakeResponse(409), _FakeResponse(409), _FakeResponse(204)]
-        calls = []
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: calls.append(url) or responses.pop(0))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl.cleanup_probe_cluster(self.SESSION, self.ACCEPTED) is True
-        assert len(calls) == 3
-
-    def test_404_counts_as_already_gone(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(404))
-        assert dsl.cleanup_probe_cluster(self.SESSION, self.ACCEPTED) is True
-
-    def test_budget_exhaustion_returns_false(self, monkeypatch):
-        # Endless 409s past the budget must report failure so the caller
-        # aborts the sweep instead of leaking one cluster per probe.
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl, "DELETE_RETRY_BUDGET_SEC", 0)
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(409, "ongoing operation"))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl.cleanup_probe_cluster(self.SESSION, self.ACCEPTED) is False
-
-    def test_unexpected_error_returns_false(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(500, "boom"))
-        assert dsl.cleanup_probe_cluster(self.SESSION, self.ACCEPTED) is False
-
-    def test_missing_key_returns_false(self):
-        dsl = _import_discover_module()
-        assert dsl.cleanup_probe_cluster(self.SESSION, "not json") is False
-
-    def test_delete_retry_survives_request_exceptions(self, monkeypatch):
-        # DELETE is idempotent — a lost response must be retried, not crash.
-        import requests as real_requests
-        dsl = _import_discover_module()
-        state = {"n": 0}
-        def flaky_delete(url, **kw):
-            state["n"] += 1
-            if state["n"] == 1:
-                raise real_requests.RequestException("read timeout")
-            return _FakeResponse(204)
-        monkeypatch.setattr(dsl.requests, "delete", flaky_delete)
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl.cleanup_probe_cluster(self.SESSION, self.ACCEPTED) is True
-        assert state["n"] == 2
-
-
-# ---------------------------------------------------------------------------
-# Ambiguous POST failures (non-idempotent create) — reconcile by unique name
-# ---------------------------------------------------------------------------
-
-class TestAmbiguousPostReconciliation:
-    SESSION = {"base": "https://x", "lake": "l", "ws": "w", "signer": None}
-
-    def test_accepted_but_response_lost_is_reconciled_not_retried(self, monkeypatch):
-        # POST accepted server-side, response times out: the probe must find
-        # the uniquely-named cluster, delete it, and report "accepted" —
-        # WITHOUT sending the create again.
-        import requests as real_requests
-        dsl = _import_discover_module()
-        posts, deletes = [], []
-        def timing_out_post(url, **kw):
-            posts.append(kw["json"]["displayName"])
-            raise real_requests.exceptions.ReadTimeout("read timeout")
-        monkeypatch.setattr(dsl.requests, "post", timing_out_post)
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda sa, exact=None, prefix=None: ["k1"])
-        monkeypatch.setattr(dsl, "_delete_cluster_with_retry",
-                            lambda sa, key: deletes.append(key) or True)
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-
-        status, text = dsl.probe(self.SESSION, "amd.generic", 4, 17)
-        assert status == dsl.PROBE_ACCEPTED_RECONCILED and text == ""
-        assert len(posts) == 1          # never re-sent
-        assert deletes == ["k1"]        # cleaned by reconciliation
-        assert posts[0].startswith(dsl.PROBE_NAME_PREFIX)
-
-    def test_ambiguous_failure_with_no_cluster_retries_safely(self, monkeypatch):
-        import requests as real_requests
-        dsl = _import_discover_module()
-        state = {"n": 0}
-        def flaky_post(url, **kw):
-            state["n"] += 1
-            if state["n"] == 1:
-                raise real_requests.exceptions.ReadTimeout("read timeout")
-            return _FakeResponse(400, "Valid values are: [16, 32].")
-        monkeypatch.setattr(dsl.requests, "post", flaky_post)
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda sa, exact=None, prefix=None: [])
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        status, text = dsl.probe(self.SESSION, "amd.generic", 4, 17)
-        assert status == 400 and state["n"] == 2
-
-    def test_connect_timeout_retries_without_reconciliation(self, monkeypatch):
-        # ConnectTimeout = request provably never sent -> plain retry, no listing.
-        import requests as real_requests
-        dsl = _import_discover_module()
-        state = {"n": 0, "listed": False}
-        def flaky_post(url, **kw):
-            state["n"] += 1
-            if state["n"] == 1:
-                raise real_requests.exceptions.ConnectTimeout("no route")
-            return _FakeResponse(400, "Valid values are: [16, 32].")
-        monkeypatch.setattr(dsl.requests, "post", flaky_post)
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda *a, **kw: state.update(listed=True) or [])
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        status, _ = dsl.probe(self.SESSION, "amd.generic", 4, 17)
-        assert status == 400
-        assert state["listed"] is False
-
-    def test_reconciliation_listing_failure_aborts(self, monkeypatch):
-        import requests as real_requests
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "post",
-                            lambda url, **kw: (_ for _ in ()).throw(
-                                real_requests.exceptions.ReadTimeout("t")))
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda *a, **kw: None)  # listing failed = unknown state
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        with pytest.raises(SystemExit):
-            dsl.probe(self.SESSION, "amd.generic", 4, 17)
-
-    def test_find_clusters_by_name_paginates_and_matches(self, monkeypatch):
-        dsl = _import_discover_module()
-        pages = [
-            _FakeResponse(200, json_body={"items": [
-                {"displayName": f"{dsl.PROBE_NAME_PREFIX}_aaaa1111", "key": "k1"},
-                {"displayName": "customer_cluster", "key": "k2"},
-            ]}, headers={"opc-next-page": "p2"}),
-            _FakeResponse(200, json_body={"items": [
-                {"displayName": f"{dsl.PROBE_NAME_PREFIX}_bbbb2222", "key": "k3"},
-            ]}),
-        ]
-        monkeypatch.setattr(dsl.requests, "get", lambda url, **kw: pages.pop(0))
-        keys = dsl._find_clusters_by_name(self.SESSION, prefix=dsl.PROBE_NAME_PREFIX)
-        assert keys == ["k1", "k3"]  # both pages scanned, customer cluster untouched
-
-    def test_find_clusters_by_name_listing_error_returns_none(self, monkeypatch):
-        import requests as real_requests
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "get",
-                            lambda url, **kw: (_ for _ in ()).throw(
-                                real_requests.RequestException("boom")))
-        assert dsl._find_clusters_by_name(self.SESSION, exact="x") is None
-
-    def test_sweep_deletes_leftovers_from_crashed_runs(self, monkeypatch):
-        dsl = _import_discover_module()
-        deletes = []
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda sa, exact=None, prefix=None: ["old1", "old2"])
-        monkeypatch.setattr(dsl, "_delete_cluster_with_retry",
-                            lambda sa, key: deletes.append(key) or True)
-        dsl.sweep_leftover_probe_clusters(self.SESSION)
-        assert deletes == ["old1", "old2"]
-
-    def test_sweep_aborts_when_leftover_cannot_be_deleted(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda sa, exact=None, prefix=None: ["stuck"])
-        monkeypatch.setattr(dsl, "_delete_cluster_with_retry",
-                            lambda sa, key: False)
-        with pytest.raises(SystemExit):
-            dsl.sweep_leftover_probe_clusters(self.SESSION)
-
-    def test_sweep_aborts_when_listing_fails(self, monkeypatch):
-        # Unknown state is never safe to probe on top of — same policy as
-        # POST reconciliation (was: warn and continue).
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl, "_find_clusters_by_name",
-                            lambda sa, exact=None, prefix=None: None)
-        with pytest.raises(SystemExit):
-            dsl.sweep_leftover_probe_clusters(self.SESSION)
-
-
-# ---------------------------------------------------------------------------
-# Discovery CLI honors AIDP_SHAPE_LIMITS_PATH (per-region stores)
-# ---------------------------------------------------------------------------
-
-class TestDiscoveryCliOutputResolution:
-    def test_env_var_honored_when_no_output_flag(self, tmp_path, monkeypatch):
-        # Env var set, no --output: the write must land in the env-var file
-        # (with truthful verification metadata + the probed region recorded
-        # in verified_in_regions); the default file stays untouched.
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-
-        default_file = tmp_path / "default.json"
-        env_file = tmp_path / "env.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", default_file)
-        monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(env_file))
-
-        monkeypatch.setattr(dsl, "get_oci_signer", lambda p: ({}, None))
-        monkeypatch.setattr(dsl, "get_region_from_ocid", lambda o: "ap-mumbai-1")
-        monkeypatch.setattr(dsl, "sweep_leftover_probe_clusters", lambda sa: None)
-        monkeypatch.setattr(
-            dsl, "discover_shape",
-            lambda sa, shape: (
-                ({"ocpus_valid": [1], "memory_by_ocpu": {"1": [16]}}, [])
-                if shape == "amd.generic" else ({}, [])))
-        monkeypatch.setattr(
-            "sys.argv",
-            ["discover_shape_limits.py", "--lake-ocid", "ocid1.datalake.oc1.bom.x",
-             "--workspace-id", "w", "--shapes", "amd.generic"])
-
-        dsl.main()  # exit 0 path returns normally
-
-        assert not default_file.exists()  # default store untouched
-        raw = json.loads(env_file.read_text())
-        assert raw["amd.generic"]["memory_by_ocpu"]["1"] == [16]
-        assert raw["_meta"]["verified_in_regions"] == ["ap-mumbai-1"]
-        assert raw["_meta"]["verified"]  # stamped in the same transaction
-
-    def test_explicit_output_flag_beats_env_var(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        explicit_file = tmp_path / "explicit.json"
-        env_file = tmp_path / "env.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", tmp_path / "default.json")
-        monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(env_file))
-
-        monkeypatch.setattr(dsl, "get_oci_signer", lambda p: ({}, None))
-        monkeypatch.setattr(dsl, "get_region_from_ocid", lambda o: "ap-mumbai-1")
-        monkeypatch.setattr(dsl, "sweep_leftover_probe_clusters", lambda sa: None)
-        monkeypatch.setattr(
-            dsl, "discover_shape",
-            lambda sa, shape: ({"ocpus_valid": [1],
-                                "memory_by_ocpu": {"1": [16]}}, []))
-        monkeypatch.setattr(
-            "sys.argv",
-            ["discover_shape_limits.py", "--lake-ocid", "ocid1.datalake.oc1.bom.x",
-             "--workspace-id", "w", "--shapes", "amd.generic",
-             "--output", str(explicit_file)])
-
-        dsl.main()
-        assert explicit_file.exists()
-        assert not env_file.exists()
-
-    def test_meta_updates_merged_in_transaction(self, tmp_path):
-        from dbx_export.cluster_shape_mapping import update_shape_limits
-        cfg = tmp_path / "limits.json"
-        cfg.write_text(json.dumps({"_meta": {"verified": "old", "method": "m"}}))
-        update_shape_limits(
-            lambda limits: limits.update({"amd.generic": {"ocpus_valid": [1]}}),
-            cfg, meta_updates={"region": "ap-mumbai-1", "verified": "new"})
-        raw = json.loads(cfg.read_text())
-        assert raw["_meta"] == {"verified": "new", "method": "m",
-                                "region": "ap-mumbai-1"}
-
-
-# ---------------------------------------------------------------------------
-# Discovery merge + verification metadata (global table)
-# ---------------------------------------------------------------------------
-
-def _run_discovery_main(dsl, monkeypatch, argv_extra=(), failed=()):
-    """Drive dsl.main() with all network layers stubbed. discover_shape
-    returns one amd entry plus the given failed-probe list."""
-    monkeypatch.setattr(dsl, "get_oci_signer", lambda p: ({}, None))
-    monkeypatch.setattr(dsl, "get_region_from_ocid", lambda o: "ap-mumbai-1")
-    monkeypatch.setattr(dsl, "sweep_leftover_probe_clusters", lambda sa: None)
-    monkeypatch.setattr(
-        dsl, "discover_shape",
-        lambda sa, shape: ({"ocpus_valid": [1, 2],
-                            "memory_by_ocpu": {"1": [16]}}, list(failed)))
-    monkeypatch.setattr(
-        "sys.argv",
-        ["discover_shape_limits.py", "--lake-ocid", "ocid1.datalake.oc1.bom.x",
-         "--workspace-id", "w", "--shapes", "amd.generic", *argv_extra])
-    dsl.main()
-
-
-class TestDiscoveryMergeAndVerification:
-    @staticmethod
-    def _global_file(csm, monkeypatch, tmp_path):
-        path = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", path)
-        return path
-
-    def test_default_run_writes_the_global_table(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        table = self._global_file(csm, monkeypatch, tmp_path)
-        _run_discovery_main(dsl, monkeypatch)
-        raw = json.loads(table.read_text())
-        assert raw["amd.generic"]["ocpus_valid"] == [1, 2]
-        assert raw["_meta"]["verified_in_regions"] == ["ap-mumbai-1"]
-
-    def test_run_appends_region_to_audit_trail(self, tmp_path, monkeypatch):
-        # A re-verification from another region ADDS to verified_in_regions
-        # without dropping the regions already recorded.
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        table = self._global_file(csm, monkeypatch, tmp_path)
-        table.write_text(json.dumps({
-            "_meta": {"verified_in_regions": ["us-ashburn-1"]},
-            "amd.generic": {"ocpus_valid": [1, 2],
-                            "memory_by_ocpu": {"1": [16]}},
-        }))
-        _run_discovery_main(dsl, monkeypatch)  # stub region: ap-mumbai-1
-        raw = json.loads(table.read_text())
-        assert raw["_meta"]["verified_in_regions"] == [
-            "ap-mumbai-1", "us-ashburn-1"]
-
-    def test_partial_run_keeps_previous_verified(self, tmp_path, monkeypatch):
-        # A partial re-run merges per-key but must not re-stamp 'verified' —
-        # it marks the shape partial instead.
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        table = self._global_file(csm, monkeypatch, tmp_path)
-        table.write_text(json.dumps({
-            "_meta": {"verified": "2026-07-01",
-                      "verification": {"amd.generic": {"status": "verified",
-                                                       "date": "2026-07-01"}}},
-            "amd.generic": {"ocpus_valid": [1, 2],
-                            "memory_by_ocpu": {"1": [8], "2": [16, 32]}},
-        }))
-        with pytest.raises(SystemExit) as exc:
-            _run_discovery_main(dsl, monkeypatch, failed=[2])
-        assert exc.value.code == 2
-        raw = json.loads(table.read_text())
-        assert raw["_meta"]["verified"] == "2026-07-01"  # untouched
-        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
-        assert raw["_meta"]["verification"]["amd.generic"]["unverified_ocpus"] == ["2"]
-        assert raw["amd.generic"]["memory_by_ocpu"]["1"] == [16]      # re-verified
-        assert raw["amd.generic"]["memory_by_ocpu"]["2"] == [16, 32]  # kept
-
-    def test_subset_run_does_not_stamp_file_wide_verified(self, tmp_path, monkeypatch):
-        # A successful --shapes amd.generic run against a file that ALSO
-        # stores arm entries must not relabel the whole file as verified —
-        # the retained arm entries were never probed this run.
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        table = self._global_file(csm, monkeypatch, tmp_path)
-        table.write_text(json.dumps({
-            "_meta": {"verified": "2026-07-01",
-                      "verification": {"arm.generic": {"status": "partial",
-                                                       "date": "2026-07-01",
-                                                       "unverified_ocpus": ["32"]}}},
-            "amd.generic": {"ocpus_valid": [1], "memory_by_ocpu": {"1": [16]}},
-            "arm.generic": {"ocpus_valid": [2], "memory_by_ocpu": {"2": [16]}},
-        }))
-        _run_discovery_main(dsl, monkeypatch)  # probes amd only, no failures
-        raw = json.loads(table.read_text())
-        assert raw["_meta"]["verified"] == "2026-07-01"   # NOT re-stamped
-        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "verified"
-        assert raw["_meta"]["verification"]["arm.generic"]["status"] == "partial"
-        assert "arm.generic" in raw  # retained, and honestly un-relabeled
-
-    def test_complete_run_stamps_verified(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        table = self._global_file(csm, monkeypatch, tmp_path)
-        _run_discovery_main(dsl, monkeypatch)  # no failures -> returns (exit 0)
-        raw = json.loads(table.read_text())
-        assert raw["_meta"]["verified"]
-        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "verified"
-
-
 # ---------------------------------------------------------------------------
 # Region derivation + limits-path resolution + table validation
 # ---------------------------------------------------------------------------
@@ -911,10 +523,10 @@ class TestRegionDerivation:
 
     def test_region_maps_never_drift(self):
         # Two REGION_MAP copies exist (dbx_export/auth.py for the exporter,
-        # scripts/aidp_executor.py for discovery). Both feed the region-keyed
-        # limits store: if they disagree, discovery labels a file with one
-        # region name and the exporter resolves another -> guaranteed
-        # "missing"/"mismatch" failures. This tripwire keeps them identical.
+        # scripts/aidp_executor.py for the migrator). Both resolve lake OCIDs
+        # to the AIDP API endpoint: if they disagree, the two tools talk to
+        # different control planes for the same lake. This tripwire keeps
+        # them identical.
         from dbx_export.auth import REGION_MAP as exporter_map
         aidp_executor = _import_with_sdk_stubs("aidp_executor",
                                                ("oci", "websocket"))
@@ -997,304 +609,28 @@ class TestCheckLimitsTable:
         assert table.read_text() == "{not json"
 
 
-# ---------------------------------------------------------------------------
-# Strict mode: per-shape verification, not mere table presence
-# ---------------------------------------------------------------------------
-
-class TestUnverifiedShapes:
-    def test_verified_shape_passes(self):
-        from dbx_export.cluster_shape_mapping import unverified_shapes
-        # Committed table (fixture default): amd/arm/intel are verified.
-        assert unverified_shapes({"amd.generic", "intel.generic"}) == {}
-
-    def test_partial_and_absent_records_are_flagged(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text(json.dumps({
-            "_meta": {"verification": {"amd.generic": {"status": "partial",
-                                                       "source": "self-heal"}}},
-            "amd.generic": {"memory_by_ocpu": {"4": [32]}},
-        }))
-        out = csm.unverified_shapes({"amd.generic", "gpu.a10"})
-        assert out == {"amd.generic": "partial", "gpu.a10": "unverified"}
-
-    def test_corrupt_table_flags_everything(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text("{not json")
-        assert csm.unverified_shapes({"amd.generic"}) == {
-            "amd.generic": "corrupt-table"}
-
-
-class TestStrictModeRejectsUnverifiedShapes:
-    """Strict mode is enforced at the create CHOKEPOINT (top of every
-    attempt in _create_with_limits_heal, on the payload's shapes) — these
-    tests drive the real create wrapper end to end."""
-
-    class _Cfg:
-        lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
-
-    def _fake(self, accept=True):
-        outer = self
-
-        class FakeAidp:
-            config = outer._Cfg()
-            def __init__(self):
-                self.calls = []
-            def create_cluster(self, p):
-                self.calls.append(p["workerConfig"]["workerShape"])
-                assert accept, "create must never be attempted in this test"
-                return {"key": "ok"}
-        return FakeAidp()
-
-    @staticmethod
-    def _payload_for(node_type_id):
-        from dbx_export.cluster_converter import convert_dbx_cluster
-        return convert_dbx_cluster(
-            {"node_type_id": node_type_id, "num_workers": 1},
-            "t", prefix="ai_tool").aidp_payload
-
-    def test_gpu_job_rejected_against_committed_table(self):
-        # gpu.a10 has NO verification record in the committed table — a GPU
-        # job must not pass strict mode just because the table exists.
-        main_mod, _ = _import_main_module()
-        fake, report = self._fake(accept=False), _Report()
-        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
-            main_mod._create_cluster_with_intel_fallback(
-                fake, self._payload_for("g5.4xlarge"), lambda *a: None,
-                report, require_verified_limits=True)
-        assert exc.value.offenders == {"gpu.a10": "unverified"}
-        assert fake.calls == []  # zero create attempts
-        assert any("strict-verified-limits" in e for e in report.errors)
-
-    def test_fully_verified_cpu_job_passes(self):
-        main_mod, _ = _import_main_module()
-        fake, report = self._fake(), _Report()
-        result = main_mod._create_cluster_with_intel_fallback(
-            fake, self._payload_for("r5.xlarge"), lambda *a: None,
-            report, require_verified_limits=True)
-        assert result == {"key": "ok"}
-        assert fake.calls == ["intel.generic"]
-        assert report.errors == []
-
-    def test_partial_lazy_table_rejected(self, tmp_path, monkeypatch):
-        # A table built only by lazy self-healing is marked partial — strict
-        # mode must reject it even though the table exists and is labeled.
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, _ = _import_main_module()
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text(json.dumps({
-            "_meta": {"verification": {"intel.generic": {
-                          "status": "partial", "source": "self-heal"}}},
-            "intel.generic": {"memory_by_ocpu": {"2": [16, 32]}},
-        }))
-        fake = self._fake(accept=False)
-        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
-            main_mod._create_cluster_with_intel_fallback(
-                fake, self._payload_for("r5.xlarge"), lambda *a: None,
-                _Report(), require_verified_limits=True)
-        assert exc.value.offenders == {"intel.generic": "partial"}
-        assert fake.calls == []
-
-
-class TestStrictModeStaleVerifiedTable:
-    """A shape-validation 400 on a strict-approved shape proves the table is
-    STALE. Strict mode must not create from single-error knowledge: learn +
-    downgrade to partial, but abort with the original 400."""
-
-    class _Cfg:
-        lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
-
-    STALE_TABLE = {
-        # Discovery once verified amd, but the platform has since changed:
-        # the table says 2 OCPU allows 16 GB; the API now demands [32, 64].
-        "_meta": {"verification": {"amd.generic": {"status": "verified",
-                                                   "date": "2026-07-01"}}},
-        "amd.generic": {"ocpus_valid": [1, 2], "memory_by_ocpu": {"2": [16]}},
-    }
-
-    def _fake(self, AidpApiError):
-        outer = self
-
-        class FakeAidp:
-            config = outer._Cfg()
-            def __init__(self):
-                self.calls = []
-            def create_cluster(self, p):
-                cfg = p["workerConfig"]["workerShapeConfig"]
-                self.calls.append(dict(cfg))
-                if cfg["memoryInGBs"] not in (32, 64):
-                    raise AidpApiError(
-                        "create_cluster", 400,
-                        "Invalid driverShapeConfig.memoryInGBs.  Valid values are: [32, 64].")
-                return {"key": "ok"}  # WOULD accept the corrected retry
-        return FakeAidp()
-
-    @staticmethod
-    def _payload():
-        cfg = {"ocpus": 2, "gpus": 0, "memoryInGBs": 16}  # table-valid, API-stale
-        return {"displayName": "t",
-                "driverConfig": {"driverShape": "amd.generic",
-                                 "driverShapeConfig": dict(cfg)},
-                "workerConfig": {"workerShape": "amd.generic",
-                                 "workerShapeConfig": dict(cfg)}}
-
-    def _setup_table(self, csm, monkeypatch, tmp_path):
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text(json.dumps(self.STALE_TABLE))
-        return table
-
-    def test_strict_aborts_after_one_attempt_and_downgrades(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, AidpApiError = _import_main_module()
-        table = self._setup_table(csm, monkeypatch, tmp_path)
-        fake, report = self._fake(AidpApiError), _Report()
-        with pytest.raises(AidpApiError, match="Valid values are"):
-            main_mod._create_cluster_with_intel_fallback(
-                fake, self._payload(), lambda *a: None, report,
-                require_verified_limits=True)
-        assert len(fake.calls) == 1  # NO retry from single-error knowledge
-        raw = json.loads(table.read_text())
-        # The learned fact is persisted AND provenance downgraded to partial
-        assert raw["amd.generic"]["memory_by_ocpu"]["2"] == [32, 64]
-        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
-        assert "stale" in raw["_meta"]["verification"]["amd.generic"]["source"]
-        assert any("stale table detected" in e for e in report.errors)
-        # ...so the NEXT strict run rejects amd up front
-        assert csm.unverified_shapes({"amd.generic"}) == {
-            "amd.generic": "partial"}
-
-    def test_non_strict_still_heals_the_same_scenario(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, AidpApiError = _import_main_module()
-        table = self._setup_table(csm, monkeypatch, tmp_path)
-        fake = self._fake(AidpApiError)
-        result = main_mod._create_cluster_with_intel_fallback(
-            fake, self._payload(), lambda *a: None, _Report())
-        assert result == {"key": "ok"}
-        assert [c["memoryInGBs"] for c in fake.calls] == [16, 32]  # healed
-        # Non-strict healing ALSO downgrades stale provenance
-        raw = json.loads(table.read_text())
-        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
-
-
-class TestStrictModeCoversIntelFallback:
-    """The intel->amd fallback MUTATES the payload after the caller's strict
-    check ran on the Intel shapes — the mutated payload must be re-checked
-    before the AMD retry (Intel verified says nothing about AMD)."""
-
-    class _Cfg:
-        lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
-
-    def _fake_intel_rejecting(self, AidpApiError):
-        outer = self
-
-        class FakeAidp:
-            config = outer._Cfg()
-            def __init__(self):
-                self.calls = []
-            def create_cluster(self, p):
-                shape = p["workerConfig"]["workerShape"]
-                self.calls.append(shape)
-                if shape == "intel.generic":
-                    raise AidpApiError(
-                        "create_cluster", 400,
-                        "intel.generic shape is not supported for driver shape")
-                return {"key": "ok"}
-        return FakeAidp()
-
-    @staticmethod
-    def _intel_payload():
-        from dbx_export.cluster_converter import convert_dbx_cluster
-        return convert_dbx_cluster(
-            {"node_type_id": "r5.xlarge", "num_workers": 1},  # Intel entry
-            "t", prefix="ai_tool").aidp_payload
-
-    def test_amd_create_never_attempted_when_amd_unverified(self, tmp_path, monkeypatch):
-        # Intel verified, AMD partial: strict mode must block the fallback
-        # and re-raise the original Intel rejection — zero AMD creates.
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, AidpApiError = _import_main_module()
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text(json.dumps({
-            "_meta": {"verification": {
-                          "intel.generic": {"status": "verified", "date": "d"},
-                          "amd.generic": {"status": "partial", "source": "self-heal"},
-                      }},
-            "intel.generic": {"ocpus_valid": [1, 2],
-                              "memory_by_ocpu": {"2": [16, 32]}},
-            "amd.generic": {"memory_by_ocpu": {"2": [16]}},
-        }))
-        fake = self._fake_intel_rejecting(AidpApiError)
-        report = _Report()
-        # The amd retry re-enters the heal chokepoint, which rejects the
-        # MUTATED payload's unverified amd shape — surfacing as the typed
-        # policy rejection (phase 3 converts it to a REJECTED status; this
-        # is the intended improvement over re-raising the Intel API error).
-        with pytest.raises(main_mod.StrictLimitsRejected) as exc:
-            main_mod._create_cluster_with_intel_fallback(
-                fake, self._intel_payload(), lambda *a: None, report,
-                require_verified_limits=True)
-        assert exc.value.offenders == {"amd.generic": "partial"}
-        assert fake.calls == ["intel.generic"]  # AMD create never attempted
-        assert any("strict-verified-limits" in e for e in report.errors)
-
-    def test_fallback_succeeds_when_both_verified(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, AidpApiError = _import_main_module()
-        table = tmp_path / "aidp_shape_limits.json"
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
-        table.write_text(json.dumps({
-            "_meta": {"verification": {
-                          "intel.generic": {"status": "verified", "date": "d"},
-                          "amd.generic": {"status": "verified", "date": "d"},
-                      }},
-            "intel.generic": {"ocpus_valid": [1, 2],
-                              "memory_by_ocpu": {"2": [16, 32]}},
-            "amd.generic": {"ocpus_valid": [1, 2],
-                            "memory_by_ocpu": {"2": [16, 32]}},
-        }))
-        fake = self._fake_intel_rejecting(AidpApiError)
-        result = main_mod._create_cluster_with_intel_fallback(
-            fake, self._intel_payload(), lambda *a: None, _Report(),
-            require_verified_limits=True)
-        assert result == {"key": "ok"}
-        assert fake.calls == ["intel.generic", "amd.generic"]
-
-    def test_non_strict_fallback_unchanged(self, tmp_path, monkeypatch):
-        # Without strict mode the fallback proceeds regardless of AMD status.
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, AidpApiError = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        fake = self._fake_intel_rejecting(AidpApiError)
-        result = main_mod._create_cluster_with_intel_fallback(
-            fake, self._intel_payload(), lambda *a: None, _Report())
-        assert result == {"key": "ok"}
-        assert fake.calls == ["intel.generic", "amd.generic"]
-
-
-class TestPhase3StrictRejectionHandling:
-    """Criterion 2b: BOTH phase-3 catch sites (job_clusters loop AND
-    existing_cluster_id loop) must convert StrictLimitsRejected into a
-    graceful REJECTED status — the rejection must never escape
+class TestPhase3CapacityRejectionHandling:
+    """BOTH phase-3 catch sites (job_clusters loop AND existing_cluster_id
+    loop) must convert ShapeCapacityError into a graceful FAILED status —
+    one impossible cluster spec must never escape
     phase3_create_clusters_and_workflows() and kill the export, and no
-    workflow may be created on top of the rejection."""
+    workflow may be created on top of the failure."""
 
-    class _Cfg:
-        lake_ocid = "ocid1.datalake.oc1.us-ashburn-1.x"
+    # r-fleet.xlarge is AMD (4 vCPU -> 2 OCPU); this table caps amd at
+    # 1 OCPU, so conversion raises ShapeCapacityError before any create.
+    TINY_TABLE = {"amd.generic": {"ocpus_valid": [1],
+                                  "memory_by_ocpu": {"1": [16, 32]}}}
+
+    def _shrink_table(self, monkeypatch, tmp_path):
+        from dbx_export import cluster_shape_mapping as csm
+        table = tmp_path / "aidp_shape_limits.json"
+        table.write_text(json.dumps(self.TINY_TABLE))
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
 
     def _fakes(self):
         import types
-        outer = self
 
         class FakeAidp:
-            config = outer._Cfg()
             def __init__(self):
                 self.creates = 0
             def find_cluster_by_name(self, name):
@@ -1309,10 +645,8 @@ class TestPhase3StrictRejectionHandling:
 
         class FakeDbx:
             def get_cluster(self, cid):
-                # GPU spec: gpu.a10 has no verification record -> strict
-                # rejects it at the chokepoint.
                 return {"cluster_name": f"ex_{cid}",
-                        "node_type_id": "g5.4xlarge", "num_workers": 1}
+                        "node_type_id": "r-fleet.xlarge", "num_workers": 1}
 
         def graph_for(settings):
             node = types.SimpleNamespace(
@@ -1325,37 +659,39 @@ class TestPhase3StrictRejectionHandling:
         from dbx_export.report import Report
         report = Report(run_id="t", dbx_root_job_id="1",
                         target_base="/x", prefix="ai_tool")
-        # Must return normally — a StrictLimitsRejected escaping here would
-        # terminate the whole export instead of degrading to REJECTED.
+        # Must return normally — a ShapeCapacityError escaping here would
+        # terminate the whole export instead of degrading to FAILED.
         main_mod.phase3_create_clusters_and_workflows(
             aidp=aidp, dbx=dbx, graph=graph,
             nb_target_paths={}, uri_to_aidp={},
             target_base="/x", prefix="ai_tool",
             overwrite_workflow=False, cluster_override_key=None,
-            report=report, require_verified_limits=True)
+            report=report)
         return report
 
-    def test_job_clusters_site_converts_to_rejected(self):
+    def test_job_clusters_site_converts_to_failed(self, tmp_path, monkeypatch):
         main_mod, _ = _import_main_module()
+        self._shrink_table(monkeypatch, tmp_path)
         aidp, dbx, graph_for = self._fakes()
         graph = graph_for({
             "name": "job_a",
             "job_clusters": [{"job_cluster_key": "jc1",
-                              "new_cluster": {"node_type_id": "g5.4xlarge",
+                              "new_cluster": {"node_type_id": "r-fleet.xlarge",
                                               "num_workers": 1}}],
             "tasks": [],
         })
         report = self._run_phase3(main_mod, aidp, dbx, graph)
         assert aidp.creates == 0
         job = report.jobs[0]
-        assert "REJECTED (strict: unverified shape limits)" in job.cluster_status
+        assert "FAILED (shape capacity" in job.cluster_status
         # cluster_create_failed + no resolvable cluster -> the workflow is
-        # never created on top of the rejection.
+        # never created on top of the failure.
         assert job.status == "FAILED"
         assert job.failure_reason == "no_cluster_available"
 
-    def test_existing_cluster_site_converts_to_rejected(self):
+    def test_existing_cluster_site_converts_to_failed(self, tmp_path, monkeypatch):
         main_mod, _ = _import_main_module()
+        self._shrink_table(monkeypatch, tmp_path)
         aidp, dbx, graph_for = self._fakes()
         graph = graph_for({
             "name": "job_b",
@@ -1365,10 +701,7 @@ class TestPhase3StrictRejectionHandling:
         report = self._run_phase3(main_mod, aidp, dbx, graph)
         assert aidp.creates == 0
         job = report.jobs[0]
-        # This loop's message spells out that the rejection is about CREATING
-        # the missing AIDP counterpart, not about reusing an existing cluster.
-        assert "REJECTED (strict: creating the missing AIDP counterpart" \
-            in job.cluster_status
+        assert "FAILED (shape capacity" in job.cluster_status
         assert job.status == "FAILED"
         assert job.failure_reason == "no_cluster_available"
 
@@ -1381,7 +714,7 @@ class TestStartupGateScope:
     def _args(**kw):
         import types
         base = dict(notebook_only=False, cluster_key=None,
-                    shape_limits_path=None, require_verified_limits=False,
+                    shape_limits_path=None,
                     lake_ocid="ocid1.datalake.oc1.ap-mumbai-1.x",
                     workspace_id="w")
         base.update(kw)
@@ -1410,15 +743,6 @@ class TestStartupGateScope:
         self._with_broken_table(tmp_path, monkeypatch)
         assert main_mod._limits_startup_gate(
             self._args(cluster_key="existing-key")) is None
-
-    def test_missing_table_strict_fails(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        main_mod, _ = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        rc = main_mod._limits_startup_gate(
-            self._args(require_verified_limits=True))
-        assert rc == main_mod.ExitCode.BAD_ARGS
 
     def test_missing_table_lazy_continues(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
@@ -1518,148 +842,6 @@ class TestSelfHealPersistence:
         raw = json.loads(table.read_text())
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
         assert raw["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
-
-
-# ---------------------------------------------------------------------------
-# Async DELETE (202) must be confirmed, not assumed
-# ---------------------------------------------------------------------------
-
-class TestAsyncDeleteConfirmation:
-    SESSION = {"base": "https://x", "lake": "l", "ws": "w", "signer": None}
-
-    def test_202_then_deleting_then_404_is_confirmed(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(202))
-        gets = [
-            _FakeResponse(200, json_body={"state": "DELETING"}),
-            _FakeResponse(404),
-        ]
-        monkeypatch.setattr(dsl.requests, "get", lambda url, **kw: gets.pop(0))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl._delete_cluster_with_retry(self.SESSION, "k1") is True
-
-    def test_202_never_confirmed_returns_false(self, monkeypatch):
-        # Async acceptance whose deletion never completes must NOT be
-        # reported as cleaned — the cluster remains billable.
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl, "DELETE_RETRY_BUDGET_SEC", 0)
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(202))
-        monkeypatch.setattr(dsl.requests, "get",
-                            lambda url, **kw: _FakeResponse(
-                                200, json_body={"state": "DELETING"}))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl._delete_cluster_with_retry(self.SESSION, "k1") is False
-
-    def test_202_confirmed_by_terminal_state(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "delete",
-                            lambda url, **kw: _FakeResponse(202))
-        monkeypatch.setattr(dsl.requests, "get",
-                            lambda url, **kw: _FakeResponse(
-                                200, json_body={"state": "DELETED"}))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        assert dsl._delete_cluster_with_retry(self.SESSION, "k1") is True
-
-
-# ---------------------------------------------------------------------------
-# Discovery: partial runs must not erase verified limits
-# ---------------------------------------------------------------------------
-
-class TestDiscoveryPartialRuns:
-    def test_merge_preserves_unverified_ocpu_lists(self):
-        dsl = _import_discover_module()
-        limits = {"amd.generic": {
-            "ocpus_valid": [1, 2],
-            "memory_by_ocpu": {"1": [16, 32], "2": [16, 32, 64]},  # verified
-        }}
-        # A partial run that only re-verified OCPU 1 (OCPU 2 probe failed)
-        dsl.merge_shape_entry(limits, "amd.generic", {
-            "ocpus_valid": [1, 2], "memory_by_ocpu": {"1": [16, 32, 48]}})
-        assert limits["amd.generic"]["memory_by_ocpu"]["1"] == [16, 32, 48]  # updated
-        assert limits["amd.generic"]["memory_by_ocpu"]["2"] == [16, 32, 64]  # KEPT
-
-    def test_merge_adds_new_shape(self):
-        dsl = _import_discover_module()
-        limits = {}
-        dsl.merge_shape_entry(limits, "arm.generic", {
-            "ocpus_valid": [2], "memory_by_ocpu": {"2": [16]}})
-        assert limits["arm.generic"]["memory_by_ocpu"]["2"] == [16]
-
-    def test_discover_shape_reports_failed_probes(self, monkeypatch):
-        dsl = _import_discover_module()
-
-        def fake_probe(session_args, shape, ocpus, memory_gb):
-            if ocpus == dsl.INVALID_OCPUS:
-                return 400, "Invalid driverShapeConfig.ocpus.  Valid values are: [1, 2]."
-            if ocpus == 1:
-                return 400, "Invalid driverShapeConfig.memoryInGBs.  Valid values are: [16, 32]."
-            return 429, "TooManyRequests"  # OCPU-2 probe throttled past retries
-        monkeypatch.setattr(dsl, "probe", fake_probe)
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-
-        entry, failed = dsl.discover_shape(
-            {"base": "x", "lake": "l", "ws": "w", "signer": None}, "amd.generic")
-        assert entry["memory_by_ocpu"] == {"1": [16, 32]}
-        assert failed == [2]  # explicitly flagged, not silently skipped
-
-    def test_exhausted_connection_is_a_failure_not_an_accept(self, monkeypatch):
-        # probe() returns (0, "connection error: ...") when every retry
-        # failed. Status 0 must NOT be classified as an accepted create —
-        # the old `status < 300` check sent it into cluster-cleanup, which
-        # then falsely aborted claiming a probe cluster may exist.
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl, "probe",
-                            lambda *a: (0, "connection error: total outage"))
-        monkeypatch.setattr(
-            dsl, "cleanup_probe_cluster",
-            lambda *a: pytest.fail("cleanup must not run for status 0"))
-        entry, failed = dsl.discover_shape(
-            {"base": "x", "lake": "l", "ws": "w", "signer": None}, "amd.generic")
-        assert entry == {}
-        assert failed == ["ocpus-list"]  # unverified, no abort, no cleanup
-
-    def test_exhausted_connection_on_memory_probe_flags_that_ocpu(self, monkeypatch):
-        dsl = _import_discover_module()
-        def fake_probe(session_args, shape, ocpus, memory_gb):
-            if ocpus == dsl.INVALID_OCPUS:
-                return 400, "Invalid driverShapeConfig.ocpus.  Valid values are: [1, 2]."
-            if ocpus == 1:
-                return 400, "Invalid driverShapeConfig.memoryInGBs.  Valid values are: [16, 32]."
-            return 0, "connection error: total outage"
-        monkeypatch.setattr(dsl, "probe", fake_probe)
-        monkeypatch.setattr(
-            dsl, "cleanup_probe_cluster",
-            lambda *a: pytest.fail("cleanup must not run for status 0"))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        entry, failed = dsl.discover_shape(
-            {"base": "x", "lake": "l", "ws": "w", "signer": None}, "amd.generic")
-        assert entry["memory_by_ocpu"] == {"1": [16, 32]}
-        assert failed == [2]
-
-    def test_probe_retries_transient_statuses(self, monkeypatch):
-        dsl = _import_discover_module()
-        responses = [_FakeResponse(429, "throttled"),
-                     _FakeResponse(503, "hiccup"),
-                     _FakeResponse(400, "Valid values are: [16, 32].")]
-        calls = []
-        monkeypatch.setattr(dsl.requests, "post",
-                            lambda url, **kw: calls.append(url) or responses.pop(0))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        status, text = dsl.probe(
-            {"base": "x", "lake": "l", "ws": "w", "signer": None}, "amd.generic", 2, 17)
-        assert status == 400 and "Valid values" in text
-        assert len(calls) == 3
-
-    def test_probe_returns_last_error_when_retries_exhausted(self, monkeypatch):
-        dsl = _import_discover_module()
-        monkeypatch.setattr(dsl.requests, "post",
-                            lambda url, **kw: _FakeResponse(429, "still throttled"))
-        monkeypatch.setattr(dsl.time, "sleep", lambda s: None)
-        status, text = dsl.probe(
-            {"base": "x", "lake": "l", "ws": "w", "signer": None}, "amd.generic", 2, 17)
-        assert status == 429 and "throttled" in text
 
 
 # ---------------------------------------------------------------------------

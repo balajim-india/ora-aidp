@@ -20,11 +20,11 @@ DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 
 # Legacy 3-letter region codes -> canonical OCI region names. MUST stay in
 # sync with scripts/aidp_executor.py::REGION_MAP: both maps feed
-# region_from_ocid-style helpers whose result keys the region-scoped
-# shape-limits store (aidp_shape_limits.<region>.json) — if they disagree,
-# discovery labels a file with one name and the exporter resolves another,
-# producing guaranteed "missing"/"mismatch" failures. A test asserts they
-# are identical (tests/test_cluster_shape_mapping.py).
+# region_from_ocid-style helpers whose result selects the AIDP API endpoint
+# (https://aidp.<region>.oci.oraclecloud.com) — if they disagree, the
+# exporter and the migrator resolve the same lake OCID to different control
+# planes. A test asserts they are identical
+# (tests/test_cluster_shape_mapping.py).
 REGION_MAP = {
     "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
     "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
@@ -99,10 +99,9 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE, config_path: str | None =
 def region_from_ocid(lake_ocid: str) -> str:
     """OCID format: ocid1.<rt>.<realm>.<region>.<unique>. parts[3] is region.
 
-    Raises ValueError for malformed OCIDs. The region keys the persistent
-    shape-limits store (aidp_shape_limits.<region>.json), so silently
-    defaulting to some region would let a typo'd OCID read — or worse,
-    label — another region's limits data. Fail loud at the source instead.
+    Raises ValueError for malformed OCIDs. The region selects the AIDP API
+    endpoint, so silently defaulting to some region would send a typo'd
+    OCID's requests to the wrong control plane. Fail loud at the source.
     """
     parts = lake_ocid.split(".")
     if len(parts) > 3 and parts[3]:

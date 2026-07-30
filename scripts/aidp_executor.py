@@ -45,9 +45,10 @@ DEFAULT_WORKSPACE_ID = None
 DEFAULT_CLUSTER_ID = None
 DEFAULT_OCI_PROFILE = "DEFAULT"
 
-# MUST stay in sync with dbx_export/auth.py::REGION_MAP — both feed the
-# region-keyed shape-limits store; a drift produces mislabeled/mismatched
-# regional tables. A test asserts they are identical.
+# MUST stay in sync with dbx_export/auth.py::REGION_MAP — both resolve lake
+# OCIDs to the AIDP API endpoint; a drift sends the exporter and the
+# migrator to different control planes for the same lake. A test asserts
+# they are identical.
 REGION_MAP = {
     "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
     "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
@@ -130,9 +131,9 @@ def get_region_from_ocid(lake_ocid: str) -> str:
     parts[3] is already the full region name (e.g. 'ap-mumbai-1'), not a 3-letter code.
 
     Raises ValueError for malformed OCIDs — mirrors
-    dbx_export.auth.region_from_ocid. The region keys the shape-limits store
-    that discover_shape_limits.py WRITES, so a silent default region could
-    label probed limits with the wrong region. Fail loud at the source.
+    dbx_export.auth.region_from_ocid. The region selects the API endpoint,
+    so a silent default region sends requests to the wrong region's
+    control plane. Fail loud at the source.
     """
     parts = lake_ocid.split(".")
     if len(parts) > 3 and parts[3]:

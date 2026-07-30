@@ -639,10 +639,10 @@ def learn_limits_and_renormalize(payload: Dict[str, Any],
     def _mark_partial(current_meta: dict, _limits_after: dict) -> dict:
         # Self-heal learns single facts from create errors — it never proves
         # a full shape sweep. When a learned fact CHANGED the stored table,
-        # the shape is recorded as PARTIAL — even if discovery had marked it
-        # verified: the API just contradicted the stored data, which is
-        # proof the verification is STALE (platform change). Provenance must
-        # reflect reality so strict mode stops trusting it.
+        # the shape is recorded as PARTIAL — even if a probe sweep had marked
+        # it verified: the API just contradicted the stored data, which is
+        # proof the verification is STALE (platform change). Keeps the
+        # table's provenance honest for anyone auditing where values came from.
         if not state["changed"]:
             return {}
         verification = dict(current_meta.get("verification") or {})
