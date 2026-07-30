@@ -146,6 +146,19 @@ class TestConverterClusterLevelClamps:
                            "autotermination_minutes": 0})
         assert "autoTerminationMinutes" not in p
 
+    def test_min_workers_above_max_lowered_and_logged(self):
+        # Only reachable from a corrupt spec (DBX rejects min > max), but the
+        # rewrite must be visible in the mapping log like every other clamp.
+        from dbx_export.cluster_converter import convert_dbx_cluster
+        conv = convert_dbx_cluster(
+            {"node_type_id": "m5.xlarge",
+             "autoscale": {"min_workers": 200, "max_workers": 100}},
+            "t", prefix="ai_tool")
+        assert conv.aidp_payload["workerConfig"]["minWorkerCount"] == 100
+        assert conv.aidp_payload["workerConfig"]["maxWorkerCount"] == 100
+        assert any("minWorkerCount 200 -> 100" in ln
+                   for ln in conv.shape_mapping_log_lines)
+
 
 # ---------------------------------------------------------------------------
 # Databricks node-type conversion — through the REAL exporter path

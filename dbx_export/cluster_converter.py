@@ -852,6 +852,11 @@ def convert_dbx_cluster(
             f"{MAX_WORKER_COUNT} (AIDP maximum)")
         max_workers = MAX_WORKER_COUNT
     if min_workers > max_workers:
+        # Only reachable from a corrupt/hand-edited spec — DBX itself rejects
+        # min > max at creation. Log it like every other normalization.
+        shape_log_lines.append(
+            f"  [shape-normalize] minWorkerCount {min_workers} -> "
+            f"{max_workers} (cannot exceed maxWorkerCount)")
         min_workers = max_workers
 
     # autoTerminationMinutes semantics differ between platforms:
