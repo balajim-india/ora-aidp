@@ -1436,7 +1436,10 @@ class TestPhase3StrictRejectionHandling:
         report = self._run_phase3(main_mod, aidp, dbx, graph)
         assert aidp.creates == 0
         job = report.jobs[0]
-        assert "REJECTED (strict: unverified shape limits)" in job.cluster_status
+        # This loop's message spells out that the rejection is about CREATING
+        # the missing AIDP counterpart, not about reusing an existing cluster.
+        assert "REJECTED (strict: creating the missing AIDP counterpart" \
+            in job.cluster_status
         assert job.status == "FAILED"
         assert job.failure_reason == "no_cluster_available"
 

@@ -1549,10 +1549,20 @@ def phase3_create_clusters_and_workflows(
                         report.errors.append(f"library-install: {aidp_key}: {e}")
             except StrictLimitsRejected:
                 # _strict_reject_shapes already printed the details and
-                # recorded the report error at the chokepoint.
+                # recorded the report error at the chokepoint. Spell out WHY
+                # a "reuse" reference was gated: the referenced DBX cluster
+                # has no AIDP counterpart, so satisfying it means CREATING
+                # one — and strict mode gates every create. True reuse
+                # (cluster already on AIDP, or --cluster-key) never gets here.
+                tprint(f"    [strict-limits] existing_cluster_id {existing_id}: "
+                       f"no AIDP cluster named {target_cluster_name!r} exists, "
+                       f"and creating one requires verified shape limits — "
+                       f"pre-create it on AIDP (it will be REUSED) or run "
+                       f"without --require-verified-limits")
                 cluster_status_msgs.append(
                     f"existing_cluster_id {existing_id} → REJECTED "
-                    f"(strict: unverified shape limits)")
+                    f"(strict: creating the missing AIDP counterpart needs "
+                    f"verified shape limits)")
                 continue
             except ShapeCapacityError as e:
                 # Self-heal parsed API-stated limits that prove the request
