@@ -258,12 +258,16 @@ class ShapeMappingError(ValueError):
 
 
 class ShapeCapacityError(ShapeMappingError):
-    """The request exceeds the shape's maximum valid OCPU or memory value.
+    """The requested capacity cannot be satisfied as specified: per-node
+    OCPU/memory above the shape maximum, a guaranteed/fixed worker count
+    above AIDP's cluster maximum, or an invalid min>max worker range.
 
-    AIDP cannot satisfy the request, and snapping DOWN would silently
-    under-provision the workload — deferring the failure to a runtime OOM
-    that is far harder to trace back here. Above-maximum requests therefore
-    fail loudly at conversion time; the operator resizes deliberately."""
+    AIDP cannot satisfy the request, and delivering LESS would silently
+    under-provision the workload — deferring the failure to runtime, where
+    it is far harder to trace back here. Unsatisfiable requests therefore
+    fail loudly at conversion time; the operator resizes deliberately.
+    (Autoscale CEILINGS are the exception — an allowance, not a provision —
+    and are clamped with a log line instead; see convert_dbx_cluster.)"""
 
 
 def _meta_of(raw: dict) -> dict:

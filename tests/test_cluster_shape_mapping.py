@@ -127,10 +127,27 @@ class TestConverterClusterLevelClamps:
         from dbx_export.cluster_converter import convert_dbx_cluster
         return convert_dbx_cluster(spec, "t", prefix="ai_tool").aidp_payload
 
-    def test_max_workers_clamped_to_2000(self):
+    def test_autoscale_ceiling_above_2000_clamped(self):
+        # An autoscale MAX is an allowance, not a provision — capping it only
+        # bounds elasticity (job degrades to slower, never breaks) -> clamp.
         p = self._convert({"node_type_id": "m5.xlarge",
                            "autoscale": {"min_workers": 2, "max_workers": 99999}})
         assert p["workerConfig"]["maxWorkerCount"] == 2000
+        assert p["workerConfig"]["minWorkerCount"] == 2
+
+    def test_fixed_size_above_2000_raises(self):
+        # A fixed num_workers is a steady-state REQUEST — 2000 instead of
+        # 3000 is a real capacity cut, so fail loudly instead of shrinking.
+        with pytest.raises(ShapeCapacityError, match="fixed-size"):
+            self._convert({"node_type_id": "m5.xlarge", "num_workers": 3000})
+
+    def test_min_workers_above_2000_raises(self):
+        # The autoscale MIN is a guaranteed floor (a provision): a valid DBX
+        # range like [2500, 5000] cannot be satisfied under AIDP's 2000 cap.
+        with pytest.raises(ShapeCapacityError, match="guaranteed floor"):
+            self._convert({"node_type_id": "m5.xlarge",
+                           "autoscale": {"min_workers": 2500,
+                                         "max_workers": 5000}})
 
     def test_auto_termination_clamped_into_live_window(self):
         p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1,
@@ -145,18 +162,13 @@ class TestConverterClusterLevelClamps:
                            "autotermination_minutes": 0})
         assert "autoTerminationMinutes" not in p
 
-    def test_min_workers_above_max_lowered_and_logged(self):
-        # Only reachable from a corrupt spec (DBX rejects min > max), but the
-        # rewrite must be visible in the mapping log like every other clamp.
-        from dbx_export.cluster_converter import convert_dbx_cluster
-        conv = convert_dbx_cluster(
-            {"node_type_id": "m5.xlarge",
-             "autoscale": {"min_workers": 200, "max_workers": 100}},
-            "t", prefix="ai_tool")
-        assert conv.aidp_payload["workerConfig"]["minWorkerCount"] == 100
-        assert conv.aidp_payload["workerConfig"]["maxWorkerCount"] == 100
-        assert any("minWorkerCount 200 -> 100" in ln
-                   for ln in conv.shape_mapping_log_lines)
+    def test_min_workers_above_max_raises_as_invalid_input(self):
+        # Only reachable from a corrupt spec (DBX rejects min > max at
+        # creation) — treat it as invalid input, never rewrite it downward.
+        with pytest.raises(ShapeCapacityError, match="invalid autoscale range"):
+            self._convert({"node_type_id": "m5.xlarge",
+                           "autoscale": {"min_workers": 200,
+                                         "max_workers": 100}})
 
 
 # ---------------------------------------------------------------------------

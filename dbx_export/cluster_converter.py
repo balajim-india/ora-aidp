@@ -812,22 +812,43 @@ def convert_dbx_cluster(
         spark_conf[_k] = _rec_v
     # ─── END: recommended-spark-config merge + auto-heal ──────────────────
 
-    # Clamp worker counts into AIDP's live-verified bounds (min >= 1 is
-    # already guaranteed above; max <= 2000 per the API's own 400 message).
+    # Worker counts vs AIDP's live-verified bound (maxWorkerCount <= 2000,
+    # per the API's own 400 message). Same test as per-node OCPU/memory —
+    # "can delivering less silently break the workload?" — but the answer
+    # differs by field:
+    #   - minWorkerCount is a GUARANTEE (a provision): a floor above 2000
+    #     cannot be satisfied -> fail, never quietly run smaller.
+    #   - a FIXED size (DBX num_workers, no autoscale) is a steady-state
+    #     request: >2000 cannot be satisfied -> fail.
+    #   - an AUTOSCALE CEILING is an allowance, not a provision: capping it
+    #     at 2000 changes nothing until the job tries to scale past it, and
+    #     then it only degrades throughput (per-task memory is untouched)
+    #     -> clamp and log.
+    #   - min > max as given is invalid input (DBX itself rejects it at
+    #     creation; only corrupt/hand-edited specs) -> fail.
     min_workers = int(min_workers)
     max_workers = int(max_workers)
+    if min_workers > MAX_WORKER_COUNT:
+        raise ShapeCapacityError(
+            f"minWorkerCount {min_workers} exceeds AIDP's maximum of "
+            f"{MAX_WORKER_COUNT} workers — the spec's guaranteed floor "
+            f"cannot be satisfied; lower min_workers or split the workload")
     if max_workers > MAX_WORKER_COUNT:
+        if not autoscale:
+            raise ShapeCapacityError(
+                f"num_workers {max_workers} exceeds AIDP's maximum of "
+                f"{MAX_WORKER_COUNT} workers — a fixed-size cluster this "
+                f"large cannot be satisfied; reduce it or use autoscale")
         shape_log_lines.append(
-            f"  [shape-normalize] maxWorkerCount {max_workers} -> "
-            f"{MAX_WORKER_COUNT} (AIDP maximum)")
+            f"  [shape-normalize] autoscale maxWorkerCount {max_workers} -> "
+            f"{MAX_WORKER_COUNT} (AIDP maximum; ceiling is an allowance, "
+            f"not a provision)")
         max_workers = MAX_WORKER_COUNT
     if min_workers > max_workers:
-        # Only reachable from a corrupt/hand-edited spec — DBX itself rejects
-        # min > max at creation. Log it like every other normalization.
-        shape_log_lines.append(
-            f"  [shape-normalize] minWorkerCount {min_workers} -> "
-            f"{max_workers} (cannot exceed maxWorkerCount)")
-        min_workers = max_workers
+        raise ShapeCapacityError(
+            f"min_workers {min_workers} > max_workers {max_workers} is an "
+            f"invalid autoscale range (DBX itself rejects it) — fix the "
+            f"cluster spec")
 
     # autoTerminationMinutes semantics differ between platforms:
     #   DBX 0            = "never terminate"  -> AIDP always-on = OMIT the key
