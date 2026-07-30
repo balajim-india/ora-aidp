@@ -140,8 +140,8 @@ def check_limits_table(config_path: Optional[Path] = None) -> dict:
     """Validate the resolved limits table BEFORE any conversion work.
     Returns {"path", "status"} with status one of:
       "usable"  — table present with shape entries
-      "missing" — file absent or has no shape entries (lazy self-heal or
-                  explicit discovery needed)
+      "missing" — file absent or has no shape entries (lazy self-heal can
+                  populate it from create-API validation errors)
       "broken"  — unreadable JSON (never overwritten; operator must fix)
     """
     path = _limits_path(config_path)
@@ -164,8 +164,9 @@ def load_shape_limits(config_path: Optional[Path] = None,
     Returns ``{shape_name: limits_dict}``; metadata keys (``_meta`` etc.) are
     filtered out. ``required=True`` (default): a missing file raises
     ShapeMappingError telling the operator how to regenerate it;
-    ``required=False``: a missing file returns ``{}`` (used by the discovery
-    script when building the file from scratch). A corrupt file ALWAYS raises.
+    ``required=False``: a missing file returns ``{}`` (used by startup checks,
+    conversion pass-through, and lazy self-healing). A corrupt file ALWAYS
+    raises.
     """
     raw = _read_limits_file(_limits_path(config_path), required)
     return {shape: vals for shape, vals in raw.items()
@@ -184,14 +185,14 @@ def update_shape_limits(updater: Callable[[dict], None],
     updated table. A corrupt file raises — it is never clobbered.
 
     ``replace=True`` discards the existing table AND metadata and starts
-    from empty (the updater sees {}). Used by a full re-discovery rewrite.
+    from empty (the updater sees {}). This is reserved for callers that
+    intentionally rebuild the complete table.
 
     ``meta_updates`` merges keys into the ``_meta`` block within the same
-    transaction — used by the discovery CLI to keep the verification
-    metadata truthful for the file it actually wrote. It may be a plain
-    dict, or a callable ``(current_meta, limits_after_update) -> dict`` for
-    updates that must be computed against the file's CURRENT state under
-    the lock (e.g. merging per-shape verification dates race-free).
+    transaction — lazy self-healing uses it to mark a contradicted or newly
+    learned shape as partially verified. It may be a plain dict, or a callable
+    ``(current_meta, limits_after_update) -> dict`` for updates that must be
+    computed against the file's CURRENT state under the lock.
     """
     path = _limits_path(config_path)
     with _InterprocessFileLock(str(path)):

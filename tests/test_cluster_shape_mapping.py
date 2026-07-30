@@ -186,6 +186,22 @@ def _convert_worker(node_type_id):
 
 
 class TestDatabricksConversion:
+    def test_shape_override_keeps_source_arch_truthful(self):
+        # c6i.24xlarge IS Intel silicon; only the TARGET shape is overridden
+        # to amd.generic (48 OCPUs exceed intel.generic's 32-OCPU ceiling).
+        # The resolution must record both facts separately so the mapping
+        # log never claims the DBX machine was AMD.
+        from dbx_export.node_type_catalog import resolve_shape
+        res = resolve_shape("c6i.24xlarge")
+        assert res.dbx_arch == "Intel"            # source fact
+        assert res.aidp_shape == "amd.generic"    # target decision
+        assert res.ocpus == 48                    # ceil(96 vCPU / 2)
+        assert "overridden" in res.note
+        # And through the real converter: snaps onto a valid AMD combo.
+        shape, cfg = _convert_worker("c6i.24xlarge")
+        assert shape == "amd.generic"
+        assert (cfg["ocpus"], cfg["memoryInGBs"]) == (64, 256)
+
     def test_i3_xlarge_maps_to_valid_shape(self):
         # i3.xlarge = Intel 4 vCPU / 30.5 GB -> 2 OCPU, memory snapped to 32.
         shape, cfg = _convert_worker("i3.xlarge")
@@ -544,7 +560,7 @@ class TestRegionDerivation:
                                                ("oci", "websocket"))
         assert exporter_map == aidp_executor.REGION_MAP
 
-    def test_discovery_and_exporter_derive_same_region(self):
+    def test_migrator_and_exporter_derive_same_region(self):
         from dbx_export.auth import region_from_ocid
         aidp_executor = _import_with_sdk_stubs("aidp_executor",
                                                ("oci", "websocket"))
@@ -610,7 +626,7 @@ class TestCheckLimitsTable:
 
     def test_empty_file_counts_as_missing(self, tmp_path, monkeypatch):
         # Present but without shape entries: same operator action as absent
-        # (lazy learning or discovery), so same status.
+        # (lazy learning), so same status.
         csm, _ = self._write(tmp_path, monkeypatch, json.dumps(
             {"_meta": {"verified_in_regions": ["us-ashburn-1"]}}))
         assert csm.check_limits_table()["status"] == "missing"
