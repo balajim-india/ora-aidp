@@ -25,12 +25,13 @@ have accepted it. Three layers prevent duplicate/leaked probe clusters:
   3. every run starts by sweeping leftovers from previously crashed runs
      (prefix match on the probe name).
 
-Output: the REGION-KEYED limits store consumed by cluster_shape_mapping.py.
-Selection precedence: explicit --output > $AIDP_SHAPE_LIMITS_PATH >
-config/aidp_shape_limits.<region>.json (region derived from --lake-ocid).
-Regions never share a table. Merging is per-OCPU-key: a run that could not
-(re)verify some OCPU counts keeps their previously verified lists instead of
-erasing them.
+Output: the GLOBAL limits table consumed by cluster_shape_mapping.py
+(limits were live-probed identical across four regions on 2026-07-30 — they
+are service constants, not regional data). Selection precedence: explicit
+--output > $AIDP_SHAPE_LIMITS_PATH > config/aidp_shape_limits.json. The
+probed region is appended to _meta.verified_in_regions as an audit trail.
+Merging is per-OCPU-key: a run that could not (re)verify some OCPU counts
+keeps their previously verified lists instead of erasing them.
 
 Exit codes: 0 = everything verified; 1 = nothing discovered;
 2 = PARTIAL (results saved, but some probes failed — listed on stdout).
@@ -64,7 +65,6 @@ from dbx_export.cluster_shape_mapping import (  # noqa: E402
     ShapeMappingError,
     _limits_path,
     parse_limits_from_error,
-    set_active_region,
     update_shape_limits,
 )
 
@@ -439,31 +439,23 @@ def main() -> None:
     ap.add_argument("--output", default=None,
                     help="Limits file to write. Default resolution: "
                          "$AIDP_SHAPE_LIMITS_PATH if set, else the "
-                         "region-keyed config/aidp_shape_limits.<region>.json "
-                         "(region derived from --lake-ocid). Regions never "
-                         "share a table.")
+                         "committed global config/aidp_shape_limits.json.")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print the probe plan without calling the API")
     ap.add_argument("--skip-leftover-sweep", action="store_true",
                     help="UNSAFE: skip the startup check for probe clusters "
                          "left by previous runs (use only after verifying "
                          "the workspace manually)")
-    ap.add_argument("--replace-region", action="store_true",
-                    help="Repurpose the output file for THIS run's region: "
-                         "discards the existing table (which is labeled for "
-                         "a different region) and starts fresh. Without this "
-                         "flag, a region mismatch aborts.")
     args = ap.parse_args()
 
+    # Region is needed only for the API endpoint URL and the
+    # verified_in_regions audit entry — the table itself is global.
     region = get_region_from_ocid(args.lake_ocid)
-    set_active_region(region)
     base = args.aidp_base or (
         f"https://aidp.{region}.oci.oraclecloud.com/20240831"
     )
     # None -> resolved through _limits_path(): explicit --output wins, then
-    # $AIDP_SHAPE_LIMITS_PATH, then the REGION-KEYED default
-    # (aidp_shape_limits.<region>.json; the committed legacy file serves the
-    # region it is labeled for).
+    # $AIDP_SHAPE_LIMITS_PATH, then the committed global table.
     output_path = Path(args.output) if args.output else None
     shapes = [s.strip() for s in args.shapes.split(",") if s.strip()]
 
@@ -521,9 +513,10 @@ def main() -> None:
     shapes_probed_ok = {s for s, _ in discovered if s not in failed_by_shape}
 
     def _meta_updates(current_meta: dict, limits_after: dict) -> dict:
-        out: dict = {"region": region}
-        verification = {} if args.replace_region else dict(
-            current_meta.get("verification") or {})
+        regions = sorted(set(current_meta.get("verified_in_regions") or [])
+                         | {region})
+        out: dict = {"verified_in_regions": regions}
+        verification = dict(current_meta.get("verification") or {})
         for s in shapes_probed_ok:
             verification[s] = {"status": "verified", "date": today}
         for s, failed in failed_by_shape.items():
@@ -538,15 +531,9 @@ def main() -> None:
         return out
 
     try:
-        # The transaction's built-in region invariant (checked under the
-        # lock) refuses to merge into a table labeled for a different region
-        # — --replace-region IS the operator's answer to a mismatch: the
-        # guard is skipped and the table starts fresh instead.
         update_shape_limits(
             _apply, output_path,
-            meta_updates=_meta_updates,
-            region=region,
-            replace=args.replace_region)
+            meta_updates=_meta_updates)
     except ShapeMappingError as exc:
         print(f"\nABORTING without writing: {exc}")
         sys.exit(1)

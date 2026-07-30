@@ -919,87 +919,59 @@ def _is_limits_validation_error(error_text: str) -> bool:
     return is_limits_validation_error(error_text)
 
 
-def _aidp_region(aidp) -> "Optional[str]":
-    """Best-effort region of the AIDP client (from its lake OCID); None when
-    unavailable (e.g. test fakes). Used to keep the shape-limits store
-    region-pure during self-healing."""
-    lake = getattr(getattr(aidp, "config", None), "lake_ocid", None)
-    if not lake:
-        return None
-    try:
-        from .auth import region_from_ocid
-        return region_from_ocid(lake)
-    except Exception:
-        return None
+def _limits_startup_gate(args) -> "Optional[ExitCode]":
+    """Shape-limits table, validated BEFORE any conversion.
 
-
-def _limits_startup_gate(args, run_region) -> "Optional[ExitCode]":
-    """Region-keyed shape-limits store, validated BEFORE any conversion.
-
-    Limits differ per region, so every read/write in this process targets
-    aidp_shape_limits.<region>.json (precedence: --shape-limits-path >
-    $AIDP_SHAPE_LIMITS_PATH > region-keyed default; there is NO fallback to
-    an unscoped table). Discovery is NEVER run automatically — it sends
-    create-API probes and may create/delete clusters, so it requires
-    explicit operator intent.
+    One global table serves every region — live-probed identical across
+    us-ashburn-1 / us-phoenix-1 / ap-mumbai-1 / ap-tokyo-1 on 2026-07-30
+    (precedence: --shape-limits-path > $AIDP_SHAPE_LIMITS_PATH > the
+    committed config/aidp_shape_limits.json). Discovery is NEVER run
+    automatically — it sends create-API probes and may create/delete
+    clusters, so it requires explicit operator intent.
 
     The gate applies ONLY to runs that can create clusters: --notebook-only
     exits before Phase 3, and --cluster-key reuses an existing cluster for
-    every task — neither consumes shape limits, so a mismatched/unlabeled/
-    corrupt table must not block them.
+    every task — neither consumes shape limits, so a broken table must not
+    block them.
 
     Returns an ExitCode to fail the run, or None to continue.
     """
     can_create_clusters = not args.notebook_only and not args.cluster_key
-    if not run_region or not can_create_clusters:
+    if not can_create_clusters:
         return None
     from . import cluster_shape_mapping as _csm
     if args.shape_limits_path:
-        _csm.set_limits_path_override(args.shape_limits_path)
-    _csm.set_active_region(run_region)
-    check = _csm.check_limits_table(run_region)
+        # One authoritative override channel: the flag feeds the same env
+        # var the module already resolves — no module-global state needed.
+        os.environ["AIDP_SHAPE_LIMITS_PATH"] = str(args.shape_limits_path)
+    check = _csm.check_limits_table()
     discovery_cmd = (
         f"python3 scripts/discover_shape_limits.py "
         f"--lake-ocid {args.lake_ocid} --workspace-id {args.workspace_id}")
-    if check["status"] == "mismatch":
-        print(f"ERROR: refusing to use {check['table_region']} limits "
-              f"for {run_region} ({check['path']}). Select a matching "
-              f"table with --shape-limits-path / AIDP_SHAPE_LIMITS_PATH, "
-              f"or build one:\n  {discovery_cmd}", file=sys.stderr)
-        return ExitCode.BAD_ARGS
-    if check["status"] == "unlabeled":
-        print(f"ERROR: shape-limits table {check['path']} has entries "
-              f"but no _meta.region label — explicit adoption required. "
-              f"Either add '\"_meta\": {{\"region\": \"{run_region}\"}}' "
-              f"after verifying its provenance, or rebuild it:\n"
-              f"  {discovery_cmd}", file=sys.stderr)
-        return ExitCode.BAD_ARGS
-    if check["status"] == "corrupt":
+    if check["status"] == "broken":
         print(f"ERROR: shape-limits table {check['path']} is corrupt — "
               f"refusing to run (and it will never be overwritten). "
               f"Fix or delete it, then optionally rebuild:\n"
               f"  {discovery_cmd}", file=sys.stderr)
         return ExitCode.BAD_ARGS
-    if check["status"] in ("missing", "empty"):
+    if check["status"] == "missing":
         if args.require_verified_limits:
-            print(f"ERROR: no verified shape-limits table exists for "
-                  f"{run_region} ({check['path']}) and "
-                  f"--require-verified-limits is set. Build one:\n"
-                  f"  {discovery_cmd}", file=sys.stderr)
+            print(f"ERROR: no shape-limits table exists "
+                  f"({check['path']}) and --require-verified-limits is "
+                  f"set. Build one:\n  {discovery_cmd}", file=sys.stderr)
             return ExitCode.BAD_ARGS
-        print(f"WARNING: no verified shape-limits table exists for "
-              f"{run_region} ({check['path']}). Continuing with lazy "
-              f"API-error learning — cluster specs pass through "
-              f"unvalidated and learned limits build the regional table "
-              f"incrementally (marked partial). To pre-discover all "
-              f"limits, run:\n  {discovery_cmd}")
+        print(f"WARNING: no shape-limits table exists ({check['path']}). "
+              f"Continuing with lazy API-error learning — cluster specs "
+              f"pass through unvalidated and learned limits build the "
+              f"table incrementally (marked partial). To pre-discover "
+              f"all limits, run:\n  {discovery_cmd}")
     return None
 
 
 class StrictLimitsRejected(Exception):
     """Strict mode (--require-verified-limits) refused a cluster create:
     at least one shape the payload would use is not marked
-    verification[shape].status == 'verified' in the regional limits table.
+    verification[shape].status == 'verified' in the limits table.
 
     Deliberately NOT an AidpApiError subclass (so API-error handling can
     never swallow a policy rejection) and not a ShapeMappingError (it never
@@ -1014,19 +986,19 @@ class StrictLimitsRejected(Exception):
             f"cluster {cluster_name!r} rejected — unverified shape(s): {detail}")
 
 
-def _strict_reject_shapes(shapes, aidp, tprint_fn, report, cluster_name: str):
+def _strict_reject_shapes(shapes, tprint_fn, report, cluster_name: str):
     """Strict mode (--require-verified-limits) core: every shape a create
     would use must have _meta.verification[shape].status == "verified" in
-    the regional limits table. A present/labeled table says nothing about
-    THESE shapes — a lazily-built partial table, or a GPU shape with no
-    probe data, must be rejected BEFORE the create. Returns the
-    {shape: status} dict of offenders (empty = OK), recording rejections."""
+    the limits table. A present table says nothing about THESE shapes — a
+    lazily-built partial table, or a GPU shape with no probe data, must be
+    rejected BEFORE the create. Returns the {shape: status} dict of
+    offenders (empty = OK), recording rejections."""
     from .cluster_shape_mapping import unverified_shapes
-    offenders = unverified_shapes(shapes, region=_aidp_region(aidp))
+    offenders = unverified_shapes(shapes)
     if offenders:
         detail = ", ".join(f"{s} ({st})" for s, st in sorted(offenders.items()))
         tprint_fn(f"    [strict-limits][ERROR] refusing to create cluster "
-                  f"{cluster_name!r}: shape(s) not verified in the regional "
+                  f"{cluster_name!r}: shape(s) not verified in the "
                   f"limits table: {detail}. Verify them first:\n"
                   f"      python3 scripts/discover_shape_limits.py "
                   f"--lake-ocid <LAKE_OCID> --workspace-id <WORKSPACE_ID> "
@@ -1049,8 +1021,8 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
                              require_verified_limits: bool = False):
     """aidp.create_cluster with bounded shape-limits self-healing.
 
-    OCPU/memory are pre-snapped onto the region-keyed limits store
-    (aidp_shape_limits.<region>.json) by the converter, but that table can
+    OCPU/memory are pre-snapped onto the limits table
+    (config/aidp_shape_limits.json) by the converter, but that table can
     lag reality (AIDP platform update, or a shape with no probe data yet
     like gpu.a10). Each time the create
     400s with a shape-validation message ("Valid values are: [...]"), learn
@@ -1079,7 +1051,7 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
         if require_verified_limits:
             cluster_name = payload.get("displayName", "")
             offenders = _strict_reject_shapes(
-                _payload_shapes(payload), aidp, tprint_fn, report, cluster_name)
+                _payload_shapes(payload), tprint_fn, report, cluster_name)
             if offenders:
                 raise StrictLimitsRejected(offenders, cluster_name)
         try:
@@ -1088,14 +1060,13 @@ def _create_with_limits_heal(aidp, payload, tprint_fn, report,
             if (not _is_limits_validation_error(str(e))
                     or cycle >= MAX_LIMITS_HEAL_CYCLES):
                 raise
-            learned_lines = learn_limits_and_renormalize(
-                payload, str(e), region=_aidp_region(aidp))
+            learned_lines = learn_limits_and_renormalize(payload, str(e))
             if require_verified_limits:
                 for line in learned_lines:
                     tprint_fn(f"    [shape][WARN]{line}")
                 tprint_fn("    [strict-limits][ERROR] shape validation "
                           "rejected a create although strict mode had "
-                          "approved the shape — the regional limits table "
+                          "approved the shape — the limits table "
                           "was STALE. The learned fact was persisted and "
                           "the shape downgraded to 'partial'; strict mode "
                           "does not retry from single-error knowledge. "
@@ -1851,14 +1822,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--shape-limits-path", default=None,
-        help="Explicit shape-limits table. Default resolution: "
-             "$AIDP_SHAPE_LIMITS_PATH, else the region-keyed "
-             "config/aidp_shape_limits.<region>.json.",
+        help="Explicit shape-limits table (sets $AIDP_SHAPE_LIMITS_PATH). "
+             "Default resolution: $AIDP_SHAPE_LIMITS_PATH, else the "
+             "committed config/aidp_shape_limits.json.",
     )
     p.add_argument(
         "--require-verified-limits", action="store_true",
-        help="Strict mode: fail at startup when no shape-limits table exists "
-             "for the target region; reject each cluster create whose "
+        help="Strict mode: fail at startup when no shape-limits table "
+             "exists; reject each cluster create whose "
              "resolved driver/worker shape is not marked "
              "verification[shape].status=='verified' in that table (a "
              "partial lazily-learned entry does not count); and disable "
@@ -1935,7 +1906,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     aidp = AidpClient(signer=signer, config=aidp_cfg)
 
-    _gate_rc = _limits_startup_gate(args, _aidp_region(aidp))
+    _gate_rc = _limits_startup_gate(args)
     if _gate_rc is not None:
         return _gate_rc
 

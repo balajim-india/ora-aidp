@@ -10,9 +10,12 @@ only a DISCRETE list of memory values (e.g. amd.generic 4 OCPU -> exactly
 32, 64 or 128 GB — so 4/16 fails AND 4/48 would fail too). A Databricks spec
 copied verbatim therefore often fails cluster creation with a 400.
 
-The rules below were LIVE-VERIFIED on 2026-07-29 against a real AIDP instance
-(us-ashburn-1) by probing the create-cluster API with invalid bodies and
-recording the exact validation errors, e.g.:
+The rules below were LIVE-VERIFIED by probing the create-cluster API with
+invalid bodies and recording the exact validation errors — first on
+2026-07-29 (us-ashburn-1), then on 2026-07-30 across FOUR regions
+(us-ashburn-1, us-phoenix-1, ap-mumbai-1, ap-tokyo-1): all four returned
+IDENTICAL matrices, so the limits are service constants, not regional data,
+and ONE global table serves every region. Example messages:
 
     Invalid driverShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].
     Invalid driverShapeConfig.ocpus.  Valid values are: [1, 2, 4, 8, 16, 32, 64].
@@ -24,19 +27,17 @@ recording the exact validation errors, e.g.:
     Unsupported Spark version: ... Supported versions are: 2.4.4, 3.0.2,
     3.0.2_runtime_v2, 3.2.1, 3.5.0
 
-To re-derive the table for another region/instance (or after an AIDP platform
-update), run scripts/discover_shape_limits.py — it repeats the same probes and
-rewrites that region's aidp_shape_limits.<region>.json.
+To re-verify the table (e.g. after an AIDP platform update), run
+scripts/discover_shape_limits.py — it repeats the same probes and updates
+the table + its verification metadata.
 
 This module owns the mapping and the fix:
 
-1. ``config/aidp_shape_limits.<region>.json`` — the SINGLE source of truth
-   for the per-shape valid OCPU counts and, per OCPU count, the valid memory
-   list — one file per region (the committed table is
-   aidp_shape_limits.us-ashburn-1.json). Loaded by ``load_shape_limits()``;
-   selection precedence: explicit path arg > set_limits_path_override()
-   (CLI --shape-limits-path) > $AIDP_SHAPE_LIMITS_PATH > regional default.
-   Regenerate a region's table with scripts/discover_shape_limits.py.
+1. ``config/aidp_shape_limits.json`` — the SINGLE source of truth for the
+   per-shape valid OCPU counts and, per OCPU count, the valid memory list.
+   Loaded by ``load_shape_limits()``; selection precedence: explicit path
+   arg > $AIDP_SHAPE_LIMITS_PATH > the committed default.
+   ``_meta.verified_in_regions`` records where the values were probed.
 2. ``normalize_shape_config()`` — snaps any requested (ocpus, memory) onto
    the nearest valid combo (never downsizing below the request when a bigger
    valid value exists) and returns an audit trail of every adjustment.
@@ -61,40 +62,12 @@ from pathlib import Path
 from typing import Callable, Optional
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-# Region-less fallback limits file — used ONLY when no region is known
-# (library callers/tests). Region-aware entry points always resolve a
-# REGION-KEYED file. Path resolution at call time (see _limits_path):
+# The global limits table (limits are identical in every probed region —
+# see the module docstring). Path resolution at call time (_limits_path):
 #   1. explicit config_path arg (internal API)
-#   2. set_limits_path_override() — the CLI --shape-limits-path flag
-#   3. $AIDP_SHAPE_LIMITS_PATH
-#   4. region known (set_active_region() or the region= kwarg):
-#      aidp_shape_limits.<region>.json next to this default. There is NO
-#      automatic fallback to the unscoped file — regions never share a table.
-#   5. no region known: this unscoped default.
+#   2. $AIDP_SHAPE_LIMITS_PATH (the --shape-limits-path CLI flag sets this)
+#   3. this committed default
 LIMITS_CONFIG_PATH = PROJECT_DIR / "config" / "aidp_shape_limits.json"
-
-# Process-wide region context, set once at startup by region-aware entry
-# points (the dbx exporter, the discovery CLI) so that every limits read and
-# write in the process resolves to that region's file.
-_ACTIVE_REGION: Optional[str] = None
-
-# Explicit CLI override (--shape-limits-path); outranks env and region.
-_PATH_OVERRIDE: Optional[Path] = None
-
-
-def set_active_region(region: Optional[str]) -> None:
-    """Declare the region this process operates against. All limits-file
-    reads/writes without an explicit path then use the region-keyed store
-    (aidp_shape_limits.<region>.json). Pass None to clear."""
-    global _ACTIVE_REGION
-    _ACTIVE_REGION = region
-
-
-def set_limits_path_override(path) -> None:
-    """Explicit limits-file override (the --shape-limits-path CLI flag).
-    Outranks $AIDP_SHAPE_LIMITS_PATH and region-keyed resolution."""
-    global _PATH_OVERRIDE
-    _PATH_OVERRIDE = Path(path) if path else None
 
 # Interprocess lock for the limits file (parallel exporters/migrations all
 # self-heal into the same store). Shared, always-real lock — no silent no-op
@@ -116,23 +89,14 @@ AUTO_TERMINATION_MAX = 44640  # minutes (31 days)
 GLOBAL_MEMORY_GB_MIN = 16     # schema-level floor, overrides per-OCPU lists
 
 
-def _limits_path(config_path: Optional[Path] = None,
-                 region: Optional[str] = None) -> Path:
-    """Resolve the limits file: arg > set_limits_path_override() >
-    $AIDP_SHAPE_LIMITS_PATH > region-keyed default (region= kwarg or
-    set_active_region()) > unscoped default. When a region is known there is
-    deliberately NO fallback to the unscoped file — regions never share a
-    table. See the LIMITS_CONFIG_PATH comment."""
+def _limits_path(config_path: Optional[Path] = None) -> Path:
+    """Resolve the limits file: arg > $AIDP_SHAPE_LIMITS_PATH > the
+    committed global default. See the LIMITS_CONFIG_PATH comment."""
     if config_path:
         return Path(config_path)
-    if _PATH_OVERRIDE:
-        return Path(_PATH_OVERRIDE)
     env = os.environ.get("AIDP_SHAPE_LIMITS_PATH")
     if env:
         return Path(env)
-    r = region or _ACTIVE_REGION
-    if r:
-        return Path(LIMITS_CONFIG_PATH).with_name(f"aidp_shape_limits.{r}.json")
     return Path(LIMITS_CONFIG_PATH)
 
 
@@ -171,40 +135,27 @@ def _atomic_write_json(path: Path, obj: dict) -> None:
     os.replace(tmp, path)
 
 
-def check_limits_table(region: str, config_path: Optional[Path] = None) -> dict:
-    """Validate the resolved limits table for ``region`` BEFORE any
-    conversion/normalization work. Returns {"path", "status", "table_region"}
-    with status one of:
-      "ok"        — table present, labeled for this region
-      "missing"   — file absent (lazy self-heal or explicit discovery needed)
-      "empty"     — file present but no shape entries
-      "unlabeled" — table has entries but no _meta.region (needs explicit
-                    adoption: re-run discovery into it, or label it manually)
-      "mismatch"  — labeled for a DIFFERENT region (table_region says which)
-      "corrupt"   — unreadable JSON (never overwritten)
+def check_limits_table(config_path: Optional[Path] = None) -> dict:
+    """Validate the resolved limits table BEFORE any conversion work.
+    Returns {"path", "status"} with status one of:
+      "usable"  — table present with shape entries
+      "missing" — file absent or has no shape entries (lazy self-heal or
+                  explicit discovery needed)
+      "broken"  — unreadable JSON (never overwritten; operator must fix)
     """
-    path = _limits_path(config_path, region=region)
+    path = _limits_path(config_path)
     try:
         raw = _read_limits_file(path, required=False)
     except ShapeMappingError:
-        return {"path": path, "status": "corrupt", "table_region": None}
-    if not path.exists():
-        return {"path": path, "status": "missing", "table_region": None}
-    meta = _meta_of(raw)
-    table_region = meta.get("region")
+        return {"path": path, "status": "broken"}
     shapes = {k for k, v in raw.items()
               if not k.startswith("_") and isinstance(v, dict)}
-    if table_region and table_region != region:
-        return {"path": path, "status": "mismatch", "table_region": table_region}
     if not shapes:
-        return {"path": path, "status": "empty", "table_region": table_region}
-    if not table_region:
-        return {"path": path, "status": "unlabeled", "table_region": None}
-    return {"path": path, "status": "ok", "table_region": table_region}
+        return {"path": path, "status": "missing"}
+    return {"path": path, "status": "usable"}
 
 
-def unverified_shapes(shapes, region: Optional[str] = None,
-                      config_path: Optional[Path] = None) -> dict:
+def unverified_shapes(shapes, config_path: Optional[Path] = None) -> dict:
     """Per-shape verification check against the resolved limits table.
 
     Returns ``{shape: status}`` for every requested shape whose
@@ -212,9 +163,9 @@ def unverified_shapes(shapes, region: Optional[str] = None,
     ``"partial"``, ``"unverified"`` (no record), or ``"corrupt-table"``.
     Empty dict means every requested shape is fully verified. This is what
     strict mode (--require-verified-limits) must consult: a table being
-    present/labeled says nothing about whether THESE shapes were probed.
+    present says nothing about whether THESE shapes were probed.
     """
-    path = _limits_path(config_path, region=region)
+    path = _limits_path(config_path)
     try:
         raw = _read_limits_file(path, required=False)
     except ShapeMappingError:
@@ -248,8 +199,7 @@ def load_shape_limits(config_path: Optional[Path] = None,
 def update_shape_limits(updater: Callable[[dict], None],
                         config_path: Optional[Path] = None,
                         meta_updates: Optional[dict] = None,
-                        replace: bool = False,
-                        region: Optional[str] = None) -> dict:
+                        replace: bool = False) -> dict:
     """Interprocess-safe read-modify-write TRANSACTION on the limits file.
 
     Takes the file lock, re-reads the CURRENT table (so values learned by a
@@ -258,36 +208,19 @@ def update_shape_limits(updater: Callable[[dict], None],
     updated table. A corrupt file raises — it is never clobbered.
 
     ``replace=True`` discards the existing table AND metadata and starts
-    from empty (the updater sees {}). Used with an explicit operator
-    override to repurpose a file for a new region.
+    from empty (the updater sees {}). Used by a full re-discovery rewrite.
 
     ``meta_updates`` merges keys into the ``_meta`` block within the same
-    transaction — used by the discovery CLI to keep _meta.region /
-    _meta.verified truthful for the file it actually wrote. It may be a
-    plain dict, or a callable ``(current_meta, limits_after_update) -> dict``
-    for updates that must be computed against the file's CURRENT state under
+    transaction — used by the discovery CLI to keep the verification
+    metadata truthful for the file it actually wrote. It may be a plain
+    dict, or a callable ``(current_meta, limits_after_update) -> dict`` for
+    updates that must be computed against the file's CURRENT state under
     the lock (e.g. merging per-shape verification dates race-free).
-
-    ``region`` (when known) enforces the region invariant UNDER THE LOCK on
-    every update: the target file resolves region-keyed (see _limits_path),
-    a mismatched ``_meta.region`` raises RegionMismatchError, and the written
-    file is stamped with the region so lazily-created regional tables are
-    labeled from their first write.
     """
-    path = _limits_path(config_path, region=region)
+    path = _limits_path(config_path)
     with _InterprocessFileLock(str(path)):
         raw = _read_limits_file(path, required=False)
         current_meta = _meta_of(raw)
-        if region and not replace:
-            existing_region = current_meta.get("region")
-            if existing_region and existing_region != region:
-                raise RegionMismatchError(
-                    f"limits file {path} is labeled region "
-                    f"'{existing_region}' but this update targets '{region}' "
-                    f"— refusing to mix regions. Use a per-region file "
-                    f"(AIDP_SHAPE_LIMITS_PATH / --output / "
-                    f"--shape-limits-path), or start this file fresh for "
-                    f"'{region}' (discovery: --replace-region)")
         if replace:
             meta = {}
             limits: dict = {}
@@ -303,10 +236,6 @@ def update_shape_limits(updater: Callable[[dict], None],
                 meta.setdefault("_meta", {})
                 if isinstance(meta["_meta"], dict):
                     meta["_meta"].update(updates)
-        if region:
-            meta.setdefault("_meta", {})
-            if isinstance(meta["_meta"], dict):
-                meta["_meta"].setdefault("region", region)
         out = dict(meta)
         out.update({k: v for k, v in limits.items() if not k.startswith("_")})
         _atomic_write_json(path, out)
@@ -350,13 +279,6 @@ class NormalizedShape:
 
 class ShapeMappingError(ValueError):
     """Raised when a request cannot be normalized into any valid combo."""
-
-
-class RegionMismatchError(ShapeMappingError):
-    """The limits file is labeled for a DIFFERENT region than the update
-    targets. Callers that can proceed without persisting (e.g. the exporter's
-    in-memory self-heal fallback) catch exactly this type; every other
-    ShapeMappingError (corrupt file, unknown shape, ...) must propagate."""
 
 
 class ShapeCapacityError(ShapeMappingError):
@@ -458,7 +380,7 @@ def normalize_shape_config(
     if not valid_mem:
         raise ShapeMappingError(
             f"Limits table for '{shape}' has no memory list for {oc} OCPU — "
-            f"regenerate the region's aidp_shape_limits.<region>.json with "
+            f"regenerate the limits table with "
             f"discover_shape_limits.py"
         )
     # Enforce the schema-level global floor on top of the per-OCPU list

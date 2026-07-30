@@ -6,6 +6,7 @@ The expected values in these tests mirror the LIVE-VERIFIED limits captured on
 for amd.generic at 4 OCPU). Re-derive with scripts/discover_shape_limits.py.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -24,19 +25,17 @@ from dbx_export.cluster_shape_mapping import (  # noqa: E402
     update_shape_limits,
 )
 
-# The committed, live-verified table (region-keyed store; us-ashburn-1).
+# The committed, live-verified GLOBAL table (identical across all four
+# probed regions — see _meta.verified_in_regions).
 VERIFIED_TABLE = (Path(__file__).resolve().parent.parent
-                  / "config" / "aidp_shape_limits.us-ashburn-1.json")
+                  / "config" / "aidp_shape_limits.json")
 
 
 @pytest.fixture(autouse=True)
 def _limits_test_defaults(monkeypatch):
-    """Deterministic limits-store context per test: no active region, no
-    path override, no env var, and the region-less default pointed at the
-    committed verified table (tests override per-case)."""
+    """Deterministic limits context per test: no env var, and the default
+    pointed at the committed verified table (tests override per-case)."""
     from dbx_export import cluster_shape_mapping as csm
-    monkeypatch.setattr(csm, "_ACTIVE_REGION", None)
-    monkeypatch.setattr(csm, "_PATH_OVERRIDE", None)
     monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", VERIFIED_TABLE)
     monkeypatch.delenv("AIDP_SHAPE_LIMITS_PATH", raising=False)
 
@@ -718,16 +717,16 @@ class TestAmbiguousPostReconciliation:
 
 class TestDiscoveryCliOutputResolution:
     def test_env_var_honored_when_no_output_flag(self, tmp_path, monkeypatch):
-        # Operator follows the documented per-region setup: env var set, no
-        # --output. The write must land in the regional file (with truthful
-        # _meta.region/verified), and the default file must stay untouched.
+        # Env var set, no --output: the write must land in the env-var file
+        # (with truthful verification metadata + the probed region recorded
+        # in verified_in_regions); the default file stays untouched.
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
 
         default_file = tmp_path / "default.json"
-        regional_file = tmp_path / "ap-mumbai-1.json"
+        env_file = tmp_path / "env.json"
         monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", default_file)
-        monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(regional_file))
+        monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(env_file))
 
         monkeypatch.setattr(dsl, "get_oci_signer", lambda p: ({}, None))
         monkeypatch.setattr(dsl, "get_region_from_ocid", lambda o: "ap-mumbai-1")
@@ -745,9 +744,9 @@ class TestDiscoveryCliOutputResolution:
         dsl.main()  # exit 0 path returns normally
 
         assert not default_file.exists()  # default store untouched
-        raw = json.loads(regional_file.read_text())
+        raw = json.loads(env_file.read_text())
         assert raw["amd.generic"]["memory_by_ocpu"]["1"] == [16]
-        assert raw["_meta"]["region"] == "ap-mumbai-1"  # truthful provenance
+        assert raw["_meta"]["verified_in_regions"] == ["ap-mumbai-1"]
         assert raw["_meta"]["verified"]  # stamped in the same transaction
 
     def test_explicit_output_flag_beats_env_var(self, tmp_path, monkeypatch):
@@ -788,7 +787,7 @@ class TestDiscoveryCliOutputResolution:
 
 
 # ---------------------------------------------------------------------------
-# Cross-region protection: never merge into another region's table
+# Discovery merge + verification metadata (global table)
 # ---------------------------------------------------------------------------
 
 def _run_discovery_main(dsl, monkeypatch, argv_extra=(), failed=()):
@@ -808,82 +807,46 @@ def _run_discovery_main(dsl, monkeypatch, argv_extra=(), failed=()):
     dsl.main()
 
 
-class TestCrossRegionProtection:
-    ASHBURN_FILE = {
-        "_meta": {"region": "us-ashburn-1", "verified": "2026-07-29"},
-        "amd.generic": {"ocpus_valid": [1, 2],
-                        "memory_by_ocpu": {"1": [16, 32], "2": [16, 32, 64]}},
-    }
-
+class TestDiscoveryMergeAndVerification:
     @staticmethod
-    def _set_store_dir(csm, monkeypatch, tmp_path):
-        """Point the region-keyed store at tmp: regional files resolve as
-        siblings of this (nonexistent) unscoped default."""
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        return tmp_path / "aidp_shape_limits.ap-mumbai-1.json"
+    def _global_file(csm, monkeypatch, tmp_path):
+        path = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", path)
+        return path
 
-    def test_default_run_targets_regional_file_never_other_regions(
-            self, tmp_path, monkeypatch):
-        # Region-keyed resolution: a Mumbai run writes its OWN regional file
-        # and cannot even see an Ashburn table sitting in the store dir.
+    def test_default_run_writes_the_global_table(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
-        regional = self._set_store_dir(csm, monkeypatch, tmp_path)
-        ashburn = tmp_path / "aidp_shape_limits.us-ashburn-1.json"
-        ashburn.write_text(json.dumps(self.ASHBURN_FILE))
-        before = ashburn.read_text()
+        table = self._global_file(csm, monkeypatch, tmp_path)
         _run_discovery_main(dsl, monkeypatch)
-        assert regional.exists()
-        assert json.loads(regional.read_text())["_meta"]["region"] == "ap-mumbai-1"
-        assert ashburn.read_text() == before  # other region untouched
+        raw = json.loads(table.read_text())
+        assert raw["amd.generic"]["ocpus_valid"] == [1, 2]
+        assert raw["_meta"]["verified_in_regions"] == ["ap-mumbai-1"]
 
-    def test_explicit_output_to_mismatched_file_aborts(self, tmp_path, monkeypatch):
-        # Pointing --output at a differently-labeled table must ABORT
-        # without writing (a mixed-region table must never be produced).
+    def test_run_appends_region_to_audit_trail(self, tmp_path, monkeypatch):
+        # A re-verification from another region ADDS to verified_in_regions
+        # without dropping the regions already recorded.
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
-        self._set_store_dir(csm, monkeypatch, tmp_path)
-        cfg = tmp_path / "ashburn.json"
-        cfg.write_text(json.dumps(self.ASHBURN_FILE))
-        before = cfg.read_text()
-        with pytest.raises(SystemExit) as exc:
-            _run_discovery_main(dsl, monkeypatch,
-                                argv_extra=["--output", str(cfg)], failed=[2])
-        assert exc.value.code == 1
-        assert cfg.read_text() == before  # byte-identical, nothing merged
+        table = self._global_file(csm, monkeypatch, tmp_path)
+        table.write_text(json.dumps({
+            "_meta": {"verified_in_regions": ["us-ashburn-1"]},
+            "amd.generic": {"ocpus_valid": [1, 2],
+                            "memory_by_ocpu": {"1": [16]}},
+        }))
+        _run_discovery_main(dsl, monkeypatch)  # stub region: ap-mumbai-1
+        raw = json.loads(table.read_text())
+        assert raw["_meta"]["verified_in_regions"] == [
+            "ap-mumbai-1", "us-ashburn-1"]
 
-    def test_replace_region_starts_fresh(self, tmp_path, monkeypatch):
-        # Explicit override on a mismatched explicit file: discard the
-        # Ashburn table, start fresh for Mumbai. Partial run -> no
-        # 'verified' claim; per-shape verification records the failure.
+    def test_partial_run_keeps_previous_verified(self, tmp_path, monkeypatch):
+        # A partial re-run merges per-key but must not re-stamp 'verified' —
+        # it marks the shape partial instead.
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
-        self._set_store_dir(csm, monkeypatch, tmp_path)
-        cfg = tmp_path / "ashburn.json"
-        cfg.write_text(json.dumps(self.ASHBURN_FILE))
-        with pytest.raises(SystemExit) as exc:  # partial run still exits 2
-            _run_discovery_main(dsl, monkeypatch,
-                                argv_extra=["--output", str(cfg),
-                                            "--replace-region"], failed=[2])
-        assert exc.value.code == 2
-        raw = json.loads(cfg.read_text())
-        assert raw["_meta"]["region"] == "ap-mumbai-1"
-        assert "verified" not in raw["_meta"]           # partial: no claim
-        assert raw["_meta"]["verification"]["amd.generic"] == {
-            "status": "partial", "date": raw["_meta"]["verification"]["amd.generic"]["date"],
-            "unverified_ocpus": ["2"]}
-        # No Ashburn value survived the replace
-        assert raw["amd.generic"]["memory_by_ocpu"] == {"1": [16]}
-
-    def test_same_region_partial_keeps_previous_verified(self, tmp_path, monkeypatch):
-        # A partial re-run in the SAME region merges per-key but must not
-        # re-stamp 'verified' — it marks the shape partial instead.
-        from dbx_export import cluster_shape_mapping as csm
-        dsl = _import_discover_module()
-        regional = self._set_store_dir(csm, monkeypatch, tmp_path)
-        regional.write_text(json.dumps({
-            "_meta": {"region": "ap-mumbai-1", "verified": "2026-07-01",
+        table = self._global_file(csm, monkeypatch, tmp_path)
+        table.write_text(json.dumps({
+            "_meta": {"verified": "2026-07-01",
                       "verification": {"amd.generic": {"status": "verified",
                                                        "date": "2026-07-01"}}},
             "amd.generic": {"ocpus_valid": [1, 2],
@@ -892,7 +855,7 @@ class TestCrossRegionProtection:
         with pytest.raises(SystemExit) as exc:
             _run_discovery_main(dsl, monkeypatch, failed=[2])
         assert exc.value.code == 2
-        raw = json.loads(regional.read_text())
+        raw = json.loads(table.read_text())
         assert raw["_meta"]["verified"] == "2026-07-01"  # untouched
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
         assert raw["_meta"]["verification"]["amd.generic"]["unverified_ocpus"] == ["2"]
@@ -905,9 +868,9 @@ class TestCrossRegionProtection:
         # the retained arm entries were never probed this run.
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
-        regional = self._set_store_dir(csm, monkeypatch, tmp_path)
-        regional.write_text(json.dumps({
-            "_meta": {"region": "ap-mumbai-1", "verified": "2026-07-01",
+        table = self._global_file(csm, monkeypatch, tmp_path)
+        table.write_text(json.dumps({
+            "_meta": {"verified": "2026-07-01",
                       "verification": {"arm.generic": {"status": "partial",
                                                        "date": "2026-07-01",
                                                        "unverified_ocpus": ["32"]}}},
@@ -915,7 +878,7 @@ class TestCrossRegionProtection:
             "arm.generic": {"ocpus_valid": [2], "memory_by_ocpu": {"2": [16]}},
         }))
         _run_discovery_main(dsl, monkeypatch)  # probes amd only, no failures
-        raw = json.loads(regional.read_text())
+        raw = json.loads(table.read_text())
         assert raw["_meta"]["verified"] == "2026-07-01"   # NOT re-stamped
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "verified"
         assert raw["_meta"]["verification"]["arm.generic"]["status"] == "partial"
@@ -924,10 +887,9 @@ class TestCrossRegionProtection:
     def test_complete_run_stamps_verified(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         dsl = _import_discover_module()
-        regional = self._set_store_dir(csm, monkeypatch, tmp_path)
+        table = self._global_file(csm, monkeypatch, tmp_path)
         _run_discovery_main(dsl, monkeypatch)  # no failures -> returns (exit 0)
-        raw = json.loads(regional.read_text())
-        assert raw["_meta"]["region"] == "ap-mumbai-1"
+        raw = json.loads(table.read_text())
         assert raw["_meta"]["verified"]
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "verified"
 
@@ -982,81 +944,57 @@ class TestRegionDerivation:
 
 
 class TestLimitsPathResolution:
-    def test_precedence_override_env_regional(self, tmp_path, monkeypatch):
+    def test_precedence_arg_env_default(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
                             tmp_path / "aidp_shape_limits.json")
-        csm.set_active_region("ap-mumbai-1")
-        # 3rd: region-keyed default
-        assert csm._limits_path().name == "aidp_shape_limits.ap-mumbai-1.json"
-        # 2nd: env var beats region
+        # 3rd: the committed global default
+        assert csm._limits_path().name == "aidp_shape_limits.json"
+        # 2nd: env var beats the default
         monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(tmp_path / "env.json"))
         assert csm._limits_path().name == "env.json"
-        # 1st: --shape-limits-path override beats env
-        csm.set_limits_path_override(tmp_path / "flag.json")
-        assert csm._limits_path().name == "flag.json"
+        # 1st: explicit arg beats env
+        assert csm._limits_path(tmp_path / "arg.json").name == "arg.json"
 
-    def test_no_unscoped_fallback_when_region_known(self, tmp_path, monkeypatch):
-        # Even when the unscoped file exists and the regional one doesn't,
-        # a region-aware caller must resolve the regional file (created
-        # lazily) — regions never share a table.
-        from dbx_export import cluster_shape_mapping as csm
-        unscoped = tmp_path / "aidp_shape_limits.json"
-        unscoped.write_text(json.dumps({"amd.generic": {"ocpus_valid": [1]}}))
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", unscoped)
-        assert csm._limits_path(
-            region="ap-mumbai-1").name == "aidp_shape_limits.ap-mumbai-1.json"
-
-    def test_committed_table_is_region_keyed(self):
-        # The committed store is the us-ashburn-1 file, labeled as such.
+    def test_committed_table_is_global_with_region_audit(self):
+        # The committed store is ONE global file; provenance is recorded as
+        # the list of regions the identical limits were probed in.
         raw = json.loads(VERIFIED_TABLE.read_text())
-        assert VERIFIED_TABLE.name == "aidp_shape_limits.us-ashburn-1.json"
-        assert raw["_meta"]["region"] == "us-ashburn-1"
+        assert VERIFIED_TABLE.name == "aidp_shape_limits.json"
+        assert set(raw["_meta"]["verified_in_regions"]) == {
+            "us-ashburn-1", "us-phoenix-1", "ap-mumbai-1", "ap-tokyo-1"}
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "verified"
 
 
 class TestCheckLimitsTable:
     def _write(self, tmp_path, monkeypatch, content):
         from dbx_export import cluster_shape_mapping as csm
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        regional = tmp_path / "aidp_shape_limits.ap-mumbai-1.json"
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
         if content is not None:
-            regional.write_text(content)
-        return csm, regional
+            table.write_text(content)
+        return csm, table
 
-    def test_ok(self, tmp_path, monkeypatch):
+    def test_usable(self, tmp_path, monkeypatch):
         csm, _ = self._write(tmp_path, monkeypatch, json.dumps(
-            {"_meta": {"region": "ap-mumbai-1"},
-             "amd.generic": {"ocpus_valid": [1]}}))
-        assert csm.check_limits_table("ap-mumbai-1")["status"] == "ok"
+            {"amd.generic": {"ocpus_valid": [1]}}))
+        assert csm.check_limits_table()["status"] == "usable"
 
     def test_missing(self, tmp_path, monkeypatch):
         csm, _ = self._write(tmp_path, monkeypatch, None)
-        assert csm.check_limits_table("ap-mumbai-1")["status"] == "missing"
+        assert csm.check_limits_table()["status"] == "missing"
 
-    def test_mismatch_reported_before_any_conversion(self, tmp_path, monkeypatch):
+    def test_empty_file_counts_as_missing(self, tmp_path, monkeypatch):
+        # Present but without shape entries: same operator action as absent
+        # (lazy learning or discovery), so same status.
         csm, _ = self._write(tmp_path, monkeypatch, json.dumps(
-            {"_meta": {"region": "us-ashburn-1"},
-             "amd.generic": {"ocpus_valid": [1]}}))
-        check = csm.check_limits_table("ap-mumbai-1")
-        assert check["status"] == "mismatch"
-        assert check["table_region"] == "us-ashburn-1"
+            {"_meta": {"verified_in_regions": ["us-ashburn-1"]}}))
+        assert csm.check_limits_table()["status"] == "missing"
 
-    def test_unlabeled_requires_adoption(self, tmp_path, monkeypatch):
-        csm, _ = self._write(tmp_path, monkeypatch, json.dumps(
-            {"amd.generic": {"ocpus_valid": [1]}}))
-        assert csm.check_limits_table("ap-mumbai-1")["status"] == "unlabeled"
-
-    def test_corrupt_never_overwritten(self, tmp_path, monkeypatch):
-        csm, regional = self._write(tmp_path, monkeypatch, "{not json")
-        assert csm.check_limits_table("ap-mumbai-1")["status"] == "corrupt"
-        assert regional.read_text() == "{not json"
-
-    def test_empty(self, tmp_path, monkeypatch):
-        csm, _ = self._write(tmp_path, monkeypatch, json.dumps(
-            {"_meta": {"region": "ap-mumbai-1"}}))
-        assert csm.check_limits_table("ap-mumbai-1")["status"] == "empty"
+    def test_broken_never_overwritten(self, tmp_path, monkeypatch):
+        csm, table = self._write(tmp_path, monkeypatch, "{not json")
+        assert csm.check_limits_table()["status"] == "broken"
+        assert table.read_text() == "{not json"
 
 
 # ---------------------------------------------------------------------------
@@ -1067,29 +1005,26 @@ class TestUnverifiedShapes:
     def test_verified_shape_passes(self):
         from dbx_export.cluster_shape_mapping import unverified_shapes
         # Committed table (fixture default): amd/arm/intel are verified.
-        assert unverified_shapes({"amd.generic", "intel.generic"},
-                                 region="us-ashburn-1") == {}
+        assert unverified_shapes({"amd.generic", "intel.generic"}) == {}
 
     def test_partial_and_absent_records_are_flagged(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.ap-mumbai-1.json").write_text(json.dumps({
-            "_meta": {"region": "ap-mumbai-1",
-                      "verification": {"amd.generic": {"status": "partial",
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps({
+            "_meta": {"verification": {"amd.generic": {"status": "partial",
                                                        "source": "self-heal"}}},
             "amd.generic": {"memory_by_ocpu": {"4": [32]}},
         }))
-        out = csm.unverified_shapes({"amd.generic", "gpu.a10"},
-                                    region="ap-mumbai-1")
+        out = csm.unverified_shapes({"amd.generic", "gpu.a10"})
         assert out == {"amd.generic": "partial", "gpu.a10": "unverified"}
 
     def test_corrupt_table_flags_everything(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.ap-mumbai-1.json").write_text("{not json")
-        assert csm.unverified_shapes({"amd.generic"}, region="ap-mumbai-1") == {
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text("{not json")
+        assert csm.unverified_shapes({"amd.generic"}) == {
             "amd.generic": "corrupt-table"}
 
 
@@ -1149,11 +1084,10 @@ class TestStrictModeRejectsUnverifiedShapes:
         # mode must reject it even though the table exists and is labeled.
         from dbx_export import cluster_shape_mapping as csm
         main_mod, _ = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.us-ashburn-1.json").write_text(json.dumps({
-            "_meta": {"region": "us-ashburn-1",
-                      "verification": {"intel.generic": {
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps({
+            "_meta": {"verification": {"intel.generic": {
                           "status": "partial", "source": "self-heal"}}},
             "intel.generic": {"memory_by_ocpu": {"2": [16, 32]}},
         }))
@@ -1177,8 +1111,7 @@ class TestStrictModeStaleVerifiedTable:
     STALE_TABLE = {
         # Discovery once verified amd, but the platform has since changed:
         # the table says 2 OCPU allows 16 GB; the API now demands [32, 64].
-        "_meta": {"region": "us-ashburn-1",
-                  "verification": {"amd.generic": {"status": "verified",
+        "_meta": {"verification": {"amd.generic": {"status": "verified",
                                                    "date": "2026-07-01"}}},
         "amd.generic": {"ocpus_valid": [1, 2], "memory_by_ocpu": {"2": [16]}},
     }
@@ -1210,44 +1143,42 @@ class TestStrictModeStaleVerifiedTable:
                                  "workerShapeConfig": dict(cfg)}}
 
     def _setup_table(self, csm, monkeypatch, tmp_path):
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        regional = tmp_path / "aidp_shape_limits.us-ashburn-1.json"
-        regional.write_text(json.dumps(self.STALE_TABLE))
-        return regional
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps(self.STALE_TABLE))
+        return table
 
     def test_strict_aborts_after_one_attempt_and_downgrades(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         main_mod, AidpApiError = _import_main_module()
-        regional = self._setup_table(csm, monkeypatch, tmp_path)
+        table = self._setup_table(csm, monkeypatch, tmp_path)
         fake, report = self._fake(AidpApiError), _Report()
         with pytest.raises(AidpApiError, match="Valid values are"):
             main_mod._create_cluster_with_intel_fallback(
                 fake, self._payload(), lambda *a: None, report,
                 require_verified_limits=True)
         assert len(fake.calls) == 1  # NO retry from single-error knowledge
-        raw = json.loads(regional.read_text())
+        raw = json.loads(table.read_text())
         # The learned fact is persisted AND provenance downgraded to partial
         assert raw["amd.generic"]["memory_by_ocpu"]["2"] == [32, 64]
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
         assert "stale" in raw["_meta"]["verification"]["amd.generic"]["source"]
         assert any("stale table detected" in e for e in report.errors)
         # ...so the NEXT strict run rejects amd up front
-        assert csm.unverified_shapes({"amd.generic"},
-                                     region="us-ashburn-1") == {
+        assert csm.unverified_shapes({"amd.generic"}) == {
             "amd.generic": "partial"}
 
     def test_non_strict_still_heals_the_same_scenario(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         main_mod, AidpApiError = _import_main_module()
-        regional = self._setup_table(csm, monkeypatch, tmp_path)
+        table = self._setup_table(csm, monkeypatch, tmp_path)
         fake = self._fake(AidpApiError)
         result = main_mod._create_cluster_with_intel_fallback(
             fake, self._payload(), lambda *a: None, _Report())
         assert result == {"key": "ok"}
         assert [c["memoryInGBs"] for c in fake.calls] == [16, 32]  # healed
         # Non-strict healing ALSO downgrades stale provenance
-        raw = json.loads(regional.read_text())
+        raw = json.loads(table.read_text())
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
 
 
@@ -1288,11 +1219,10 @@ class TestStrictModeCoversIntelFallback:
         # and re-raise the original Intel rejection — zero AMD creates.
         from dbx_export import cluster_shape_mapping as csm
         main_mod, AidpApiError = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.us-ashburn-1.json").write_text(json.dumps({
-            "_meta": {"region": "us-ashburn-1",
-                      "verification": {
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps({
+            "_meta": {"verification": {
                           "intel.generic": {"status": "verified", "date": "d"},
                           "amd.generic": {"status": "partial", "source": "self-heal"},
                       }},
@@ -1317,11 +1247,10 @@ class TestStrictModeCoversIntelFallback:
     def test_fallback_succeeds_when_both_verified(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         main_mod, AidpApiError = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.us-ashburn-1.json").write_text(json.dumps({
-            "_meta": {"region": "us-ashburn-1",
-                      "verification": {
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps({
+            "_meta": {"verification": {
                           "intel.generic": {"status": "verified", "date": "d"},
                           "amd.generic": {"status": "verified", "date": "d"},
                       }},
@@ -1458,32 +1387,29 @@ class TestStartupGateScope:
         base.update(kw)
         return types.SimpleNamespace(**base)
 
-    def _with_mismatched_table(self, tmp_path, monkeypatch):
+    def _with_broken_table(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        (tmp_path / "aidp_shape_limits.ap-mumbai-1.json").write_text(json.dumps({
-            "_meta": {"region": "us-ashburn-1"},
-            "amd.generic": {"ocpus_valid": [1]},
-        }))
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text("{not json")
 
-    def test_mismatch_fails_cluster_creating_run(self, tmp_path, monkeypatch):
+    def test_broken_table_fails_cluster_creating_run(self, tmp_path, monkeypatch):
         main_mod, _ = _import_main_module()
-        self._with_mismatched_table(tmp_path, monkeypatch)
-        rc = main_mod._limits_startup_gate(self._args(), "ap-mumbai-1")
+        self._with_broken_table(tmp_path, monkeypatch)
+        rc = main_mod._limits_startup_gate(self._args())
         assert rc == main_mod.ExitCode.BAD_ARGS
 
     def test_notebook_only_skips_gate(self, tmp_path, monkeypatch):
         main_mod, _ = _import_main_module()
-        self._with_mismatched_table(tmp_path, monkeypatch)
+        self._with_broken_table(tmp_path, monkeypatch)
         assert main_mod._limits_startup_gate(
-            self._args(notebook_only=True), "ap-mumbai-1") is None
+            self._args(notebook_only=True)) is None
 
     def test_cluster_key_skips_gate(self, tmp_path, monkeypatch):
         main_mod, _ = _import_main_module()
-        self._with_mismatched_table(tmp_path, monkeypatch)
+        self._with_broken_table(tmp_path, monkeypatch)
         assert main_mod._limits_startup_gate(
-            self._args(cluster_key="existing-key"), "ap-mumbai-1") is None
+            self._args(cluster_key="existing-key")) is None
 
     def test_missing_table_strict_fails(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
@@ -1491,7 +1417,7 @@ class TestStartupGateScope:
         monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
                             tmp_path / "aidp_shape_limits.json")
         rc = main_mod._limits_startup_gate(
-            self._args(require_verified_limits=True), "ap-mumbai-1")
+            self._args(require_verified_limits=True))
         assert rc == main_mod.ExitCode.BAD_ARGS
 
     def test_missing_table_lazy_continues(self, tmp_path, monkeypatch):
@@ -1499,17 +1425,28 @@ class TestStartupGateScope:
         main_mod, _ = _import_main_module()
         monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
                             tmp_path / "aidp_shape_limits.json")
-        assert main_mod._limits_startup_gate(self._args(), "ap-mumbai-1") is None
+        assert main_mod._limits_startup_gate(self._args()) is None
+
+    def test_shape_limits_path_flag_feeds_env_var(self, tmp_path, monkeypatch):
+        # The CLI flag is implemented as a setter for AIDP_SHAPE_LIMITS_PATH
+        # (one authoritative override channel, no module globals).
+        main_mod, _ = _import_main_module()
+        flag_file = tmp_path / "flag.json"
+        flag_file.write_text(json.dumps({"amd.generic": {"ocpus_valid": [1]}}))
+        monkeypatch.delenv("AIDP_SHAPE_LIMITS_PATH", raising=False)
+        assert main_mod._limits_startup_gate(
+            self._args(shape_limits_path=str(flag_file))) is None
+        assert os.environ["AIDP_SHAPE_LIMITS_PATH"] == str(flag_file)
+        monkeypatch.delenv("AIDP_SHAPE_LIMITS_PATH", raising=False)
 
 
 # ---------------------------------------------------------------------------
-# Runtime self-heal must not contaminate another region's table
+# Runtime self-heal persists learned facts into the (global) table
 # ---------------------------------------------------------------------------
 
-class TestSelfHealRegionProtection:
-    ASHBURN = {"_meta": {"region": "us-ashburn-1"},
-               "amd.generic": {"ocpus_valid": [1, 2, 4],
-                               "memory_by_ocpu": {"1": [16, 32]}}}
+class TestSelfHealPersistence:
+    TABLE = {"amd.generic": {"ocpus_valid": [1, 2, 4],
+                             "memory_by_ocpu": {"1": [16, 32]}}}
 
     @staticmethod
     def _payload(ocpus=4, mem=16):
@@ -1520,86 +1457,48 @@ class TestSelfHealRegionProtection:
                 "workerConfig": {"workerShape": "amd.generic",
                                  "workerShapeConfig": dict(cfg)}}
 
-    def test_regional_default_never_touches_other_regions_table(
-            self, tmp_path, monkeypatch):
-        # Mumbai run with the region-keyed default: learned values go to the
-        # Mumbai regional file (created lazily, marked partial); an Ashburn
-        # table in the same store dir stays byte-identical.
+    def test_learned_facts_persist_and_mark_partial(self, tmp_path, monkeypatch):
         from dbx_export import cluster_shape_mapping as csm
         from dbx_export.cluster_converter import learn_limits_and_renormalize
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        ashburn = tmp_path / "aidp_shape_limits.us-ashburn-1.json"
-        ashburn.write_text(json.dumps(self.ASHBURN))
-        before = ashburn.read_text()
-
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps(self.TABLE))
         payload = self._payload()
         lines = learn_limits_and_renormalize(
             payload,
-            "Invalid executorShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].",
-            region="ap-mumbai-1")
+            "Invalid executorShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].")
         assert lines
         assert payload["workerConfig"]["workerShapeConfig"]["memoryInGBs"] == 32
-        regional = tmp_path / "aidp_shape_limits.ap-mumbai-1.json"
-        raw = json.loads(regional.read_text())  # lazily created
-        assert raw["_meta"]["region"] == "ap-mumbai-1"
+        raw = json.loads(table.read_text())
+        assert raw["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
         assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
-        assert raw["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
-        assert ashburn.read_text() == before  # other region untouched
 
-    def test_explicit_mismatched_path_heals_in_memory_only(self, tmp_path, monkeypatch):
-        # Belt-and-braces: an EXPLICITLY configured file labeled for another
-        # region — the payload is still fixed, the file never modified.
+    def test_missing_table_created_lazily(self, tmp_path, monkeypatch):
+        # No table at all: the first learned fact creates it (marked partial)
+        # so later clusters in the run benefit.
         from dbx_export import cluster_shape_mapping as csm
         from dbx_export.cluster_converter import learn_limits_and_renormalize
-        cfg = tmp_path / "limits.json"
-        cfg.write_text(json.dumps(self.ASHBURN))
-        monkeypatch.setenv("AIDP_SHAPE_LIMITS_PATH", str(cfg))
-        before = cfg.read_text()
-
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
         payload = self._payload()
         lines = learn_limits_and_renormalize(
             payload,
-            "Invalid executorShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].",
-            region="ap-mumbai-1")
-        assert lines  # payload mutated -> retry justified
-        assert payload["workerConfig"]["workerShapeConfig"]["memoryInGBs"] == 32
-        assert any("IN MEMORY ONLY" in ln for ln in lines)
-        assert cfg.read_text() == before  # table untouched
-
-    def test_matching_region_persists(self, tmp_path, monkeypatch):
-        from dbx_export import cluster_shape_mapping as csm
-        from dbx_export.cluster_converter import learn_limits_and_renormalize
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        regional = tmp_path / "aidp_shape_limits.us-ashburn-1.json"
-        regional.write_text(json.dumps(self.ASHBURN))
-        payload = self._payload()
-        lines = learn_limits_and_renormalize(
-            payload,
-            "Invalid executorShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].",
-            region="us-ashburn-1")
+            "Invalid executorShapeConfig.memoryInGBs.  Valid values are: [32, 64, 128].")
         assert lines
-        raw = json.loads(regional.read_text())
+        raw = json.loads(table.read_text())
         assert raw["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
+        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
 
-    def test_create_wrapper_derives_region_from_client(self, tmp_path, monkeypatch):
-        # End-to-end through the create wrapper: a fake client carrying a
-        # Mumbai lake OCID heals into the MUMBAI regional file; the Ashburn
-        # table in the store dir is never touched.
+    def test_create_wrapper_heals_and_persists(self, tmp_path, monkeypatch):
+        # End-to-end through the create wrapper: the 400 is learned,
+        # persisted, and the corrected payload retried.
         from dbx_export import cluster_shape_mapping as csm
         main_mod, AidpApiError = _import_main_module()
-        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH",
-                            tmp_path / "aidp_shape_limits.json")
-        cfg = tmp_path / "aidp_shape_limits.us-ashburn-1.json"
-        cfg.write_text(json.dumps(self.ASHBURN))
-        before = cfg.read_text()
-
-        class _Cfg:
-            lake_ocid = "ocid1.datalake.oc1.ap-mumbai-1.x"
+        table = tmp_path / "aidp_shape_limits.json"
+        monkeypatch.setattr(csm, "LIMITS_CONFIG_PATH", table)
+        table.write_text(json.dumps(self.TABLE))
 
         class FakeAidp:
-            config = _Cfg()
             def __init__(self):
                 self.calls = []
             def create_cluster(self, p):
@@ -1616,14 +1515,9 @@ class TestSelfHealRegionProtection:
             fake, self._payload(), lambda *a: None, _Report())
         assert result == {"key": "ok"}
         assert len(fake.calls) == 2  # healed once
-        assert cfg.read_text() == before  # Ashburn table never contaminated
-        # Learned limits landed in the Mumbai regional file, marked partial
-        # ("a missing table can be built incrementally from create errors").
-        regional = json.loads(
-            (tmp_path / "aidp_shape_limits.ap-mumbai-1.json").read_text())
-        assert regional["_meta"]["region"] == "ap-mumbai-1"
-        assert regional["_meta"]["verification"]["amd.generic"]["status"] == "partial"
-        assert regional["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
+        raw = json.loads(table.read_text())
+        assert raw["_meta"]["verification"]["amd.generic"]["status"] == "partial"
+        assert raw["amd.generic"]["memory_by_ocpu"]["4"] == [32, 64, 128]
 
 
 # ---------------------------------------------------------------------------

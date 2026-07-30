@@ -23,7 +23,6 @@ from .cluster_shape_mapping import (
     AUTO_TERMINATION_MAX,
     AUTO_TERMINATION_MIN,
     MAX_WORKER_COUNT,
-    RegionMismatchError,
     ShapeCapacityError,
     ShapeMappingError,
     _snap_up,
@@ -553,7 +552,7 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     memory values — the create API rejects anything else with
     "Invalid ...ShapeConfig.memoryInGBs. Valid values are: [...]" (e.g.
     amd.generic 4 OCPU allows exactly [32, 64, 128] GB; live-verified
-    2026-07-29, tables in config/aidp_shape_limits.<region>.json). Without snapping,
+    2026-07-29/30, table in config/aidp_shape_limits.json). Without snapping,
     catalog entries like mg-fleet.xlarge (ARM 4 OCPU / 16 GB) are guaranteed
     create-time 400s. We snap UP onto the nearest valid combo so the workload
     never gets less than the DBX spec had; a request above the shape maximum
@@ -585,22 +584,21 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     }
 
 
-def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
-                                 region: Optional[str] = None) -> List[str]:
+def learn_limits_and_renormalize(payload: Dict[str, Any],
+                                 error_text: str) -> List[str]:
     """Self-heal a create payload after a shape-validation 400.
 
-    The limits file can lag reality (different region, AIDP platform update,
-    or a shape with no table yet like gpu.a10). When the create API rejects a
-    payload, its 400 message states the truth ("Invalid ...ShapeConfig.
-    memoryInGBs. Valid values are: [32, 64, 128]."). This function:
+    The limits file can lag reality (AIDP platform update, or a shape with
+    no table yet like gpu.a10). When the create API rejects a payload, its
+    400 message states the truth ("Invalid ...ShapeConfig.memoryInGBs.
+    Valid values are: [32, 64, 128]."). This function:
 
       1. parses the learned facts out of ``error_text`` for the role the
          error names (driverShapeConfig vs executorShapeConfig — AIDP's name
          for the worker side),
-      2. persists list-type facts into the region-keyed limits store
-         (aidp_shape_limits.<region>.json; precedence: explicit path >
-         --shape-limits-path override > $AIDP_SHAPE_LIMITS_PATH > regional
-         default) so every later cluster benefits,
+      2. persists list-type facts into the limits store (precedence:
+         explicit path > $AIDP_SHAPE_LIMITS_PATH > the committed global
+         table) so every later cluster benefits,
       3. applies the learned facts DIRECTLY to both roles' shape configs in
          ``payload`` — direct application (not full re-normalization) so that
          partial knowledge is still used: an OCPU-only error snaps OCPUs even
@@ -612,13 +610,6 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
     actually changed. Learning/persisting alone never justifies a retry —
     an unchanged payload would just produce the identical 400 again. An
     empty return means the caller must re-raise the original error.
-
-    ``region`` (when known) routes persistence to the REGION-KEYED store
-    (aidp_shape_limits.<region>.json — created lazily on the first learned
-    value) and enforces the region invariant under the write lock. If an
-    explicitly-configured file turns out to be labeled for a different
-    region, the learned values are applied IN MEMORY ONLY — the payload is
-    still fixed and retried, but the mismatched table is never modified.
     """
     is_driver_err = "driverShapeConfig" in error_text
     role_key, shape_key, cfg_key = (
@@ -662,26 +653,10 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
                                           if was_verified else "self-heal")}
         return {"verification": verification}
 
-    try:
-        limits = update_shape_limits(_apply, region=region,
-                                     meta_updates=_mark_partial)
-        if state["changed"]:
-            lines.append(f"  [shape-learn] {shape}: learned {learned} from "
-                         f"create-API 400; limits file updated")
-    except RegionMismatchError as exc:
-        # (any other ShapeMappingError — corrupt file etc. — propagates.)
-        # Belt-and-braces: with region-keyed defaults a mismatch is only
-        # reachable via an explicitly-configured (env/--path) file labeled
-        # for another region. Fix THIS payload with the learned facts, but
-        # never write into the mismatched table.
-        limits = load_shape_limits(required=False)
-        state["changed"] = apply_learned_limits(limits, shape, err_ocpus, learned)
-        if state["changed"]:
-            lines.append(
-                f"  [shape-learn] {shape}: learned {learned} from create-API "
-                f"400 — applied IN MEMORY ONLY ({exc}). Point "
-                f"AIDP_SHAPE_LIMITS_PATH at the correct per-region file to "
-                f"persist limits for '{region}'.")
+    limits = update_shape_limits(_apply, meta_updates=_mark_partial)
+    if state["changed"]:
+        lines.append(f"  [shape-learn] {shape}: learned {learned} from "
+                     f"create-API 400; limits file updated")
 
     mutated = False
     for r_key, s_key, c_key, role in (
