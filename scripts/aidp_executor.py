@@ -128,13 +128,20 @@ def get_region_from_ocid(lake_ocid: str) -> str:
 
     OCID format: ocid1.<resource>.<realm>.<region>.<unique-id>
     parts[3] is already the full region name (e.g. 'ap-mumbai-1'), not a 3-letter code.
+
+    Raises ValueError for malformed OCIDs — mirrors
+    dbx_export.auth.region_from_ocid. The region keys the shape-limits store
+    that discover_shape_limits.py WRITES, so a silent default region could
+    label probed limits with the wrong region. Fail loud at the source.
     """
     parts = lake_ocid.split(".")
-    if len(parts) > 3:
+    if len(parts) > 3 and parts[3]:
         region = parts[3]
         # If it looks like a 3-letter code (legacy), map it; otherwise use as-is
         return REGION_MAP.get(region, region)
-    return "ap-mumbai-1"
+    raise ValueError(
+        f"malformed lake OCID {lake_ocid!r}: expected "
+        f"'ocid1.<type>.<realm>.<region>.<id>' (cannot derive a region)")
 
 
 # ─── Cluster liveness detection (for stuck-cell recovery) ────────────

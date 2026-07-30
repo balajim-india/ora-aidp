@@ -97,12 +97,20 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE, config_path: str | None =
 
 
 def region_from_ocid(lake_ocid: str) -> str:
-    """OCID format: ocid1.<rt>.<realm>.<region>.<unique>. parts[3] is region."""
+    """OCID format: ocid1.<rt>.<realm>.<region>.<unique>. parts[3] is region.
+
+    Raises ValueError for malformed OCIDs. The region keys the persistent
+    shape-limits store (aidp_shape_limits.<region>.json), so silently
+    defaulting to some region would let a typo'd OCID read — or worse,
+    label — another region's limits data. Fail loud at the source instead.
+    """
     parts = lake_ocid.split(".")
-    if len(parts) > 3:
+    if len(parts) > 3 and parts[3]:
         region = parts[3]
         return REGION_MAP.get(region, region)
-    return "ap-mumbai-1"
+    raise ValueError(
+        f"malformed lake OCID {lake_ocid!r}: expected "
+        f"'ocid1.<type>.<realm>.<region>.<id>' (cannot derive a region)")
 
 
 def aidp_base_url(lake_ocid: str) -> str:

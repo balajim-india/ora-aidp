@@ -967,6 +967,19 @@ class TestRegionDerivation:
             assert region_from_ocid(ocid) == \
                 aidp_executor.get_region_from_ocid(ocid)
 
+    def test_malformed_ocid_raises_in_both_helpers(self):
+        # The region keys the persistent limits store — a silent default
+        # region (the old "ap-mumbai-1" fallback) could label learned or
+        # probed limits with the WRONG region. Both helpers must fail loud.
+        from dbx_export.auth import region_from_ocid
+        aidp_executor = _import_with_sdk_stubs("aidp_executor",
+                                               ("oci", "websocket"))
+        for bad in ("ocid1.datalake.oc1", "", "garbage", "a.b.c."):
+            with pytest.raises(ValueError, match="malformed lake OCID"):
+                region_from_ocid(bad)
+            with pytest.raises(ValueError, match="malformed lake OCID"):
+                aidp_executor.get_region_from_ocid(bad)
+
 
 class TestLimitsPathResolution:
     def test_precedence_override_env_regional(self, tmp_path, monkeypatch):
