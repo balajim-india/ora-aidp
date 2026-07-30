@@ -371,6 +371,15 @@ class RegionMismatchError(ShapeMappingError):
     ShapeMappingError (corrupt file, unknown shape, ...) must propagate."""
 
 
+class ShapeCapacityError(ShapeMappingError):
+    """The request exceeds the shape's maximum valid OCPU or memory value.
+
+    AIDP cannot satisfy the request, and snapping DOWN would silently
+    under-provision the workload — deferring the failure to a runtime OOM
+    that is far harder to trace back here. Above-maximum requests therefore
+    fail loudly at conversion time; the operator resizes deliberately."""
+
+
 def _meta_of(raw: dict) -> dict:
     """The ``_meta`` block of a raw limits file, or {}."""
     meta = raw.get("_meta")
@@ -378,9 +387,16 @@ def _meta_of(raw: dict) -> dict:
 
 
 def _snap_up(value: float, valid: list) -> int:
-    """Smallest valid entry >= value, else the largest valid entry."""
+    """Smallest valid entry >= value; raises when the request exceeds all.
+
+    Never snaps down: delivering less than the request would defer the
+    failure to runtime (see ShapeCapacityError)."""
     candidates = [v for v in sorted(valid) if v >= value]
-    return int(candidates[0]) if candidates else int(max(valid))
+    if not candidates:
+        raise ShapeCapacityError(
+            f"requested {value:g} exceeds the maximum valid value "
+            f"{int(max(valid))} (valid: {sorted(int(v) for v in valid)})")
+    return int(candidates[0])
 
 
 def normalize_shape_config(
@@ -394,8 +410,9 @@ def normalize_shape_config(
 
     AIDP only accepts discrete values (both OCPU count and memory), so this
     snaps UP to the next valid step — the workload never gets less than it
-    asked for — unless the request exceeds the maximum, in which case the
-    largest valid value is used. Every change is recorded in ``adjustments``.
+    asked for. A request above the shape maximum raises ShapeCapacityError:
+    AIDP cannot satisfy it, and under-provisioning would defer the failure
+    to a runtime OOM. Every change is recorded in ``adjustments``.
 
     Raises ShapeMappingError for unknown shapes or inconsistent limit tables.
     """
@@ -433,13 +450,15 @@ def normalize_shape_config(
     # path from one 400 message): without an ocpus_valid list we keep the
     # requested count (rounded up to a whole number) and only validate memory.
     if ocpus_valid:
+        if ocpus > max(ocpus_valid):
+            raise ShapeCapacityError(
+                f"{ocpus:g} OCPUs exceeds the maximum of {max(ocpus_valid)} "
+                f"for '{shape}' (valid: {ocpus_valid})")
         oc = _snap_up(ocpus, ocpus_valid)
         if oc != ocpus:
-            if ocpus > max(ocpus_valid):
-                reason = f"above shape maximum of {max(ocpus_valid)} OCPU"
-            else:
-                reason = f"OCPU count must be one of {ocpus_valid} (snapped up)"
-            adjustments.append(ShapeAdjustment("ocpus", ocpus, oc, reason))
+            adjustments.append(ShapeAdjustment(
+                "ocpus", ocpus, oc,
+                f"OCPU count must be one of {ocpus_valid} (snapped up)"))
     else:
         oc = int(math.ceil(ocpus))
         if oc != ocpus:
@@ -457,15 +476,17 @@ def normalize_shape_config(
     # Enforce the schema-level global floor on top of the per-OCPU list
     # (live-verified: the API lists 8 GB for 1 OCPU but rejects < 16 GB).
     effective_mem = [v for v in valid_mem if v >= GLOBAL_MEMORY_GB_MIN] or valid_mem
+    if memory_gb > max(effective_mem):
+        raise ShapeCapacityError(
+            f"{memory_gb:g} GB exceeds the maximum of {max(effective_mem)} GB "
+            f"for {oc} OCPU on '{shape}' — raise the OCPU count or lower the "
+            f"memory request")
     mem = _snap_up(memory_gb, effective_mem)
     if mem != memory_gb:
-        if memory_gb > max(effective_mem):
-            reason = (f"above maximum of {max(effective_mem)} GB "
-                      f"for {oc} OCPU on {shape}")
-        else:
-            reason = (f"memory for {oc} OCPU on {shape} must be one of "
-                      f"{effective_mem} (snapped up)")
-        adjustments.append(ShapeAdjustment("memory_gb", memory_gb, mem, reason))
+        adjustments.append(ShapeAdjustment(
+            "memory_gb", memory_gb, mem,
+            f"memory for {oc} OCPU on {shape} must be one of "
+            f"{effective_mem} (snapped up)"))
 
     return NormalizedShape(shape, oc, mem, 0, adjustments)
 

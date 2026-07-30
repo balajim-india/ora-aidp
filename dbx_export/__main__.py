@@ -33,6 +33,7 @@ from .auth import (
     get_oci_signer,
 )
 from .cluster_converter import (
+    ShapeCapacityError,
     build_library_install_items,
     convert_dbx_cluster,
     learn_limits_and_renormalize,
@@ -1279,11 +1280,22 @@ def phase3_create_clusters_and_workflows(
                 continue
 
             # Convert + create. Attach init scripts that were uploaded.
-            conv = convert_dbx_cluster(
-                new_cluster=new_cluster,
-                cluster_display_name=cluster_display,
-                prefix=prefix,
-            )
+            try:
+                conv = convert_dbx_cluster(
+                    new_cluster=new_cluster,
+                    cluster_display_name=cluster_display,
+                    prefix=prefix,
+                )
+            except ShapeCapacityError as e:
+                # The DBX spec asks for more than the AIDP shape can provide.
+                # Fail THIS cluster loudly (never clamp down — that defers
+                # the failure to a runtime OOM) but keep exporting the rest.
+                cluster_create_failed = True
+                tprint(f"    [shape][ERROR] {jc_key}: {e}")
+                cluster_status_msgs.append(f"{jc_key} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/{jc_key}: {e}")
+                continue
             # PR #30: driver + worker shape-mapping decisions so operators see
             # DBX → AIDP node-type conversion before the cluster is created.
             # Ambiguous/family-suffix mappings are prefixed [shape][WARN] by
@@ -1434,6 +1446,15 @@ def phase3_create_clusters_and_workflows(
                 cluster_status_msgs.append(
                     f"{jc_key} → REJECTED (strict: unverified shape limits)")
                 continue
+            except ShapeCapacityError as e:
+                # Self-heal parsed API-stated limits that prove the request
+                # impossible for this shape — fail, never clamp down.
+                cluster_create_failed = True
+                tprint(f"    [shape][ERROR] {jc_key}: {e}")
+                cluster_status_msgs.append(f"{jc_key} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/{jc_key}: {e}")
+                continue
             except AidpApiError as e:
                 cluster_create_failed = True
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
@@ -1477,11 +1498,22 @@ def phase3_create_clusters_and_workflows(
                 continue
             # The full clusters/get response has the same shape that convert_dbx_cluster
             # already understands (autoscale, num_workers, spark_conf, init_scripts, etc.)
-            conv = convert_dbx_cluster(
-                new_cluster=dbx_cluster,
-                cluster_display_name=cluster_display,
-                prefix=prefix,
-            )
+            try:
+                conv = convert_dbx_cluster(
+                    new_cluster=dbx_cluster,
+                    cluster_display_name=cluster_display,
+                    prefix=prefix,
+                )
+            except ShapeCapacityError as e:
+                # Same treatment as the job_clusters loop: fail this cluster
+                # loudly rather than clamp the spec down, keep exporting.
+                tprint(f"    [shape][ERROR] existing_cluster_id {existing_id}: {e}")
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/"
+                    f"existing_cluster_id {existing_id}: {e}")
+                continue
             # PR #30: shape mapping log lines (driver/worker decisions).
             for _line in conv.shape_mapping_log_lines:
                 tprint(f"    {_line}")
@@ -1521,6 +1553,16 @@ def phase3_create_clusters_and_workflows(
                 cluster_status_msgs.append(
                     f"existing_cluster_id {existing_id} → REJECTED "
                     f"(strict: unverified shape limits)")
+                continue
+            except ShapeCapacityError as e:
+                # Self-heal parsed API-stated limits that prove the request
+                # impossible for this shape — fail, never clamp down.
+                tprint(f"    [shape][ERROR] existing_cluster_id {existing_id}: {e}")
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/"
+                    f"existing_cluster_id {existing_id}: {e}")
                 continue
             except AidpApiError as e:
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")

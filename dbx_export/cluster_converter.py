@@ -29,6 +29,7 @@ from cluster_shape_mapping import (  # noqa: E402
     AUTO_TERMINATION_MIN,
     MAX_WORKER_COUNT,
     RegionMismatchError,
+    ShapeCapacityError,
     ShapeMappingError,
     _snap_up,
     apply_learned_limits,
@@ -560,13 +561,19 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     2026-07-29, tables in scripts/cluster_shape_mapping.py). Without snapping,
     catalog entries like mg-fleet.xlarge (ARM 4 OCPU / 16 GB) are guaranteed
     create-time 400s. We snap UP onto the nearest valid combo so the workload
-    never gets less than the DBX spec had. Shapes without a limits table
-    (e.g. gpu.a10) pass through unchanged.
+    never gets less than the DBX spec had; a request above the shape maximum
+    raises ShapeCapacityError instead of being clamped down (fail at export
+    time, not as a runtime OOM). Shapes without a limits table (e.g. gpu.a10)
+    pass through unchanged.
     """
     try:
         norm = normalize_shape_config(
             res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus,
             limits=limits)
+    except ShapeCapacityError:
+        # The table KNOWS this shape and says the request is impossible —
+        # never pass it through; the caller fails this cluster loudly.
+        raise
     except ShapeMappingError:
         # No limits table for this shape (gpu.a10 today) — pass through.
         log_lines.append(
@@ -703,7 +710,11 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
         if "memory_gb_min" in learned and c["memoryInGBs"] < learned["memory_gb_min"]:
             c["memoryInGBs"] = learned["memory_gb_min"]
         if "memory_gb_max" in learned and c["memoryInGBs"] > learned["memory_gb_max"]:
-            c["memoryInGBs"] = learned["memory_gb_max"]
+            # Same invariant as normalize_shape_config: never hand the
+            # workload less than it asked for — fail instead of clamping.
+            raise ShapeCapacityError(
+                f"{role}: {c['memoryInGBs']:g} GB exceeds the API-stated "
+                f"maximum of {learned['memory_gb_max']} GB for '{shape}'")
 
         # 2) Best-effort full normalization on top, now that the persisted
         # table may cover this shape — harmonizes with any previously
@@ -714,6 +725,8 @@ def learn_limits_and_renormalize(payload: Dict[str, Any], error_text: str,
                 c["ocpus"], c["memoryInGBs"], shape=shape,
                 gpus=c.get("gpus", 0), limits=limits)
             c["ocpus"], c["memoryInGBs"] = norm.ocpus, norm.memory_gb
+        except ShapeCapacityError:
+            raise  # impossible request — never downgrade silently
         except ShapeMappingError:
             pass
 

@@ -122,7 +122,11 @@ DBX_NODE_CATALOG: Dict[str, Dict[str, Any]] = {
     "r7i.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 32},
     "c5n.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 10},
     "c6i.2xlarge":      {"arch": "Intel", "vcpu": 8,  "mem_gb": 16},
-    "c6i.24xlarge":     {"arch": "Intel", "vcpu": 96, "mem_gb": 192},
+    # c6i.24xlarge is Intel silicon, but its 48 OCPUs exceed AIDP
+    # intel.generic's 32-OCPU ceiling — map to amd.generic (x86 too, 64 OCPU
+    # max) so the capacity fits, per the same "when unsure, assume AMD" rule
+    # as the runtime intel→amd fallback. Snaps to 64 OCPU / 256 GB.
+    "c6i.24xlarge":     {"arch": "AMD", "vcpu": 96, "mem_gb": 192},
 
     # ═══ GPU (NVIDIA) — mapped to gpu.a10 with per-node gpu count ════
     "g4dn.xlarge":      {"arch": "GPU", "vcpu": 4,   "mem_gb": 16,  "gpus": 1, "gpu_model": "T4"},

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # for dbx_export
 
 from cluster_shape_mapping import (  # noqa: E402
+    ShapeCapacityError,
     ShapeMappingError,
     apply_learned_limits,
     load_shape_limits,
@@ -64,10 +65,11 @@ class TestNormalizeShapeConfig:
         result = normalize_shape_config(4, 48)
         assert result.memory_gb == 64
 
-    def test_memory_above_max_clamped_to_largest(self):
-        result = normalize_shape_config(4, 999)  # 4 OCPU max is 128
-        assert result.memory_gb == 128
-        assert any("above maximum" in a.reason for a in result.adjustments)
+    def test_memory_above_max_raises(self):
+        # 4 OCPU amd max is 128 GB. Clamping down would silently
+        # under-provision (runtime OOM), so above-max must fail loudly.
+        with pytest.raises(ShapeCapacityError, match="exceeds the maximum"):
+            normalize_shape_config(4, 999)
 
     def test_1_ocpu_8gb_respects_global_floor(self):
         # API's list for 1 OCPU includes 8, but the >=16 global floor rejects it.
@@ -79,17 +81,25 @@ class TestNormalizeShapeConfig:
         assert normalize_shape_config(3, 32).ocpus == 4
         assert normalize_shape_config(6, 64).ocpus == 8
 
-    def test_ocpus_above_shape_max_clamped(self):
-        assert normalize_shape_config(100, 512).ocpus == 64          # amd max
-        assert normalize_shape_config(64, 512, shape="intel.generic").ocpus == 32
+    def test_ocpus_above_shape_max_raises(self):
+        with pytest.raises(ShapeCapacityError, match="exceeds the maximum"):
+            normalize_shape_config(100, 512)                          # amd max 64
+        with pytest.raises(ShapeCapacityError, match="exceeds the maximum"):
+            normalize_shape_config(64, 512, shape="intel.generic")    # intel max 32
+
+    def test_capacity_error_is_a_shape_mapping_error(self):
+        # Callers that treat ShapeMappingError as "no usable table" must be
+        # able to single out capacity errors — but generic handlers still work.
+        assert issubclass(ShapeCapacityError, ShapeMappingError)
 
     def test_arm_has_no_1_ocpu(self):
         result = normalize_shape_config(1, 16, shape="arm.generic")
         assert result.ocpus == 2
 
-    def test_arm_64_ocpu_max_memory_is_512(self):
-        result = normalize_shape_config(64, 1024, shape="arm.generic")
-        assert result.memory_gb == 512
+    def test_arm_64_ocpu_above_512_memory_raises(self):
+        # arm.generic 64 OCPU tops out at 512 GB (no 1024) — fail, not clamp.
+        with pytest.raises(ShapeCapacityError, match="exceeds the maximum"):
+            normalize_shape_config(64, 1024, shape="arm.generic")
 
     def test_unknown_shape_raises(self):
         with pytest.raises(ShapeMappingError):
@@ -1469,7 +1479,7 @@ class TestStartupGateScope:
 
 class TestSelfHealRegionProtection:
     ASHBURN = {"_meta": {"region": "us-ashburn-1"},
-               "amd.generic": {"ocpus_valid": [1],
+               "amd.generic": {"ocpus_valid": [1, 2, 4],
                                "memory_by_ocpu": {"1": [16, 32]}}}
 
     @staticmethod
