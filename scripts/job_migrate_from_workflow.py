@@ -592,7 +592,11 @@ async def main():
             return
         _preflight_checked.add(cluster_id)
         try:
-            from dbx_export.cluster_converter import RECOMMENDED_SPARK_CONFIG as _REC_CFG
+            from dbx_export.cluster_converter import (
+                RECOMMENDED_SPARK_CONFIG as _REC_CFG,
+                AGGRESSIVE_AUTOSCALE_KEYS as _AUTOSCALE_KEYS,
+                aggressive_autoscale_disabled as _autoscale_disabled,
+            )
             import requests as _req
             _spec_url = (f"{args.aidp_base}/dataLakes/{args.lake_ocid}"
                          f"/workspaces/{args.workspace_id}/clusters/{cluster_id}")
@@ -601,20 +605,37 @@ async def main():
             if _r.status_code == 200:
                 _current_conf = ((_r.json().get("clusterRuntimeConfig") or {})
                                  .get("sparkAdvancedConfigurations") or {})
-                _missing = [k for k, v in _REC_CFG.items()
+                # If the operator opted out of aggressive autoscale, those keys
+                # are intentionally NOT injected at cluster-create, so don't flag
+                # their absence.
+                _skip_autoscale = _autoscale_disabled()
+                _check_cfg = {k: v for k, v in _REC_CFG.items()
+                              if not (_skip_autoscale and k in _AUTOSCALE_KEYS)}
+                _missing = [k for k, v in _check_cfg.items()
                             if _current_conf.get(k) != v]
+                # Categorize so the perf/IO advisory isn't misattributed to
+                # autoscale keys, and vice-versa (raised in PR review).
+                _missing_perf = [k for k in _missing if k not in _AUTOSCALE_KEYS]
+                _missing_autoscale = [k for k in _missing if k in _AUTOSCALE_KEYS]
                 if _missing:
                     tprint("")
                     tprint(f"⚠️  RECOMMENDED SPARK CONFIG PRE-FLIGHT — cluster {cluster_id[:12]}… "
-                           f"is missing {len(_missing)} of {len(_REC_CFG)} recommended entries:")
-                    for _k in _missing:
-                        _cur = _current_conf.get(_k, "<unset>")
-                        tprint(f"    {_k} = {_REC_CFG[_k]!r}  (currently: {_cur!r})")
-                    tprint(f"    Migration will proceed; performance may suffer for OCI reads or .toPandas().")
-                    tprint(f"    To fix: add these to the cluster's sparkAdvancedConfigurations and restart the cluster.")
+                           f"is missing {len(_missing)} of {len(_check_cfg)} recommended entries:")
+                    if _missing_perf:
+                        tprint(f"  • {len(_missing_perf)} performance/IO key(s) — "
+                               f"performance may suffer for OCI reads or .toPandas():")
+                        for _k in _missing_perf:
+                            tprint(f"      {_k} = {_REC_CFG[_k]!r}  (currently: {_current_conf.get(_k, '<unset>')!r})")
+                    if _missing_autoscale:
+                        tprint(f"  • {len(_missing_autoscale)} aggressive-autoscale key(s) — "
+                               f"executors will scale on AIDP platform defaults, not the aggressive profile:")
+                        for _k in _missing_autoscale:
+                            tprint(f"      {_k} = {_REC_CFG[_k]!r}  (currently: {_current_conf.get(_k, '<unset>')!r})")
+                    tprint(f"    Migration will proceed. To apply: add these to the cluster's "
+                           f"sparkAdvancedConfigurations and restart the cluster.")
                     tprint("")
                 else:
-                    tprint(f"Recommended Spark config: all {len(_REC_CFG)} entries present on cluster {cluster_id[:12]}...")
+                    tprint(f"Recommended Spark config: all {len(_check_cfg)} entries present on cluster {cluster_id[:12]}...")
             else:
                 tprint(f"  [warn] recommended-spark-config pre-flight: could not fetch cluster spec "
                        f"for {cluster_id[:12]}... (HTTP {_r.status_code}); skipping check")

@@ -11,6 +11,7 @@ fetch and AIDP upload happen elsewhere — this module produces:
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -89,6 +90,26 @@ RECOMMENDED_SPARK_CONFIG: Dict[str, str] = {
     "spark.aidp.compute.autoscale.executorIdleTimeoutSeconds":              "600",
 }
 # ─── END: recommended-spark-config ────────────────────────────────────────────
+
+# The aggressive-autoscale subset of RECOMMENDED_SPARK_CONFIG. Kept as a named
+# set so (a) the pre-flight checker can categorize these distinctly from the
+# perf/IO keys in its WARN output, and (b) convert_dbx_cluster() can skip them
+# when the operator opts out via AIDP_NO_AGGRESSIVE_AUTOSCALE. Values live in
+# RECOMMENDED_SPARK_CONFIG above (single source of truth); this is only the key
+# membership.
+AGGRESSIVE_AUTOSCALE_KEYS = frozenset(
+    k for k in RECOMMENDED_SPARK_CONFIG if k.startswith("spark.aidp.compute.autoscale.")
+)
+
+# Env flag: when set (any non-empty value), convert_dbx_cluster() does NOT inject
+# the aggressive-autoscale defaults, leaving AIDP's platform autoscale behavior
+# in place. Consistent with the env-overridable-caps pattern used elsewhere.
+AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV = "AIDP_NO_AGGRESSIVE_AUTOSCALE"
+
+
+def aggressive_autoscale_disabled() -> bool:
+    """True if the operator opted out of aggressive-autoscale defaults via env."""
+    return bool(os.environ.get(AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV))
 
 # DBX runtime paths that don't exist on AIDP. Init script lines that reference
 # these get commented out — the JAR/file install becomes the AIDP libraries
@@ -818,7 +839,18 @@ def convert_dbx_cluster(
     # SCOPE: auto-heal only fires for keys in RECOMMENDED_SPARK_CONFIG. For
     # non-RECOMMENDED keys we don't know the expected value type, so we can't
     # validate — they pass through verbatim (existing behavior).
+    _skip_autoscale = aggressive_autoscale_disabled()
+    if _skip_autoscale:
+        shape_log_lines.append(
+            f"  [spark-config] {AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV} set — "
+            f"aggressive-autoscale defaults NOT injected "
+            f"({len(AGGRESSIVE_AUTOSCALE_KEYS)} keys skipped)")
     for _k, _rec_v in RECOMMENDED_SPARK_CONFIG.items():
+        # Opt-out: skip the aggressive-autoscale defaults entirely when disabled
+        # via env. These are AIDP-only keys never present on a DBX source, so
+        # there is no customer value to preserve — skipping is safe.
+        if _skip_autoscale and _k in AGGRESSIVE_AUTOSCALE_KEYS:
+            continue
         # Case (1): customer didn't set → RECOMMENDED default fills in.
         if _k not in spark_conf:
             spark_conf[_k] = _rec_v
