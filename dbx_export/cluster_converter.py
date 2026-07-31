@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
-from .node_type_catalog import ShapeResolution, format_mapping_log_line, resolve_shape
+from .node_type_catalog import AIDP_SHAPE_GPU, ShapeResolution, format_mapping_log_line, resolve_shape
 
 from .cluster_shape_mapping import (
     AUTO_TERMINATION_MAX,
@@ -542,6 +542,24 @@ class ClusterConversion:
     translated_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
 
 
+
+# GPU minimum-config policy (2026-07-31)
+# --------------------------------------
+# AIDP's only GA GPU shape is gpu.a10 (NVIDIA A10). DBX runs on AWS/Azure/GCP
+# with a wide variety of GPU node types (T4, V100, A100, K80, etc.) — the
+# per-GPU compute/memory profile differs significantly between families.
+# Silently mapping DBX-side "8 GPUs / 128 GB" to gpu.a10 with the same numbers
+# risks bringing up an oversized (and very expensive) cluster the customer
+# didn't intend.
+#
+# Policy: on GPU shapes, force the SMALLEST config we know is valid on AIDP
+# (1 GPU / 15 OCPU) and log clearly what DBX asked. Operators can raise the
+# spec in AIDP if the workload truly needs more, but the default is safe.
+_AIDP_GPU_MIN_GPUS = 1
+_AIDP_GPU_MIN_OCPUS = 15
+_AIDP_GPU_MIN_MEMORY_GB = 240   # A10 1x-bundle default; self-heal will correct if wrong
+
+
 def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
                   limits: Optional[dict]) -> Dict[str, int]:
     """AIDP driver/worker ShapeConfig from a resolved catalog entry.
@@ -557,9 +575,28 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     create-time 400s. We snap UP onto the nearest valid combo so the workload
     never gets less than the DBX spec had; a request above the shape maximum
     raises ShapeCapacityError instead of being clamped down (fail at export
-    time, not as a runtime OOM). Shapes without a limits table (e.g. gpu.a10)
-    pass through unchanged.
+    time, not as a runtime OOM).
+
+    GPU shapes (gpu.a10) get a special MINIMUM-CONFIG policy — see the module
+    constants and log line below for rationale.
     """
+    # GPU: always start at the minimum config; operators scale up in AIDP if
+    # needed. See _AIDP_GPU_MIN_* constants above.
+    if res.aidp_shape == AIDP_SHAPE_GPU:
+        log_lines.append(
+            f"  [shape-normalize] {role}: GPU shape — mapped to minimum "
+            f"{AIDP_SHAPE_GPU} config ({_AIDP_GPU_MIN_GPUS} GPU / "
+            f"{_AIDP_GPU_MIN_OCPUS} OCPU / {_AIDP_GPU_MIN_MEMORY_GB} GB). "
+            f"DBX asked for {res.gpus} GPU / {res.ocpus} OCPU / "
+            f"{res.memory_gb} GB — GPU is costly, so we default to minimum. "
+            f"Adjust manually in AIDP if higher capacity is needed."
+        )
+        return {
+            "ocpus": _AIDP_GPU_MIN_OCPUS,
+            "gpus": _AIDP_GPU_MIN_GPUS,
+            "memoryInGBs": _AIDP_GPU_MIN_MEMORY_GB,
+        }
+
     try:
         norm = normalize_shape_config(
             res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus,
@@ -569,7 +606,8 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
         # never pass it through; the caller fails this cluster loudly.
         raise
     except ShapeMappingError:
-        # No limits table for this shape (gpu.a10 today) — pass through.
+        # No limits table for this shape — pass through (self-heal on 400
+        # will populate it if AIDP rejects).
         log_lines.append(
             f"  [shape-normalize] {role}: no validity table for "
             f"{res.aidp_shape} — {res.ocpus} OCPU / {res.memory_gb} GB "
@@ -850,20 +888,27 @@ def convert_dbx_cluster(
             f"invalid autoscale range (DBX itself rejects it) — fix the "
             f"cluster spec")
 
-    # autoTerminationMinutes semantics differ between platforms:
-    #   DBX 0            = "never terminate"  -> AIDP always-on = OMIT the key
-    #   DBX missing      -> default 30 min (fresh export sits idle otherwise)
-    #   AIDP effective range is [15, 44640] (live-verified business rule —
-    #   the schema claims [5, 59940] but a stricter layer rejects outside
-    #   15..44640 with "Please set an idle timeout between 15 minutes and
-    #   44640 minutes only").
-    _dbx_att = new_cluster.get("autotermination_minutes", 30)
-    auto_termination: Optional[int]
-    if not _dbx_att:  # 0 or None -> never terminate
-        auto_termination = None
+    # autoTerminationMinutes policy on AIDP (2026-07-31):
+    #   DBX 0 or missing → AIDP minimum (15 min). NEVER pass "always on".
+    #   DBX in [1, 14]   → clamp UP to AIDP minimum (15 min).
+    #   DBX in [15, 44640] → passed through.
+    #   DBX > 44640      → clamp DOWN to AIDP maximum.
+    # Rationale: DBX-side "always on" (0) usually reflects an interactive DBX
+    # cluster left running for convenience — that intent does NOT translate to
+    # exported AIDP clusters (cost hygiene). Operators can raise the value
+    # deliberately in AIDP if a specific export truly needs longer sessions.
+    # AIDP effective range is [15, 44640] (live-verified business rule —
+    # the schema claims [5, 59940] but a stricter layer rejects outside
+    # 15..44640 with "Please set an idle timeout between 15 minutes and
+    # 44640 minutes only").
+    _dbx_att = new_cluster.get("autotermination_minutes")
+    if not _dbx_att:  # 0 or None (missing) -> force AIDP minimum
+        auto_termination = AUTO_TERMINATION_MIN
+        _dbx_att_display = "0 (never)" if _dbx_att == 0 else "not set"
         shape_log_lines.append(
-            "  [shape-normalize] DBX autotermination_minutes=0 (never) -> "
-            "autoTerminationMinutes omitted (AIDP always-on)")
+            f"  [shape-normalize] DBX autotermination_minutes={_dbx_att_display} "
+            f"-> forcing AIDP minimum {AUTO_TERMINATION_MIN} min "
+            f"(policy: never export always-on clusters)")
     else:
         auto_termination = min(AUTO_TERMINATION_MAX, max(AUTO_TERMINATION_MIN, int(_dbx_att)))
         if auto_termination != int(_dbx_att):
@@ -902,8 +947,9 @@ def convert_dbx_cluster(
         },
     }
 
-    if auto_termination is not None:
-        aidp_payload["autoTerminationMinutes"] = auto_termination
+    # After the policy above, auto_termination is always a value in
+    # [AUTO_TERMINATION_MIN, AUTO_TERMINATION_MAX] — always send it.
+    aidp_payload["autoTerminationMinutes"] = auto_termination
 
     # Collect init script refs for later upload/translation.
     init_refs: List[str] = []

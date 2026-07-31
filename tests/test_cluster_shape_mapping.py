@@ -104,10 +104,9 @@ class TestNormalizeShapeConfig:
         with pytest.raises(ShapeMappingError):
             normalize_shape_config(2, 16, shape="does.not.exist")
 
-    def test_gpu_shape_snaps_to_fixed_bundle(self):
-        result = normalize_shape_config(4, 64, shape="nvidia.gpu.generic", gpus=1)
-        assert result.gpus == 1
-        assert result.ocpus == 15
+    # NB: no GPU test on normalize_shape_config directly — the production GPU
+    # policy lives in _shape_config (see TestGpuMinimumConfigPolicy below),
+    # which forces the smallest gpu.a10 config regardless of what DBX asked.
 
     def test_describe_mentions_adjustment(self):
         assert "adjusted" in normalize_shape_config(4, 16).describe()
@@ -157,10 +156,20 @@ class TestConverterClusterLevelClamps:
                            "autotermination_minutes": 100000})
         assert p["autoTerminationMinutes"] == 44640
 
-    def test_dbx_never_terminate_omits_key(self):
+    def test_dbx_zero_forces_aidp_minimum_15(self):
+        # Policy (2026-07-31): DBX 0 ("never terminate") is NOT honored on
+        # AIDP — always export always-on clusters is a cost-hygiene risk.
+        # Force the AIDP minimum instead so operators explicitly raise it
+        # in AIDP if a specific export truly needs longer sessions.
         p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1,
                            "autotermination_minutes": 0})
-        assert "autoTerminationMinutes" not in p
+        assert p["autoTerminationMinutes"] == 15
+
+    def test_missing_autotermination_forces_aidp_minimum_15(self):
+        # Same policy for the "field not present" case — never leave the
+        # AIDP cluster always-on because DBX left the field off.
+        p = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1})
+        assert p["autoTerminationMinutes"] == 15
 
     def test_min_workers_above_max_raises_as_invalid_input(self):
         # Only reachable from a corrupt spec (DBX rejects min > max at
@@ -169,6 +178,66 @@ class TestConverterClusterLevelClamps:
             self._convert({"node_type_id": "m5.xlarge",
                            "autoscale": {"min_workers": 200,
                                          "max_workers": 100}})
+
+
+class TestGpuMinimumConfigPolicy:
+    """GPU is expensive — the exporter defaults every DBX GPU cluster to the
+    SMALLEST valid gpu.a10 config (1 GPU / 15 OCPU / 240 GB) regardless of
+    what DBX asked, with a log line telling the operator what DBX wanted so
+    they can scale up deliberately in AIDP if truly needed.
+
+    Rationale: AWS/Azure/GCP GPU families (T4, V100, A100, K80) differ
+    substantially in per-GPU compute/memory profile from AIDP's only GA
+    GPU shape (A10). Silent "match DBX capacity" risks bringing up an
+    oversized very-expensive cluster the customer didn't intend.
+    """
+
+    @staticmethod
+    def _convert(spec):
+        from dbx_export.cluster_converter import convert_dbx_cluster
+        return convert_dbx_cluster(spec, "gpu-test", prefix="ai_tool")
+
+    def test_gpu_cluster_forced_to_minimum_config(self):
+        # g4dn.12xlarge is 48 vCPU / 192 GB / 4 T4 GPUs — a big DBX GPU node.
+        # After conversion, driver+worker MUST land on the AIDP minimum
+        # regardless of DBX's 4-GPU ask.
+        conv = self._convert({
+            "node_type_id": "g4dn.12xlarge",
+            "num_workers": 2,
+        })
+        p = conv.aidp_payload
+        # Driver + worker both forced to minimum
+        for role_key in ("driverConfig", "workerConfig"):
+            role = p[role_key]
+            cfg = role.get("driverShapeConfig") if role_key == "driverConfig" \
+                else role.get("workerShapeConfig")
+            assert cfg["gpus"] == 1, f"{role_key} should have 1 GPU (minimum)"
+            assert cfg["ocpus"] == 15, f"{role_key} should have 15 OCPU"
+            assert cfg["memoryInGBs"] == 240, f"{role_key} should have 240 GB"
+
+    def test_gpu_log_line_mentions_dbx_ask_and_minimum(self):
+        # The log line must include what DBX asked (so the operator sees the
+        # gap) and the minimum config they're getting.
+        conv = self._convert({
+            "node_type_id": "g4dn.12xlarge",
+            "num_workers": 1,
+        })
+        log = "\n".join(conv.shape_mapping_log_lines)
+        assert "GPU shape — mapped to minimum" in log
+        # The A10 minimum values
+        assert "1 GPU / 15 OCPU / 240 GB" in log
+        # Operator instruction
+        assert "Adjust manually in AIDP if higher capacity is needed." in log
+
+    def test_gpu_log_line_present_for_both_driver_and_worker(self):
+        # One log line per role — clear provenance for the operator.
+        conv = self._convert({
+            "node_type_id": "g4dn.12xlarge",
+            "num_workers": 1,
+        })
+        log_text = "\n".join(conv.shape_mapping_log_lines)
+        # Two occurrences of the GPU-minimum notice (driver + worker)
+        assert log_text.count("GPU shape — mapped to minimum") == 2
 
 
 # ---------------------------------------------------------------------------

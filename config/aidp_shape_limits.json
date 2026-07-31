@@ -23,13 +23,6 @@
         "date": "2026-07-30",
         "source": "4-region probe (iad/phx/bom/nrt), identical matrices",
         "status": "verified"
-      },
-      "nvidia.gpu.generic": {
-        "date": "2026-07-29",
-        "status": "partial",
-        "unverified_ocpus": [
-          "all - doc-claim placeholder, shape name rejected by create API"
-        ]
       }
     },
     "verified_in_regions": [
@@ -172,18 +165,6 @@
       8,
       16,
       32
-    ]
-  },
-  "nvidia.gpu.generic": {
-    "fixed_combos": [
-      {
-        "gpus": 1,
-        "ocpus": 15
-      },
-      {
-        "gpus": 2,
-        "ocpus": 30
-      }
     ]
   }
 }
