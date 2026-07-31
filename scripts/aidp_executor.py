@@ -45,6 +45,10 @@ DEFAULT_WORKSPACE_ID = None
 DEFAULT_CLUSTER_ID = None
 DEFAULT_OCI_PROFILE = "DEFAULT"
 
+# MUST stay in sync with dbx_export/auth.py::REGION_MAP — both resolve lake
+# OCIDs to the AIDP API endpoint; a drift sends the exporter and the
+# migrator to different control planes for the same lake. A test asserts
+# they are identical.
 REGION_MAP = {
     "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
     "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
@@ -125,13 +129,20 @@ def get_region_from_ocid(lake_ocid: str) -> str:
 
     OCID format: ocid1.<resource>.<realm>.<region>.<unique-id>
     parts[3] is already the full region name (e.g. 'ap-mumbai-1'), not a 3-letter code.
+
+    Raises ValueError for malformed OCIDs — mirrors
+    dbx_export.auth.region_from_ocid. The region selects the API endpoint,
+    so a silent default region sends requests to the wrong region's
+    control plane. Fail loud at the source.
     """
     parts = lake_ocid.split(".")
-    if len(parts) > 3:
+    if len(parts) > 3 and parts[3]:
         region = parts[3]
         # If it looks like a 3-letter code (legacy), map it; otherwise use as-is
         return REGION_MAP.get(region, region)
-    return "ap-mumbai-1"
+    raise ValueError(
+        f"malformed lake OCID {lake_ocid!r}: expected "
+        f"'ocid1.<type>.<realm>.<region>.<id>' (cannot derive a region)")
 
 
 # ─── Cluster liveness detection (for stuck-cell recovery) ────────────

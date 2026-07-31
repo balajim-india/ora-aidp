@@ -33,8 +33,10 @@ from .auth import (
     get_oci_signer,
 )
 from .cluster_converter import (
+    ShapeCapacityError,
     build_library_install_items,
     convert_dbx_cluster,
+    learn_limits_and_renormalize,
 )
 from .dbx_client import DbxClient, DbxConfig, DbxExportError
 from .dependency_resolver import DependencyResolver, Graph
@@ -899,20 +901,125 @@ def phase2_upload_files(
 # ─── Phase 3 helpers ───────────────────────────────────────────────
 
 
-def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
-    """Wrap aidp.create_cluster with an intel.generic → amd.generic fallback.
+# Cap on shape-limits heal cycles per cluster create. AIDP validates OCPUs
+# before memory, so a shape with no limits table yet (e.g. gpu.a10) NEEDS two
+# cycles: cycle 1 learns the valid OCPU list, cycle 2 learns the memory list
+# for the corrected OCPU count; 3 leaves one spare. Termination is additionally
+# guaranteed by learn_limits_and_renormalize()'s contract — it signals a retry
+# only when the payload actually mutated, so identical retries can't loop.
+MAX_LIMITS_HEAL_CYCLES = 3
 
-    Rationale: `intel.generic` is unverified against AIDP at code-write time
-    (no Intel clusters exist in the workspace we probed to verify shape names;
-    docs mention Intel as a supported family but don't spell the shape string).
+
+def _is_limits_validation_error(error_text: str) -> bool:
+    """True for AIDP create errors that state shape limits we can learn from.
+    Delegates to cluster_shape_mapping.is_limits_validation_error — defined
+    via the SAME regexes as the parser, so the detector and the learner can
+    never drift apart when AIDP rewords its messages."""
+    from .cluster_shape_mapping import is_limits_validation_error
+    return is_limits_validation_error(error_text)
+
+
+def _limits_startup_gate(args) -> "Optional[ExitCode]":
+    """Shape-limits table, validated BEFORE any conversion.
+
+    One global table serves every region — live-probed identical across
+    us-ashburn-1 / us-phoenix-1 / ap-mumbai-1 / ap-tokyo-1 on 2026-07-30
+    (precedence: --shape-limits-path > $AIDP_SHAPE_LIMITS_PATH > the
+    committed config/aidp_shape_limits.json). Discovery is NEVER run
+    automatically — it sends create-API probes and may create/delete
+    clusters, so it requires explicit operator intent.
+
+    The gate applies ONLY to runs that can create clusters: --notebook-only
+    exits before Phase 3, and --cluster-key reuses an existing cluster for
+    every task — neither consumes shape limits, so a broken table must not
+    block them.
+
+    Returns an ExitCode to fail the run, or None to continue.
+    """
+    can_create_clusters = not args.notebook_only and not args.cluster_key
+    if not can_create_clusters:
+        return None
+    from . import cluster_shape_mapping as _csm
+    if args.shape_limits_path:
+        # One authoritative override channel: the flag feeds the same env
+        # var the module already resolves — no module-global state needed.
+        os.environ["AIDP_SHAPE_LIMITS_PATH"] = str(args.shape_limits_path)
+    check = _csm.check_limits_table()
+    if check["status"] == "broken":
+        print(f"ERROR: shape-limits table {check['path']} is corrupt — "
+              f"refusing to run (and it will never be overwritten). "
+              f"Fix or delete it, or restore the committed "
+              f"config/aidp_shape_limits.json.", file=sys.stderr)
+        return ExitCode.BAD_ARGS
+    if check["status"] == "missing":
+        print(f"WARNING: no shape-limits table exists ({check['path']}). "
+              f"Continuing with lazy API-error learning — cluster specs "
+              f"pass through unvalidated and learned limits build the "
+              f"table incrementally (marked partial). The committed "
+              f"config/aidp_shape_limits.json covers the standard shapes.")
+    return None
+
+
+def _create_with_limits_heal(aidp, payload, tprint_fn, report):
+    """aidp.create_cluster with bounded shape-limits self-healing.
+
+    OCPU/memory are pre-snapped onto the limits table
+    (config/aidp_shape_limits.json) by the converter, but that table can
+    lag reality (AIDP platform update, or a shape with no probe data yet
+    like gpu.a10). Each time the create
+    400s with a shape-validation message ("Valid values are: [...]"), learn
+    the real limits from the error text via
+    cluster_converter.learn_limits_and_renormalize() — which persists them to
+    the limits file and re-snaps the payload — and try again, up to
+    MAX_LIMITS_HEAL_CYCLES times. Convergence typically takes one cycle
+    (stale table) or two (unknown shape: OCPU list, then memory list).
+
+    Raises the underlying AidpApiError unchanged when the error isn't a
+    limits message, nothing new could be learned, or the cycle cap is hit.
+    """
+    for cycle in range(MAX_LIMITS_HEAL_CYCLES + 1):
+        try:
+            return aidp.create_cluster(payload)
+        except AidpApiError as e:
+            if (not _is_limits_validation_error(str(e))
+                    or cycle >= MAX_LIMITS_HEAL_CYCLES):
+                raise
+            learned_lines = learn_limits_and_renormalize(payload, str(e))
+            if not learned_lines:
+                raise  # nothing new / no mutation — a retry would be identical
+            for line in learned_lines:
+                tprint_fn(f"    [shape][WARN]{line}")
+            # "WARN " prefix: Report.summary() counts bare entries as errors;
+            # a SUCCESSFUL recovery is a warning, not an error.
+            report.errors.append(
+                f"WARN shape-limits-learned: create 400 on cluster "
+                f"displayName={payload.get('displayName')!r}; limits file "
+                f"updated from the API error and payload re-normalized "
+                f"(heal cycle {cycle + 1})"
+            )
+    raise RuntimeError("unreachable: heal loop must return or raise")
+
+
+def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
+    """Create a cluster with both recovery mechanisms layered.
+
+    Shape-limits self-healing is handled by _create_with_limits_heal (bounded
+    multi-cycle — see there). This wrapper adds the intel.generic →
+    amd.generic shape-NAME fallback on top:
+
+    `intel.generic` is unverified against AIDP at code-write time (no Intel
+    clusters exist in the workspace we probed to verify shape names; docs
+    mention Intel as a supported family but don't spell the shape string).
     If AIDP rejects the create with "shape is not supported" AND the payload
     used intel.generic, retry with amd.generic per the "when unsure, assume
-    AMD" fallback rule. WARN loudly so operators know the fallback fired.
+    AMD" fallback rule — and that retry is itself heal-capable, so a limits
+    400 on the amd-substituted payload still self-heals. WARN loudly so
+    operators know the fallback fired.
 
     Any other create failure propagates unchanged (fail-loud).
     """
     try:
-        return aidp.create_cluster(payload)
+        return _create_with_limits_heal(aidp, payload, tprint_fn, report)
     except AidpApiError as e:
         msg = str(e).lower()
         used_intel = (
@@ -920,9 +1027,14 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
             or payload.get("workerConfig", {}).get("workerShape") == "intel.generic"
         )
         if used_intel and "shape is not supported" in msg:
-            # Fallback to amd.generic
+            # Fallback to amd.generic. Every shape selector must be replaced:
+            # driverConfig carries BOTH driverShape and driverNodeType (the
+            # cluster-create schema encodes the driver shape in driverNodeType
+            # too) — leaving either behind sends an internally inconsistent
+            # payload with AMD shape fields alongside an Intel selector.
             replaced = []
             for cfg_key, shape_key in (("driverConfig", "driverShape"),
+                                       ("driverConfig", "driverNodeType"),
                                        ("workerConfig", "workerShape")):
                 if payload.get(cfg_key, {}).get(shape_key) == "intel.generic":
                     payload[cfg_key][shape_key] = "amd.generic"
@@ -934,11 +1046,13 @@ def _create_cluster_with_intel_fallback(aidp, payload, tprint_fn, report):
                       f"with amd.generic (replaced: {', '.join(replaced)}). "
                       f"Compute stays x86-class but architecture family "
                       f"differs — review if Intel-specific perf mattered.")
+            # "WARN " prefix: a successful fallback must not inflate the
+            # report's error count (Report.summary() severity convention).
             report.errors.append(
-                f"shape-fallback: intel.generic → amd.generic ({', '.join(replaced)}) "
+                f"WARN shape-fallback: intel.generic → amd.generic ({', '.join(replaced)}) "
                 f"on cluster displayName={payload.get('displayName')!r}"
             )
-            return aidp.create_cluster(payload)
+            return _create_with_limits_heal(aidp, payload, tprint_fn, report)
         raise
 
 
@@ -1029,11 +1143,22 @@ def phase3_create_clusters_and_workflows(
                 continue
 
             # Convert + create. Attach init scripts that were uploaded.
-            conv = convert_dbx_cluster(
-                new_cluster=new_cluster,
-                cluster_display_name=cluster_display,
-                prefix=prefix,
-            )
+            try:
+                conv = convert_dbx_cluster(
+                    new_cluster=new_cluster,
+                    cluster_display_name=cluster_display,
+                    prefix=prefix,
+                )
+            except ShapeCapacityError as e:
+                # The DBX spec asks for more than the AIDP shape can provide.
+                # Fail THIS cluster loudly (never clamp down — that defers
+                # the failure to a runtime OOM) but keep exporting the rest.
+                cluster_create_failed = True
+                tprint(f"    [shape][ERROR] {jc_key}: {e}")
+                cluster_status_msgs.append(f"{jc_key} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/{jc_key}: {e}")
+                continue
             # PR #30: driver + worker shape-mapping decisions so operators see
             # DBX → AIDP node-type conversion before the cluster is created.
             # Ambiguous/family-suffix mappings are prefixed [shape][WARN] by
@@ -1176,6 +1301,15 @@ def phase3_create_clusters_and_workflows(
                         # loudly so the operator can spot a systemic issue.
                         tprint(f"    [baseline] [WARN] baseline lib install on {aidp_key} failed: {e}")
                         report.errors.append(f"baseline-lib-install: {aidp_key}: {e}")
+            except ShapeCapacityError as e:
+                # Self-heal parsed API-stated limits that prove the request
+                # impossible for this shape — fail, never clamp down.
+                cluster_create_failed = True
+                tprint(f"    [shape][ERROR] {jc_key}: {e}")
+                cluster_status_msgs.append(f"{jc_key} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/{jc_key}: {e}")
+                continue
             except AidpApiError as e:
                 cluster_create_failed = True
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
@@ -1219,11 +1353,22 @@ def phase3_create_clusters_and_workflows(
                 continue
             # The full clusters/get response has the same shape that convert_dbx_cluster
             # already understands (autoscale, num_workers, spark_conf, init_scripts, etc.)
-            conv = convert_dbx_cluster(
-                new_cluster=dbx_cluster,
-                cluster_display_name=cluster_display,
-                prefix=prefix,
-            )
+            try:
+                conv = convert_dbx_cluster(
+                    new_cluster=dbx_cluster,
+                    cluster_display_name=cluster_display,
+                    prefix=prefix,
+                )
+            except ShapeCapacityError as e:
+                # Same treatment as the job_clusters loop: fail this cluster
+                # loudly rather than clamp the spec down, keep exporting.
+                tprint(f"    [shape][ERROR] existing_cluster_id {existing_id}: {e}")
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/"
+                    f"existing_cluster_id {existing_id}: {e}")
+                continue
             # PR #30: shape mapping log lines (driver/worker decisions).
             for _line in conv.shape_mapping_log_lines:
                 tprint(f"    {_line}")
@@ -1256,6 +1401,16 @@ def phase3_create_clusters_and_workflows(
                     except AidpApiError as e:
                         tprint(f"    [WARN] library install on {aidp_key} failed: {e}")
                         report.errors.append(f"library-install: {aidp_key}: {e}")
+            except ShapeCapacityError as e:
+                # Self-heal parsed API-stated limits that prove the request
+                # impossible for this shape — fail, never clamp down.
+                tprint(f"    [shape][ERROR] existing_cluster_id {existing_id}: {e}")
+                cluster_status_msgs.append(
+                    f"existing_cluster_id {existing_id} → FAILED (shape capacity: {e})")
+                report.errors.append(
+                    f"ERROR shape-capacity: {aidp_workflow_name}/"
+                    f"existing_cluster_id {existing_id}: {e}")
+                continue
             except AidpApiError as e:
                 tprint(f"    [FAIL] cluster create {target_cluster_name}: {e}")
                 cluster_status_msgs.append(f"existing_cluster_id {existing_id} → FAILED ({e})")
@@ -1531,6 +1686,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cluster-key", default=None,
         help="Reuse an existing AIDP cluster key for ALL tasks instead of creating new ones.",
     )
+    p.add_argument(
+        "--shape-limits-path", default=None,
+        help="Explicit shape-limits table (sets $AIDP_SHAPE_LIMITS_PATH). "
+             "Default resolution: $AIDP_SHAPE_LIMITS_PATH, else the "
+             "committed config/aidp_shape_limits.json.",
+    )
     # Behavior
     p.add_argument("--overwrite", action="store_true",
                    help="Force re-upload of notebooks/files under <target_base> and re-create workflows.")
@@ -1598,6 +1759,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         target_base=target_base, prefix=args.prefix,
     )
     aidp = AidpClient(signer=signer, config=aidp_cfg)
+
+    _gate_rc = _limits_startup_gate(args)
+    if _gate_rc is not None:
+        return _gate_rc
 
     run_id = ph_mod.new_run_id()
     report = Report(
