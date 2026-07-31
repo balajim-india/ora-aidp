@@ -41,3 +41,34 @@ def test_does_not_import_f_qualified_spark_functions():
     result = jm._add_missing_imports(source)
 
     assert result == source
+
+
+def test_does_not_shadow_function_defined_in_same_cell():
+    source = '''def to_date(value):
+    return f"customer:{value}"
+
+result = to_date("2025-11-24")
+'''
+
+    result = jm._add_missing_imports(source)
+
+    assert result == source
+
+
+def test_does_not_shadow_function_defined_in_notebook_or_run_dependency():
+    source = 'result = regexp_replace("customer-value")\n'
+    symbol_scope = {"defined": {"regexp_replace"}}
+
+    result = jm._add_missing_imports(source, symbol_scope)
+
+    assert result == source
+
+
+def test_string_literal_mentions_do_not_trigger_imports():
+    source = '''query = "SELECT to_date(created_at) FROM source"
+message = 'regexp_replace is documented here'
+'''
+
+    result = jm._add_missing_imports(source)
+
+    assert result == source

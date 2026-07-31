@@ -2,25 +2,44 @@
 
 import asyncio
 import builtins
+import importlib.util
 import json
 import os
 import sys
 import types
+from pathlib import Path
+from unittest import mock
 
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+def _load_build_dag():
+    """Load build_dag with temporary dependency stubs.
 
-# build_dag imports the OCI-backed session class at module load time. These
-# tests exercise only the generated scanner code, so keep them independent of
-# the optional OCI SDK.
-if "aidp_executor" not in sys.modules:
+    The stubs must exist only while this private module instance is executed.
+    Leaving them in ``sys.modules`` poisons later tests that need the real
+    ``aidp_executor`` and ``context_tools`` modules.
+    """
     aidp_executor_stub = types.ModuleType("aidp_executor")
     aidp_executor_stub.AIDPSession = object
-    sys.modules["aidp_executor"] = aidp_executor_stub
-if "context_tools" not in sys.modules:
     context_tools_stub = types.ModuleType("context_tools")
     context_tools_stub._unwrap_aidp_text = lambda value: value
-    sys.modules["context_tools"] = context_tools_stub
+
+    source = Path(__file__).resolve().parent.parent / "scripts" / "build_dag.py"
+    spec = importlib.util.spec_from_file_location(
+        "_test_build_dag_trailing_slash_module", source
+    )
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(
+        sys.modules,
+        {
+            "aidp_executor": aidp_executor_stub,
+            "context_tools": context_tools_stub,
+        },
+    ):
+        spec.loader.exec_module(module)
+    return module
+
+
+BUILD_DAG = _load_build_dag()
 
 
 class _ExecutingSession:
@@ -78,8 +97,6 @@ class _ExecutingSession:
 
 
 def test_scan_external_notebook_strips_trailing_slash_before_ipynb():
-    from build_dag import scan_external_notebook
-
     notebook_path = "/Workspace/root.ipynb"
     notebook = {
         "metadata": {"language_info": {"name": "python"}},
@@ -96,7 +113,9 @@ def test_scan_external_notebook_strips_trailing_slash_before_ipynb():
     }
     session = _ExecutingSession(notebook_path, notebook)
 
-    exists, runs = asyncio.run(scan_external_notebook(session, notebook_path))
+    exists, runs = asyncio.run(
+        BUILD_DAG.scan_external_notebook(session, notebook_path)
+    )
 
     assert exists is True
     assert "/Users/koneru.saketh@navi.com/Imports.ipynb" in runs
@@ -106,9 +125,9 @@ def test_scan_external_notebook_strips_trailing_slash_before_ipynb():
 
 
 def test_normalize_ws_path_strips_trailing_slash():
-    from build_dag import _normalize_ws_path
-
     assert (
-        _normalize_ws_path("/Users/koneru.saketh@navi.com/Imports/")
+        BUILD_DAG._normalize_ws_path(
+            "/Users/koneru.saketh@navi.com/Imports/"
+        )
         == "/Workspace/Users/koneru.saketh@navi.com/Imports.ipynb"
     )

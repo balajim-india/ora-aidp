@@ -28,7 +28,16 @@ class ContextCompactor:
         # AIDP_TMP_DIR can point at a per-migration directory created by a
         # different cluster user.  Context compaction is optional, so a stale
         # or inaccessible directory must not abort the entire migration.
-        roots = [os.environ.get("AIDP_TMP_DIR"), "/tmp", tempfile.gettempdir()]
+        tmp_root = tempfile.gettempdir()
+        per_user_root = None
+        if hasattr(os, "getuid"):
+            per_user_root = os.path.join(tmp_root, f"aidp_ctx_{os.getuid()}")
+        roots = [
+            os.environ.get("AIDP_TMP_DIR"),
+            "/tmp",
+            per_user_root,
+            tmp_root,
+        ]
         errors = []
         for root in dict.fromkeys(root for root in roots if root):
             candidate = os.path.join(root, "aidp_context", call_id)

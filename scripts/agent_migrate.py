@@ -493,6 +493,7 @@ def _detect_kernel_global_shadow(code: str):
 # go through the existing cell-text and writer-wrapper sandbox redirects.
 _READ_ONLY_SQL_COMMANDS = frozenset({
     "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE",
+    "REFRESH", "SET",
 })
 _MUTATING_SQL_COMMANDS = frozenset({
     "ALTER", "ANALYZE", "COMMENT", "COPY", "CREATE", "DELETE", "DROP",
@@ -646,8 +647,27 @@ def _detect_run_on_cluster_mutation(code: str):
                     else:
                         bindings[target.id] = value
 
+    parents = {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _SPARK_WRITER_ATTRIBUTES:
+            # ``df.write`` is a property and is used as
+            # ``df.write.mode(...).save(...)``. A direct call ``obj.write(...)``
+            # is therefore not a Spark writer; it is commonly
+            # ``sys.stdout.write(...)`` or a local file handle. Keep bare
+            # ``df.write`` access blocked, and keep writeStream/writeTo
+            # unconditional because they do not collide with stdlib APIs.
+            parent = parents.get(node)
+            if (
+                node.attr == "write"
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+            ):
+                continue
             return (
                 f"BLOCKED: run_on_cluster is strictly read-only; DataFrame "
                 f"`.{node.attr}` writer operations are not allowed. This guard "

@@ -5855,7 +5855,46 @@ def _has_pyspark_function_import(source: str, symbol: str) -> bool:
     return False
 
 
-def _add_missing_imports(source: str) -> str:
+def _python_active_source(source: str) -> str:
+    """Return Python source with comments and string literals masked.
+
+    Regex-only detection treats SQL text and diagnostic messages as real symbol
+    usage. ``tokenize`` keeps executable identifiers while removing those
+    inert mentions. If the candidate is temporarily incomplete, fall back to
+    the conservative legacy stripping rather than failing migration.
+    """
+    import io
+    import tokenize
+
+    masked_types = {tokenize.COMMENT, tokenize.STRING}
+    for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+        token_type = getattr(tokenize, name, None)
+        if token_type is not None:
+            masked_types.add(token_type)
+
+    try:
+        tokens = []
+        for token_info in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token_info.type in masked_types:
+                token_info = tokenize.TokenInfo(
+                    token_info.type,
+                    "",
+                    token_info.start,
+                    token_info.end,
+                    token_info.line,
+                )
+            tokens.append(token_info)
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        active = re.sub(r'#[^\n]*', '', source)
+        active = re.sub(r'"""[\s\S]*?"""', '', active)
+        return re.sub(r"'''[\s\S]*?'''", '', active)
+
+
+def _add_missing_imports(
+    source: str,
+    symbol_scope: Optional[Dict[str, Any]] = None,
+) -> str:
     """Deterministically inject known Databricks implicit imports that AIDP requires.
 
     Checks each known usage pattern against the active (uncommented) source.
@@ -5868,12 +5907,23 @@ def _add_missing_imports(source: str) -> str:
     is_scala = source.lstrip().startswith("%scala")
     lang = "scala" if is_scala else "python"
 
-    # Strip comments for usage detection (same approach as cell_analyzer.py)
-    active = re.sub(r'#[^\n]*', '', source)          # Python line comments
-    active = re.sub(r'//[^\n]*', '', active)          # Scala line comments
-    active = re.sub(r'/\*[\s\S]*?\*/', '', active)    # Scala block comments
-    active = re.sub(r'"""[\s\S]*?"""', '', active)    # Python triple-quoted strings
-    active = re.sub(r"'''[\s\S]*?'''", '', active)    # Python triple-quoted strings
+    if lang == "python":
+        active = _python_active_source(source)
+    else:
+        active = re.sub(r'//[^\n]*', '', source)
+        active = re.sub(r'/\*[\s\S]*?\*/', '', active)
+
+    # Fix 7h's notebook/%run symbol table already knows customer-defined
+    # names. Also scan the candidate itself so direct helper use cannot shadow
+    # a function defined in the same cell.
+    defined_symbols = set((symbol_scope or {}).get("defined", set()))
+    if lang == "python":
+        try:
+            defined_symbols.update(
+                _scan_cells_for_defined_symbols([source]).get("defined", set())
+            )
+        except Exception:
+            pass
 
     imports_to_add = []
     for pattern, import_line, rule_lang in _IMPLICIT_IMPORT_RULES:
@@ -5887,8 +5937,12 @@ def _add_missing_imports(source: str) -> str:
             continue
         pyspark_match = re.fullmatch(
             r"from pyspark\.sql\.functions import ([A-Za-z_]\w*)", import_token)
-        if pyspark_match and _has_pyspark_function_import(source, pyspark_match.group(1)):
-            continue
+        if pyspark_match:
+            symbol = pyspark_match.group(1)
+            if symbol in defined_symbols:
+                continue
+            if _has_pyspark_function_import(source, symbol):
+                continue
         imports_to_add.append(import_line)
 
     if not imports_to_add:
@@ -9171,7 +9225,9 @@ if _p and 'dbutils' in dir():
                     migrated_code = _apply_dbfs_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _fix_path_replace_idempotency(migrated_code)
-                    migrated_code = _add_missing_imports(migrated_code)
+                    migrated_code = _add_missing_imports(
+                        migrated_code, _task_symbol_scope
+                    )
 
                     _path_issues = _validate_migrated_run_paths(migrated_code, MIGRATED_BASE)
                     for _issue in _path_issues:
@@ -9198,7 +9254,9 @@ if _p and 'dbutils' in dir():
                         # No Databricks markers — try as-is on the cluster.
                         # call_fix in the execute+verify+fix loop is the safety
                         # net if the cell still fails for a reason we missed.
-                        migrated_code = _add_missing_imports(_candidate)
+                        migrated_code = _add_missing_imports(
+                            _candidate, _task_symbol_scope
+                        )
                         log.log(f"Cell {i}/{total_cells}: AS_IS_CANDIDATE — no DB markers, will try as-is")
                         if migrated_code != source:
                             migration_notes.append(f"Cell {i}: deterministic transforms only (no Opus)")
@@ -9220,7 +9278,9 @@ if _p and 'dbutils' in dir():
                         migrated_code = _fix_path_replace_idempotency(migrated_code)
                         migrated_code = _detect_table_to_path_regression(source, migrated_code)
                         migrated_code = _detect_path_returning_to_identifier_regression(source, migrated_code)
-                        migrated_code = _add_missing_imports(migrated_code)
+                        migrated_code = _add_missing_imports(
+                            migrated_code, _task_symbol_scope
+                        )
 
                         # Sanity-check the migrated cell for known path-mangling patterns
                         # (doubled MIGRATED_BASE, .ipynb<digit>.ipynb basename mangling,
@@ -10393,7 +10453,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                                 _migrated = _fix_path_replace_idempotency(_migrated)
                                 _migrated = _detect_table_to_path_regression(_src, _migrated)
                                 _migrated = _detect_path_returning_to_identifier_regression(_src, _migrated)
-                                _migrated = _add_missing_imports(_migrated)
+                                _migrated = _add_missing_imports(
+                                    _migrated, _task_symbol_scope
+                                )
                                 _new_cell["source"] = [_migrated]
                             except Exception as _e:
                                 # On any transform error, keep the original cell as-is —

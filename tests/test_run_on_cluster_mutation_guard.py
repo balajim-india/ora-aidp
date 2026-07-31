@@ -55,6 +55,10 @@ spark.sql(query)
     def test_blocks_dataframe_writer(self):
         self.assertIsNotNone(GUARD('df.write.mode("overwrite").saveAsTable("db.t")'))
 
+    def test_allows_regular_write_method_calls(self):
+        self.assertIsNone(GUARD("sys.stdout.write(str(1))"))
+        self.assertIsNone(GUARD("fh.write(data)"))
+
     def test_allows_read_only_sql(self):
         self.assertIsNone(GUARD('spark.sql("SELECT * FROM db.t LIMIT 1").show()'))
 

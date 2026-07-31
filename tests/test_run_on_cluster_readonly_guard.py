@@ -114,6 +114,9 @@ class TestDataFrameWritersBlocked(unittest.TestCase):
             with self.subTest(code=code):
                 self.assert_blocked(code, ".write")
 
+    def test_bare_dataframe_writer_access_is_blocked(self):
+        self.assert_blocked("writer = df.write", ".write")
+
     def test_stream_and_v2_writers(self):
         self.assert_blocked("df.writeStream.format('delta').start('/tmp/t')", ".writeStream")
         self.assert_blocked("df.writeTo('t').append()", ".writeTo")
@@ -156,6 +159,20 @@ SELECT 'DROP TABLE t' AS diagnostic_text
             "df.explain(True)\n"
             "print(df.count())"
         )
+
+    def test_non_spark_write_methods_are_allowed(self):
+        self.assert_allowed("sys.stdout.write(str(1))")
+        self.assert_allowed(
+            "fh = open('/tmp/x', 'w')\n"
+            "fh.write(data)"
+        )
+
+    def test_refresh_and_set_are_allowed_but_cache_is_not(self):
+        self.assert_allowed('spark.sql("REFRESH TABLE db.t")')
+        self.assert_allowed('spark.sql("SET spark.sql.shuffle.partitions=8")')
+        message = detect('spark.sql("CACHE TABLE db.t")')
+        self.assertIsNotNone(message)
+        self.assertIn("CACHE", message)
 
     def test_syntax_error_keeps_normal_path(self):
         self.assert_allowed("spark.sql(")
