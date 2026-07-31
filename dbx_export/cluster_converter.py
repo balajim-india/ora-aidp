@@ -77,6 +77,16 @@ RECOMMENDED_SPARK_CONFIG: Dict[str, str] = {
     "spark.hadoop.fs.oci.client.jersey.default.connector.enabled": "true",
     "spark.hadoop.fs.oci.caching.object.parquet.enabled":      "true",
     "spark.hadoop.fs.oci.caching.object.metadata.enabled":     "true",
+    # Aggressive autoscale defaults — applied at cluster creation so migrated
+    # workloads scale executors up on backlog quickly and release idle ones.
+    # These are AIDP-specific keys (never present on a source DBX cluster), so
+    # the three-tier merge below always injects them as tier-1 defaults.
+    "spark.aidp.compute.autoscale.schedulerBacklogTimeoutSeconds":          "1",
+    "spark.aidp.compute.autoscale.sustainedSchedulerBacklogTimeoutSeconds": "1",
+    "spark.aidp.compute.autoscale.allocation.batchDelayMillis":             "1000",
+    "spark.aidp.compute.autoscale.allocation.batchSize":                    "10",
+    "spark.aidp.compute.autoscale.allocation.maxPendingPods":               "60",
+    "spark.aidp.compute.autoscale.executorIdleTimeoutSeconds":              "600",
 }
 # ─── END: recommended-spark-config ────────────────────────────────────────────
 
