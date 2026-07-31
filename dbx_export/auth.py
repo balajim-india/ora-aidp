@@ -18,12 +18,18 @@ DEFAULT_LAKE_OCID = (
 )
 DEFAULT_WORKSPACE_ID = "e186bf66-f1d4-4f2f-9523-7be9cd714982"
 
+# Legacy 3-letter region codes -> canonical OCI region names. MUST stay in
+# sync with scripts/aidp_executor.py::REGION_MAP: both maps feed
+# region_from_ocid-style helpers whose result selects the AIDP API endpoint
+# (https://aidp.<region>.oci.oraclecloud.com) — if they disagree, the
+# exporter and the migrator resolve the same lake OCID to different control
+# planes. A test asserts they are identical
+# (tests/test_cluster_shape_mapping.py).
 REGION_MAP = {
-    "bom": "ap-mumbai-1",
-    "iad": "us-ashburn-1",
-    "phx": "us-phoenix-1",
-    "lhr": "uk-london-1",
-    "fra": "eu-frankfurt-1",
+    "iad": "us-ashburn-1", "phx": "us-phoenix-1", "fra": "eu-frankfurt-1",
+    "lhr": "uk-london-1", "bom": "ap-mumbai-1", "hyd": "ap-hyderabad-1",
+    "sin": "ap-singapore-1", "nrt": "ap-tokyo-1", "syd": "ap-sydney-1",
+    "gru": "sa-saopaulo-1", "yyz": "ca-toronto-1", "icn": "ap-seoul-1",
 }
 
 
@@ -91,12 +97,19 @@ def get_oci_signer(profile: str = DEFAULT_OCI_PROFILE, config_path: str | None =
 
 
 def region_from_ocid(lake_ocid: str) -> str:
-    """OCID format: ocid1.<rt>.<realm>.<region>.<unique>. parts[3] is region."""
+    """OCID format: ocid1.<rt>.<realm>.<region>.<unique>. parts[3] is region.
+
+    Raises ValueError for malformed OCIDs. The region selects the AIDP API
+    endpoint, so silently defaulting to some region would send a typo'd
+    OCID's requests to the wrong control plane. Fail loud at the source.
+    """
     parts = lake_ocid.split(".")
-    if len(parts) > 3:
+    if len(parts) > 3 and parts[3]:
         region = parts[3]
         return REGION_MAP.get(region, region)
-    return "ap-mumbai-1"
+    raise ValueError(
+        f"malformed lake OCID {lake_ocid!r}: expected "
+        f"'ocid1.<type>.<realm>.<region>.<id>' (cannot derive a region)")
 
 
 def aidp_base_url(lake_ocid: str) -> str:

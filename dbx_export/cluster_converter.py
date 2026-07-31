@@ -12,11 +12,26 @@ fetch and AIDP upload happen elsewhere — this module produces:
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
-from .node_type_catalog import ShapeResolution, format_mapping_log_line, resolve_shape
+from .node_type_catalog import AIDP_SHAPE_GPU, ShapeResolution, format_mapping_log_line, resolve_shape
+
+from .cluster_shape_mapping import (
+    AUTO_TERMINATION_MAX,
+    AUTO_TERMINATION_MIN,
+    MAX_WORKER_COUNT,
+    ShapeCapacityError,
+    ShapeMappingError,
+    _snap_up,
+    apply_learned_limits,
+    load_shape_limits,
+    normalize_shape_config,
+    parse_limits_from_error,
+    update_shape_limits,
+)
 
 # ─── BEGIN: recommended-spark-config (baked into every AIDP cluster we create) ─
 # Introduced 2026-07-20 for Navi migration.
@@ -497,8 +512,9 @@ def _filter_spark_dict(
 # dbx_export/node_type_catalog.py::resolve_shape() which:
 #   - preserves architecture family (ARM → arm.generic, Intel → intel.generic,
 #     AMD → amd.generic, GPU → gpu.a10) instead of collapsing everything to AMD
-#   - preserves exact vCPU / memory from a 54-entry catalog derived from Navi's
-#     real compute-usage report
+#   - preserves exact vCPU / memory from the node-type catalog (derived from
+#     Navi's real compute-usage report + common-family fill-ins; the SINGLE
+#     node-type source of truth — see node_type_catalog.py)
 #   - applies the correct OCPU formula per family (ARM: 1:1, x86/GPU: vCPU/2)
 #   - falls back with a family-suffix parser for unknown DBX types
 #   - flags ambiguous x86-fleet pools (Intel vs AMD undetectable) as WARN
@@ -526,14 +542,211 @@ class ClusterConversion:
     translated_conf: List[Tuple[str, Any, str]] = field(default_factory=list)
 
 
-def _shape_config(res: ShapeResolution) -> Dict[str, int]:
+
+# GPU minimum-config policy (2026-07-31)
+# --------------------------------------
+# AIDP's only GA GPU shape is gpu.a10 (NVIDIA A10). DBX runs on AWS/Azure/GCP
+# with a wide variety of GPU node types (T4, V100, A100, K80, etc.) — the
+# per-GPU compute/memory profile differs significantly between families.
+# Silently mapping DBX-side "8 GPUs / 128 GB" to gpu.a10 with the same numbers
+# risks bringing up an oversized (and very expensive) cluster the customer
+# didn't intend.
+#
+# Policy: on GPU shapes, force the SMALLEST config we know is valid on AIDP
+# (1 GPU / 15 OCPU) and log clearly what DBX asked. Operators can raise the
+# spec in AIDP if the workload truly needs more, but the default is safe.
+_AIDP_GPU_MIN_GPUS = 1
+_AIDP_GPU_MIN_OCPUS = 15
+_AIDP_GPU_MIN_MEMORY_GB = 240   # A10 1x-bundle default; self-heal will correct if wrong
+
+
+def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
+                  limits: Optional[dict]) -> Dict[str, int]:
     """AIDP driver/worker ShapeConfig from a resolved catalog entry.
-    GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0."""
+    GPU shapes need a non-zero `gpus` count; CPU shapes get gpus=0.
+
+    The catalog preserves the DBX vCPU/memory exactly, but AIDP only accepts
+    a discrete set of OCPU counts and, per OCPU count, a discrete list of
+    memory values — the create API rejects anything else with
+    "Invalid ...ShapeConfig.memoryInGBs. Valid values are: [...]" (e.g.
+    amd.generic 4 OCPU allows exactly [32, 64, 128] GB; live-verified
+    2026-07-29/30, table in config/aidp_shape_limits.json). Without snapping,
+    catalog entries like mg-fleet.xlarge (ARM 4 OCPU / 16 GB) are guaranteed
+    create-time 400s. We snap UP onto the nearest valid combo so the workload
+    never gets less than the DBX spec had; a request above the shape maximum
+    raises ShapeCapacityError instead of being clamped down (fail at export
+    time, not as a runtime OOM).
+
+    GPU shapes (gpu.a10) get a special MINIMUM-CONFIG policy — see the module
+    constants and log line below for rationale.
+    """
+    # GPU: always start at the minimum config; operators scale up in AIDP if
+    # needed. See _AIDP_GPU_MIN_* constants above.
+    if res.aidp_shape == AIDP_SHAPE_GPU:
+        log_lines.append(
+            f"  [shape-normalize] {role}: GPU shape — mapped to minimum "
+            f"{AIDP_SHAPE_GPU} config ({_AIDP_GPU_MIN_GPUS} GPU / "
+            f"{_AIDP_GPU_MIN_OCPUS} OCPU / {_AIDP_GPU_MIN_MEMORY_GB} GB). "
+            f"DBX asked for {res.gpus} GPU / {res.ocpus} OCPU / "
+            f"{res.memory_gb} GB — GPU is costly, so we default to minimum. "
+            f"Adjust manually in AIDP if higher capacity is needed."
+        )
+        return {
+            "ocpus": _AIDP_GPU_MIN_OCPUS,
+            "gpus": _AIDP_GPU_MIN_GPUS,
+            "memoryInGBs": _AIDP_GPU_MIN_MEMORY_GB,
+        }
+
+    try:
+        norm = normalize_shape_config(
+            res.ocpus, res.memory_gb, shape=res.aidp_shape, gpus=res.gpus,
+            limits=limits)
+    except ShapeCapacityError:
+        # The table KNOWS this shape and says the request is impossible —
+        # never pass it through; the caller fails this cluster loudly.
+        raise
+    except ShapeMappingError:
+        # No limits table for this shape — pass through (self-heal on 400
+        # will populate it if AIDP rejects).
+        log_lines.append(
+            f"  [shape-normalize] {role}: no validity table for "
+            f"{res.aidp_shape} — {res.ocpus} OCPU / {res.memory_gb} GB "
+            f"passed through unvalidated")
+        return {"ocpus": res.ocpus, "gpus": res.gpus, "memoryInGBs": res.memory_gb}
+    if norm.was_adjusted:
+        log_lines.append(f"  [shape-normalize] {role}: {norm.describe()}")
     return {
-        "ocpus": res.ocpus,
+        "ocpus": norm.ocpus,
         "gpus": res.gpus,
-        "memoryInGBs": res.memory_gb,
+        "memoryInGBs": norm.memory_gb,
     }
+
+
+def learn_limits_and_renormalize(payload: Dict[str, Any],
+                                 error_text: str) -> List[str]:
+    """Self-heal a create payload after a shape-validation 400.
+
+    The limits file can lag reality (AIDP platform update, or a shape with
+    no table yet like gpu.a10). When the create API rejects a payload, its
+    400 message states the truth ("Invalid ...ShapeConfig.memoryInGBs.
+    Valid values are: [32, 64, 128]."). This function:
+
+      1. parses the learned facts out of ``error_text`` for the role the
+         error names (driverShapeConfig vs executorShapeConfig — AIDP's name
+         for the worker side),
+      2. persists list-type facts into the limits store (precedence:
+         explicit path > $AIDP_SHAPE_LIMITS_PATH > the committed global
+         table) so every later cluster benefits,
+      3. applies the learned facts DIRECTLY to both roles' shape configs in
+         ``payload`` — direct application (not full re-normalization) so that
+         partial knowledge is still used: an OCPU-only error snaps OCPUs even
+         when no memory table exists yet for that shape; the memory list for
+         the new OCPU count then arrives on the next 400, converging in at
+         most two heal cycles.
+
+    Retry contract: returns non-empty log lines ONLY when the payload
+    actually changed. Learning/persisting alone never justifies a retry —
+    an unchanged payload would just produce the identical 400 again. An
+    empty return means the caller must re-raise the original error.
+    """
+    is_driver_err = "driverShapeConfig" in error_text
+    role_key, shape_key, cfg_key = (
+        ("driverConfig", "driverShape", "driverShapeConfig") if is_driver_err
+        else ("workerConfig", "workerShape", "workerShapeConfig"))
+    shape = payload[role_key][shape_key]
+    err_ocpus = payload[role_key][cfg_key].get("ocpus")
+
+    learned = parse_limits_from_error(error_text, ocpus=err_ocpus)
+    if not learned:
+        return []
+
+    lines: List[str] = []
+
+    # Persist list-type knowledge (valid OCPU counts / memory lists) via the
+    # interprocess-safe transaction: parallel exporters self-heal into the
+    # same file, and a plain load->apply->save here would let them lose each
+    # other's learned values. Bounds (memory_gb_min/max) are payload-level
+    # only: the table model has no consumer for them and the global floor is
+    # already encoded in cluster_shape_mapping.
+    state = {"changed": False}
+
+    def _apply(current_limits: dict) -> None:
+        state["changed"] = apply_learned_limits(
+            current_limits, shape, err_ocpus, learned)
+
+    def _mark_partial(current_meta: dict, _limits_after: dict) -> dict:
+        # Self-heal learns single facts from create errors — it never proves
+        # a full shape sweep. When a learned fact CHANGED the stored table,
+        # the shape is recorded as PARTIAL — even if a probe sweep had marked
+        # it verified: the API just contradicted the stored data, which is
+        # proof the verification is STALE (platform change). Keeps the
+        # table's provenance honest for anyone auditing where values came from.
+        if not state["changed"]:
+            return {}
+        verification = dict(current_meta.get("verification") or {})
+        was_verified = (verification.get(shape) or {}).get("status") == "verified"
+        verification[shape] = {"status": "partial",
+                               "date": time.strftime("%Y-%m-%d"),
+                               "source": ("self-heal (stale verified table)"
+                                          if was_verified else "self-heal")}
+        return {"verification": verification}
+
+    limits = update_shape_limits(_apply, meta_updates=_mark_partial)
+    if state["changed"]:
+        lines.append(f"  [shape-learn] {shape}: learned {learned} from "
+                     f"create-API 400; limits file updated")
+
+    mutated = False
+    for r_key, s_key, c_key, role in (
+            ("driverConfig", "driverShape", "driverShapeConfig", "driver"),
+            ("workerConfig", "workerShape", "workerShapeConfig", "worker")):
+        if payload[r_key][s_key] != shape:
+            continue  # learned facts are shape-specific
+        c = payload[r_key][c_key]
+        before = (c["ocpus"], c["memoryInGBs"])
+
+        # 1) Direct application of the learned facts (partial-table safe).
+        if "ocpus_valid" in learned and c["ocpus"] not in learned["ocpus_valid"]:
+            c["ocpus"] = _snap_up(c["ocpus"], learned["ocpus_valid"])
+        if ("memory_valid_values" in learned
+                and before[0] == err_ocpus and c["ocpus"] == err_ocpus
+                and c["memoryInGBs"] not in learned["memory_valid_values"]):
+            # The memory list is specific to the OCPU count the error was
+            # about — only apply it to a role still at that count.
+            c["memoryInGBs"] = _snap_up(c["memoryInGBs"],
+                                        learned["memory_valid_values"])
+        if "memory_gb_min" in learned and c["memoryInGBs"] < learned["memory_gb_min"]:
+            c["memoryInGBs"] = learned["memory_gb_min"]
+        if "memory_gb_max" in learned and c["memoryInGBs"] > learned["memory_gb_max"]:
+            # Same invariant as normalize_shape_config: never hand the
+            # workload less than it asked for — fail instead of clamping.
+            raise ShapeCapacityError(
+                f"{role}: {c['memoryInGBs']:g} GB exceeds the API-stated "
+                f"maximum of {learned['memory_gb_max']} GB for '{shape}'")
+
+        # 2) Best-effort full normalization on top, now that the persisted
+        # table may cover this shape — harmonizes with any previously
+        # learned facts. Shapes still lacking a usable table keep the
+        # directly-applied values from step 1.
+        try:
+            norm = normalize_shape_config(
+                c["ocpus"], c["memoryInGBs"], shape=shape,
+                gpus=c.get("gpus", 0), limits=limits)
+            c["ocpus"], c["memoryInGBs"] = norm.ocpus, norm.memory_gb
+        except ShapeCapacityError:
+            raise  # impossible request — never downgrade silently
+        except ShapeMappingError:
+            pass
+
+        if (c["ocpus"], c["memoryInGBs"]) != before:
+            mutated = True
+            lines.append(
+                f"  [shape-learn] {role}: {before[0]} OCPU / {before[1]} GB "
+                f"-> {c['ocpus']} OCPU / {c['memoryInGBs']} GB")
+
+    if not mutated:
+        return []  # identical payload -> identical 400; caller must re-raise
+    return lines
 
 
 def convert_dbx_cluster(
@@ -637,6 +850,77 @@ def convert_dbx_cluster(
         spark_conf[_k] = _rec_v
     # ─── END: recommended-spark-config merge + auto-heal ──────────────────
 
+    # Worker counts vs AIDP's live-verified bound (maxWorkerCount <= 2000,
+    # per the API's own 400 message). Same test as per-node OCPU/memory —
+    # "can delivering less silently break the workload?" — but the answer
+    # differs by field:
+    #   - minWorkerCount is a GUARANTEE (a provision): a floor above 2000
+    #     cannot be satisfied -> fail, never quietly run smaller.
+    #   - a FIXED size (DBX num_workers, no autoscale) is a steady-state
+    #     request: >2000 cannot be satisfied -> fail.
+    #   - an AUTOSCALE CEILING is an allowance, not a provision: capping it
+    #     at 2000 changes nothing until the job tries to scale past it, and
+    #     then it only degrades throughput (per-task memory is untouched)
+    #     -> clamp and log.
+    #   - min > max as given is invalid input (DBX itself rejects it at
+    #     creation; only corrupt/hand-edited specs) -> fail.
+    min_workers = int(min_workers)
+    max_workers = int(max_workers)
+    if min_workers > MAX_WORKER_COUNT:
+        raise ShapeCapacityError(
+            f"minWorkerCount {min_workers} exceeds AIDP's maximum of "
+            f"{MAX_WORKER_COUNT} workers — the spec's guaranteed floor "
+            f"cannot be satisfied; lower min_workers or split the workload")
+    if max_workers > MAX_WORKER_COUNT:
+        if not autoscale:
+            raise ShapeCapacityError(
+                f"num_workers {max_workers} exceeds AIDP's maximum of "
+                f"{MAX_WORKER_COUNT} workers — a fixed-size cluster this "
+                f"large cannot be satisfied; reduce it or use autoscale")
+        shape_log_lines.append(
+            f"  [shape-normalize] autoscale maxWorkerCount {max_workers} -> "
+            f"{MAX_WORKER_COUNT} (AIDP maximum; ceiling is an allowance, "
+            f"not a provision)")
+        max_workers = MAX_WORKER_COUNT
+    if min_workers > max_workers:
+        raise ShapeCapacityError(
+            f"min_workers {min_workers} > max_workers {max_workers} is an "
+            f"invalid autoscale range (DBX itself rejects it) — fix the "
+            f"cluster spec")
+
+    # autoTerminationMinutes policy on AIDP (2026-07-31):
+    #   DBX 0 or missing → AIDP minimum (15 min). NEVER pass "always on".
+    #   DBX in [1, 14]   → clamp UP to AIDP minimum (15 min).
+    #   DBX in [15, 44640] → passed through.
+    #   DBX > 44640      → clamp DOWN to AIDP maximum.
+    # Rationale: DBX-side "always on" (0) usually reflects an interactive DBX
+    # cluster left running for convenience — that intent does NOT translate to
+    # exported AIDP clusters (cost hygiene). Operators can raise the value
+    # deliberately in AIDP if a specific export truly needs longer sessions.
+    # AIDP effective range is [15, 44640] (live-verified business rule —
+    # the schema claims [5, 59940] but a stricter layer rejects outside
+    # 15..44640 with "Please set an idle timeout between 15 minutes and
+    # 44640 minutes only").
+    _dbx_att = new_cluster.get("autotermination_minutes")
+    if not _dbx_att:  # 0 or None (missing) -> force AIDP minimum
+        auto_termination = AUTO_TERMINATION_MIN
+        _dbx_att_display = "0 (never)" if _dbx_att == 0 else "not set"
+        shape_log_lines.append(
+            f"  [shape-normalize] DBX autotermination_minutes={_dbx_att_display} "
+            f"-> forcing AIDP minimum {AUTO_TERMINATION_MIN} min "
+            f"(policy: never export always-on clusters)")
+    else:
+        auto_termination = min(AUTO_TERMINATION_MAX, max(AUTO_TERMINATION_MIN, int(_dbx_att)))
+        if auto_termination != int(_dbx_att):
+            shape_log_lines.append(
+                f"  [shape-normalize] autoTerminationMinutes {_dbx_att} -> "
+                f"{auto_termination} (AIDP allows [{AUTO_TERMINATION_MIN}, "
+                f"{AUTO_TERMINATION_MAX}])")
+
+    # One table read per conversion: driver and worker snap against the same
+    # snapshot ({} -> None keeps normalize's missing-table pass-through).
+    _limits_snapshot = load_shape_limits(required=False) or None
+
     aidp_payload: Dict[str, Any] = {
         "displayName": name,
         "description": f"Exported from DBX cluster: {cluster_display_name}",
@@ -644,19 +928,16 @@ def convert_dbx_cluster(
         "driverConfig": {
             "driverNodeType": driver_res.aidp_shape,
             "driverShape": driver_res.aidp_shape,
-            "driverShapeConfig": _shape_config(driver_res),
+            "driverShapeConfig": _shape_config(driver_res, shape_log_lines,
+                                               "driver", _limits_snapshot),
         },
         "workerConfig": {
             "workerShape": worker_res.aidp_shape,
-            "workerShapeConfig": _shape_config(worker_res),
-            "minWorkerCount": int(min_workers),
-            "maxWorkerCount": int(max_workers),
+            "workerShapeConfig": _shape_config(worker_res, shape_log_lines,
+                                               "worker", _limits_snapshot),
+            "minWorkerCount": min_workers,
+            "maxWorkerCount": max_workers,
         },
-        # Default auto-termination to 30 min when DBX cluster has none — a
-        # freshly-created AIDP cluster from an export sits idle by default
-        # (the migrated workflow hasn't been triggered yet); a shorter idle
-        # window avoids leaving compute running unattended.
-        "autoTerminationMinutes": new_cluster.get("autotermination_minutes", 30),
         "clusterRuntimeConfig": {
             "type": "SPARK",
             "sparkVersion": AIDP_SPARK_VERSION,
@@ -665,6 +946,10 @@ def convert_dbx_cluster(
             "initScripts": [],  # filled in later, after init scripts are uploaded
         },
     }
+
+    # After the policy above, auto_termination is always a value in
+    # [AUTO_TERMINATION_MIN, AUTO_TERMINATION_MAX] — always send it.
+    aidp_payload["autoTerminationMinutes"] = auto_termination
 
     # Collect init script refs for later upload/translation.
     init_refs: List[str] = []

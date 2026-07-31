@@ -92,6 +92,27 @@ DBX_NODE_CATALOG: Dict[str, Dict[str, Any]] = {
     "r8g.4xlarge":      {"arch": "ARM", "vcpu": 16, "mem_gb": 128},
 
     # ═══ Intel — OCPU = ceil(vCPU/2) ═════════════════════════════════
+    "i3.xlarge":        {"arch": "Intel", "vcpu": 4,  "mem_gb": 30.5},
+    "i3.2xlarge":       {"arch": "Intel", "vcpu": 8,  "mem_gb": 61},
+    "i3.4xlarge":       {"arch": "Intel", "vcpu": 16, "mem_gb": 122},
+    "i3.8xlarge":       {"arch": "Intel", "vcpu": 32, "mem_gb": 244},
+    "i3en.xlarge":      {"arch": "Intel", "vcpu": 4,  "mem_gb": 32},
+    "i3en.2xlarge":     {"arch": "Intel", "vcpu": 8,  "mem_gb": 64},
+    "m5.large":         {"arch": "Intel", "vcpu": 2,  "mem_gb": 8},
+    "m5.xlarge":        {"arch": "Intel", "vcpu": 4,  "mem_gb": 16},
+    "m5.2xlarge":       {"arch": "Intel", "vcpu": 8,  "mem_gb": 32},
+    "m5.4xlarge":       {"arch": "Intel", "vcpu": 16, "mem_gb": 64},
+    "m5.8xlarge":       {"arch": "Intel", "vcpu": 32, "mem_gb": 128},
+    "m5d.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 16},
+    "m5d.2xlarge":      {"arch": "Intel", "vcpu": 8,  "mem_gb": 32},
+    "m5d.4xlarge":      {"arch": "Intel", "vcpu": 16, "mem_gb": 64},
+    "c5.xlarge":        {"arch": "Intel", "vcpu": 4,  "mem_gb": 8},
+    "c5.2xlarge":       {"arch": "Intel", "vcpu": 8,  "mem_gb": 16},
+    "c5.4xlarge":       {"arch": "Intel", "vcpu": 16, "mem_gb": 32},
+    "r5.large":         {"arch": "Intel", "vcpu": 2,  "mem_gb": 16},
+    "r5.4xlarge":       {"arch": "Intel", "vcpu": 16, "mem_gb": 128},
+    "r5d.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 32},
+    "r5d.2xlarge":      {"arch": "Intel", "vcpu": 8,  "mem_gb": 64},
     "r5.xlarge":        {"arch": "Intel", "vcpu": 4,  "mem_gb": 32},
     "r5.2xlarge":       {"arch": "Intel", "vcpu": 8,  "mem_gb": 64},
     "r5.8xlarge":       {"arch": "Intel", "vcpu": 32, "mem_gb": 256},
@@ -101,7 +122,13 @@ DBX_NODE_CATALOG: Dict[str, Dict[str, Any]] = {
     "r7i.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 32},
     "c5n.xlarge":       {"arch": "Intel", "vcpu": 4,  "mem_gb": 10},
     "c6i.2xlarge":      {"arch": "Intel", "vcpu": 8,  "mem_gb": 16},
-    "c6i.24xlarge":     {"arch": "Intel", "vcpu": 96, "mem_gb": 192},
+    # c6i.24xlarge IS Intel silicon (arch records the DBX-side fact), but
+    # its 48 OCPUs exceed AIDP intel.generic's 32-OCPU ceiling — the
+    # override targets amd.generic (x86 too, 64 OCPU max) so the capacity
+    # fits, per the same "when unsure, assume AMD" rule as the runtime
+    # intel→amd fallback. Snaps to 64 OCPU / 256 GB.
+    "c6i.24xlarge":     {"arch": "Intel", "vcpu": 96, "mem_gb": 192,
+                         "aidp_shape_override": "amd.generic"},
 
     # ═══ GPU (NVIDIA) — mapped to gpu.a10 with per-node gpu count ════
     "g4dn.xlarge":      {"arch": "GPU", "vcpu": 4,   "mem_gb": 16,  "gpus": 1, "gpu_model": "T4"},
@@ -234,11 +261,21 @@ def resolve_shape(node_type_id: Optional[str]) -> ShapeResolution:
         gpus = entry.get("gpus", 0)
         gpu_model = entry.get("gpu_model")
         ambiguous = bool(entry.get("ambiguous"))
-        shape = ARCH_TO_AIDP_SHAPE[arch]
+        # arch records the DBX-side FACT (what the AWS node actually was);
+        # aidp_shape_override records a per-entry TARGET decision when the
+        # arch-derived shape can't host the node (e.g. c6i.24xlarge's
+        # 48 OCPUs exceed intel.generic's ceiling). Keeping the two apart
+        # keeps the mapping log's source identity truthful.
+        override = entry.get("aidp_shape_override")
+        shape = override or ARCH_TO_AIDP_SHAPE[arch]
         ocpus = _ocpu_from_vcpu(vcpu, arch)
         if ambiguous:
             note = (f"catalog match, x86-fleet — Intel vs AMD not identifiable; "
                     f"defaulted to AMD per unknown-x86 rule")
+        elif override:
+            note = (f"catalog match; exact vCPU/memory preserved; shape "
+                    f"overridden to {override} ({arch}-derived shape cannot "
+                    f"host this node's capacity)")
         else:
             note = "catalog match; exact vCPU/memory preserved"
         return ShapeResolution(
