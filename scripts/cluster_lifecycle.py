@@ -15,6 +15,7 @@ Uses the private AIDP data plane APIs:
 
 import asyncio
 import os
+import re
 import sys
 import time
 
@@ -835,6 +836,66 @@ async def _mirror_source_tree(session, mirror_src: str, mirror_dst: str,
         return True
     print(f"[cluster-lifecycle] Mirror failed: {info.get('error', 'unknown')}", flush=True)
     return False
+
+
+# ── Runtime version pre-flight ───────────────────────────────────────────────
+# The AIDP stock cluster image ships pandas 3.0.x + numpy 2.x. On that combo,
+# pandas backs string columns (and even the column Index) with ArrowStringArray;
+# any read_csv / .apply / .astype(object) on a string column then dies with a
+# cryptic `TypeError: Cannot interpret 'dtype('O')'` deep inside pandas — 100+
+# cells into a migration, with no hint at the real cause. default_requirements.txt
+# pins pandas==2.2.3 to avoid it, but that install can silently fail to take
+# effect (observed 2026-07-31 on a dbx_export-created cluster that came up on
+# pandas 3.0.5 despite the pin). This pre-flight verifies the pin actually landed
+# BEFORE the migration runs, turning a multi-hour undiagnosable failure into one
+# actionable line.
+_PANDAS_MAX_MAJOR_EXCLUSIVE = 3  # pandas >= 3.0 triggers the ArrowString defect
+
+
+def _pandas_pin_violation(version_str: str):
+    """Return a remediation message if the cluster's pandas is unsupported
+    (major >= 3), else None. Pure/testable — no cluster I/O. Unparseable input
+    returns None (don't block on a version string we can't read)."""
+    try:
+        major = int(str(version_str).strip().split(".")[0])
+    except (ValueError, AttributeError, IndexError):
+        return None
+    if major >= _PANDAS_MAX_MAJOR_EXCLUSIVE:
+        return (
+            f"cluster pandas {version_str} >= {_PANDAS_MAX_MAJOR_EXCLUSIVE}.0 — the "
+            f"pinned pandas==2.2.3 did NOT take effect. Migrated notebooks that "
+            f"read CSVs / call .apply on string columns will fail with "
+            f"'TypeError: Cannot interpret dtype(O)' (ArrowStringArray). Remediation: "
+            f"install /Workspace/migration-dependencies/default_requirements.txt as a "
+            f"cluster library and restart the cluster before migrating."
+        )
+    return None
+
+
+async def verify_runtime_pins(cluster_id: str, session, timeout: int = 60):
+    """Pre-flight: confirm the live cluster honors the pandas pin (pandas < 3.0).
+
+    Returns (ok: bool, message: str). Non-fatal by design — logs a loud WARN so
+    the operator sees the problem up front instead of a cryptic dtype error
+    mid-migration. Undeterminable version -> treated as OK (never blocks on a
+    reading we couldn't parse)."""
+    from aidp_executor import format_outputs
+    code = (
+        "import pandas as _p\n"
+        "print('__AIDP_PANDAS_VER__' + _p.__version__ + '__END__')\n"
+    )
+    result = await session.execute(code, timeout=timeout)
+    output = format_outputs(result.get("outputs", []))
+    m = re.search(r"__AIDP_PANDAS_VER__(.+?)__END__", output)
+    if not m:
+        return (True, "")
+    ver = m.group(1).strip()
+    msg = _pandas_pin_violation(ver)
+    if msg:
+        print(f"[cluster-lifecycle][WARN] {msg}", flush=True)
+        return (False, msg)
+    print(f"[cluster-lifecycle] pandas {ver} OK (pin honored)", flush=True)
+    return (True, "")
 
 
 async def ensure_requirements_installed(

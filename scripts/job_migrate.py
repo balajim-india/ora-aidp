@@ -12618,6 +12618,7 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                     ensure_cluster_running,
                     ensure_aidp_compat_installed,
                     ensure_baseline_jars_installed,
+                    verify_runtime_pins,
                 )
                 # Stage baseline JARs BEFORE starting so they load on JVM boot.
                 await ensure_baseline_jars_installed(task_cluster)
@@ -12633,6 +12634,12 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                 for _bs in _bootstrap_snippets:
                     await session.execute(_bs, timeout=30)
                     session.register_bootstrap(_bs)
+                # Pre-flight: confirm the pandas pin (==2.2.3) actually took on this
+                # cluster. Stock AIDP image pandas 3.0.x breaks read_csv/.apply with a
+                # cryptic ArrowString dtype('O') error mid-migration; surface it now.
+                _pins_ok, _pins_msg = await verify_runtime_pins(task_cluster, session)
+                if not _pins_ok:
+                    tprint(f"  [WARN] runtime pin check: {_pins_msg}")
                 tprint(f"  Cluster {task_cluster[:12]}... ready.")
             elif task_cluster != session.cluster_id:
                 tprint(f"  Switching cluster: {session.cluster_id[:12]}... -> {task_cluster[:12]}...")
