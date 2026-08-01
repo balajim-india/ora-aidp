@@ -10802,6 +10802,31 @@ MIGRATED_BASE = f"{OUTPUT_BASE}/notebooks"  # default, overridden per job
 # Track what's been migrated: path -> migrated_path
 _migration_cache: Dict[str, str] = {}
 
+# Clusters whose runtime pins (pandas/numpy) have been verified this run, so the
+# check fires once per distinct cluster (first task AND every cluster switch)
+# without re-running on every task pinned to the same cluster.
+_runtime_pins_checked: set = set()
+
+
+async def _verify_cluster_runtime_pins(task_cluster: str, session) -> None:
+    """Verify (once per cluster) that the migration cluster honors the pinned
+    triad. Fail-fast on a violation — a wrong pandas silently corrupts the
+    migration ~100 cells in. Set AIDP_NO_STRICT_RUNTIME_PINS=1 to downgrade the
+    abort to a WARN (mirrors the AIDP_NO_AGGRESSIVE_AUTOSCALE opt-out from #42)."""
+    if task_cluster in _runtime_pins_checked:
+        return
+    from cluster_lifecycle import verify_runtime_pins
+    status, msg = await verify_runtime_pins(task_cluster, session)
+    _runtime_pins_checked.add(task_cluster)
+    if status == "violation":
+        if os.environ.get("AIDP_NO_STRICT_RUNTIME_PINS") == "1":
+            tprint(f"  [WARN] runtime pin check on {task_cluster[:12]}: {msg} "
+                   f"(continuing — AIDP_NO_STRICT_RUNTIME_PINS=1)")
+        else:
+            raise RuntimeError(
+                f"Cluster {task_cluster[:12]} runtime pin check failed — {msg} "
+                f"(override with AIDP_NO_STRICT_RUNTIME_PINS=1)")
+
 # ─── notebook.run child inlining cache (2026-07-21) ────────────────────────
 # Tracks which notebook.run child paths have been inlined (executed + fixed
 # in the parent kernel) at least once during this job. First encounter of a
@@ -12618,10 +12643,15 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                     ensure_cluster_running,
                     ensure_aidp_compat_installed,
                     ensure_baseline_jars_installed,
-                    verify_runtime_pins,
+                    ensure_pinned_requirements_installed,
                 )
-                # Stage baseline JARs BEFORE starting so they load on JVM boot.
+                # Stage baseline JARs + the pinned runtime triad BEFORE starting so
+                # they take effect on boot (no restart needed). Installing
+                # default_requirements.txt here is the CURE for the root cause: the
+                # cluster otherwise keeps stock pandas 3.0.x and migrations die with
+                # a cryptic ArrowString dtype('O') error ~100 cells in.
                 await ensure_baseline_jars_installed(task_cluster)
+                await ensure_pinned_requirements_installed(task_cluster)
                 await ensure_cluster_running(task_cluster)
                 await ensure_aidp_compat_installed(task_cluster)
                 await session.connect(cluster_id=task_cluster,
@@ -12634,17 +12664,16 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
                 for _bs in _bootstrap_snippets:
                     await session.execute(_bs, timeout=30)
                     session.register_bootstrap(_bs)
-                # Pre-flight: confirm the pandas pin (==2.2.3) actually took on this
-                # cluster. Stock AIDP image pandas 3.0.x breaks read_csv/.apply with a
-                # cryptic ArrowString dtype('O') error mid-migration; surface it now.
-                _pins_ok, _pins_msg = await verify_runtime_pins(task_cluster, session)
-                if not _pins_ok:
-                    tprint(f"  [WARN] runtime pin check: {_pins_msg}")
+                # GUARD: fail-fast if the pin still didn't take (verifies the cure).
+                await _verify_cluster_runtime_pins(task_cluster, session)
                 tprint(f"  Cluster {task_cluster[:12]}... ready.")
             elif task_cluster != session.cluster_id:
                 tprint(f"  Switching cluster: {session.cluster_id[:12]}... -> {task_cluster[:12]}...")
                 await session.switch_cluster(task_cluster,
                                              session_name=f"aidp_mig_{job_name}_{task_key}")
+                # Same silent-pin failure can bite any cluster past the first —
+                # verify the switched-to cluster too (once per distinct cluster).
+                await _verify_cluster_runtime_pins(task_cluster, session)
                 tprint(f"  Cluster {task_cluster[:12]}... ready.")
 
             # Ensure the write-redirect sandbox schema on THIS task's (now live)

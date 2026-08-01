@@ -39,6 +39,12 @@ OCI_PROFILE = "DEFAULT"
 # matches the path we expect on the cluster.
 AIDP_COMPAT_DEPS_DIR = "/Workspace/migration-dependencies"
 
+# The pinned runtime triad (pandas==2.2.3, numpy==1.26.4, pyarrow==12.0.1) lives
+# in this requirements file. It MUST be installed on every migration cluster —
+# otherwise the cluster keeps the stock image's pandas 3.0.x / numpy 2.x, which
+# breaks read_csv/.apply on string columns (ArrowStringArray dtype('O') error).
+DEFAULT_REQUIREMENTS_PATH = f"{AIDP_COMPAT_DEPS_DIR}/default_requirements.txt"
+
 # Read the target version from aidp_compat/__init__.py by direct file scan —
 # same approach setup.py uses. This avoids importing the aidp_compat package
 # (which pulls in pyspark/DBUtils/taurus shims not needed for version lookup
@@ -838,64 +844,115 @@ async def _mirror_source_tree(session, mirror_src: str, mirror_dst: str,
     return False
 
 
-# ── Runtime version pre-flight ───────────────────────────────────────────────
+# ── Runtime version pin: install (cure) + verify (guard) ─────────────────────
 # The AIDP stock cluster image ships pandas 3.0.x + numpy 2.x. On that combo,
 # pandas backs string columns (and even the column Index) with ArrowStringArray;
 # any read_csv / .apply / .astype(object) on a string column then dies with a
 # cryptic `TypeError: Cannot interpret 'dtype('O')'` deep inside pandas — 100+
-# cells into a migration, with no hint at the real cause. default_requirements.txt
-# pins pandas==2.2.3 to avoid it, but that install can silently fail to take
-# effect (observed 2026-07-31 on a dbx_export-created cluster that came up on
-# pandas 3.0.5 despite the pin). This pre-flight verifies the pin actually landed
-# BEFORE the migration runs, turning a multi-hour undiagnosable failure into one
-# actionable line.
+# cells into a migration, with no hint at the real cause.
+#
+# ROOT CAUSE (evidenced 2026-07-31): default_requirements.txt (which pins the
+# triad) was NEVER attached to the failing cluster — only per-job
+# job_requirements.txt (no pandas pin) was — so the cluster kept stock pandas
+# 3.0.5. The cure is to install default_requirements.txt on the cluster; the
+# guard verifies it actually took before the migration runs.
 _PANDAS_MAX_MAJOR_EXCLUSIVE = 3  # pandas >= 3.0 triggers the ArrowString defect
+_NUMPY_MAX_MAJOR_EXCLUSIVE = 2   # triad pins numpy==1.26.4; numpy >= 2.0 is part of the defect
 
 
-def _pandas_pin_violation(version_str: str):
-    """Return a remediation message if the cluster's pandas is unsupported
-    (major >= 3), else None. Pure/testable — no cluster I/O. Unparseable input
-    returns None (don't block on a version string we can't read)."""
-    try:
-        major = int(str(version_str).strip().split(".")[0])
-    except (ValueError, AttributeError, IndexError):
+def _runtime_pin_violation(pandas_ver, numpy_ver=None):
+    """Return a remediation message if the cluster's pandas (>=3) or numpy (>=2)
+    is unsupported, else None. Pure/testable — no cluster I/O. Unparseable
+    versions are ignored (never block on a reading we can't read)."""
+    def _major(v):
+        try:
+            return int(str(v).strip().split(".")[0])
+        except (ValueError, AttributeError, IndexError):
+            return None
+    problems = []
+    pm = _major(pandas_ver)
+    if pm is not None and pm >= _PANDAS_MAX_MAJOR_EXCLUSIVE:
+        problems.append(f"pandas {pandas_ver} (>= {_PANDAS_MAX_MAJOR_EXCLUSIVE}.0)")
+    nm = _major(numpy_ver)
+    if numpy_ver is not None and nm is not None and nm >= _NUMPY_MAX_MAJOR_EXCLUSIVE:
+        problems.append(f"numpy {numpy_ver} (>= {_NUMPY_MAX_MAJOR_EXCLUSIVE}.0)")
+    if not problems:
         return None
-    if major >= _PANDAS_MAX_MAJOR_EXCLUSIVE:
-        return (
-            f"cluster pandas {version_str} >= {_PANDAS_MAX_MAJOR_EXCLUSIVE}.0 — the "
-            f"pinned pandas==2.2.3 did NOT take effect. Migrated notebooks that "
-            f"read CSVs / call .apply on string columns will fail with "
-            f"'TypeError: Cannot interpret dtype(O)' (ArrowStringArray). Remediation: "
-            f"install /Workspace/migration-dependencies/default_requirements.txt as a "
-            f"cluster library and restart the cluster before migrating."
-        )
-    return None
+    return (
+        f"cluster has {' and '.join(problems)} — the pinned triad "
+        f"(pandas==2.2.3, numpy==1.26.4, pyarrow==12.0.1) did NOT take effect. "
+        f"read_csv / .apply on string columns will fail with "
+        f"'TypeError: Cannot interpret dtype(O)' (ArrowStringArray). Remediation: "
+        f"install {DEFAULT_REQUIREMENTS_PATH} as a cluster library and restart."
+    )
+
+
+async def ensure_pinned_requirements_installed(cluster_id: str, timeout: int = 600):
+    """CURE: install default_requirements.txt (the pinned triad) as a cluster
+    library so the cluster boots with pandas==2.2.3 instead of the stock 3.0.x.
+    Idempotent — no-op if already attached & healthy. Call BEFORE cluster start
+    (like baseline JARs) so the pin takes effect on boot, no restart needed."""
+    def _is_pin_lib(p):
+        return "default_requirements.txt" in str(p)
+    libs = get_installed_libraries(cluster_id)
+    healthy = next((l for l in libs if _is_pin_lib(l.get("path", ""))
+                    and l.get("status", "") in ("INSTALLED", "RESOLVED")), None)
+    if healthy is not None:
+        print(f"[cluster-lifecycle] pinned requirements already installed on {cluster_id[:12]}...", flush=True)
+        return
+    print(f"[cluster-lifecycle] installing pinned requirements ({DEFAULT_REQUIREMENTS_PATH}) on {cluster_id[:12]}...", flush=True)
+    install_library(cluster_id, DEFAULT_REQUIREMENTS_PATH)
+    elapsed = 0
+    while elapsed < timeout:
+        await asyncio.sleep(15)
+        elapsed += 15
+        libs = get_installed_libraries(cluster_id)
+        mine = [l for l in libs if _is_pin_lib(l.get("path", ""))]
+        if any(l.get("status", "") in ("INSTALLED", "RESOLVED") for l in mine):
+            print("[cluster-lifecycle] pinned requirements installed.", flush=True)
+            return
+        if any(l.get("status", "") in ("FAILED", "SKIPPED") for l in mine):
+            raise RuntimeError(
+                f"pinned requirements install FAILED on {cluster_id} "
+                f"({DEFAULT_REQUIREMENTS_PATH}) — {[l.get('stateMessage','') for l in mine]}")
+    print(f"[cluster-lifecycle] WARNING: pinned requirements install did not confirm "
+          f"within {timeout}s; the runtime-pin verify will catch it.", flush=True)
 
 
 async def verify_runtime_pins(cluster_id: str, session, timeout: int = 60):
-    """Pre-flight: confirm the live cluster honors the pandas pin (pandas < 3.0).
+    """GUARD: confirm the live cluster honors the pinned triad (pandas < 3.0,
+    numpy < 2.0).
 
-    Returns (ok: bool, message: str). Non-fatal by design — logs a loud WARN so
-    the operator sees the problem up front instead of a cryptic dtype error
-    mid-migration. Undeterminable version -> treated as OK (never blocks on a
-    reading we couldn't parse)."""
+    Returns (status, message) where status is one of:
+      "ok"            — versions honor the pin
+      "violation"     — pandas>=3 or numpy>=2 (message = remediation); caller
+                        should fail-fast unless AIDP_NO_STRICT_RUNTIME_PINS=1
+      "undetermined"  — couldn't read versions (import failed / no marker); the
+                        caller does not block, but this is logged distinctly (a
+                        cluster where `import pandas` fails is itself broken)."""
     from aidp_executor import format_outputs
     code = (
         "import pandas as _p\n"
-        "print('__AIDP_PANDAS_VER__' + _p.__version__ + '__END__')\n"
+        "try:\n"
+        "    import numpy as _n\n"
+        "    _nv = _n.__version__\n"
+        "except Exception:\n"
+        "    _nv = '?'\n"
+        "print('__AIDP_PINS__pandas=' + _p.__version__ + ',numpy=' + _nv + '__END__')\n"
     )
     result = await session.execute(code, timeout=timeout)
     output = format_outputs(result.get("outputs", []))
-    m = re.search(r"__AIDP_PANDAS_VER__(.+?)__END__", output)
+    m = re.search(r"__AIDP_PINS__pandas=(.+?),numpy=(.+?)__END__", output)
     if not m:
-        return (True, "")
-    ver = m.group(1).strip()
-    msg = _pandas_pin_violation(ver)
+        print("[cluster-lifecycle][WARN] could not determine cluster pandas/numpy "
+              "version (import failed?) — runtime-pin check inconclusive", flush=True)
+        return ("undetermined", "")
+    pv, nv = m.group(1).strip(), m.group(2).strip()
+    msg = _runtime_pin_violation(pv, nv)
     if msg:
-        print(f"[cluster-lifecycle][WARN] {msg}", flush=True)
-        return (False, msg)
-    print(f"[cluster-lifecycle] pandas {ver} OK (pin honored)", flush=True)
-    return (True, "")
+        return ("violation", msg)
+    print(f"[cluster-lifecycle] runtime pins OK (pandas {pv}, numpy {nv})", flush=True)
+    return ("ok", "")
 
 
 async def ensure_requirements_installed(
