@@ -9,6 +9,7 @@ Tier 3 (~850K tokens): Opus summarization — replace conversation with a dense
 """
 
 import os
+import tempfile
 
 
 class ContextCompactor:
@@ -22,9 +23,37 @@ class ContextCompactor:
         self._call_id = call_id
         self._log = log_fn if log_fn is not None else print
         self._tool_call_count = 0
-        tmp_root = os.environ.get("AIDP_TMP_DIR", "/tmp")
-        self._base_dir = f"{tmp_root}/aidp_context/{call_id}"
-        os.makedirs(self._base_dir, exist_ok=True)
+        self._base_dir = None
+
+        # AIDP_TMP_DIR can point at a per-migration directory created by a
+        # different cluster user.  Context compaction is optional, so a stale
+        # or inaccessible directory must not abort the entire migration.
+        tmp_root = tempfile.gettempdir()
+        per_user_root = None
+        if hasattr(os, "getuid"):
+            per_user_root = os.path.join(tmp_root, f"aidp_ctx_{os.getuid()}")
+        roots = [
+            os.environ.get("AIDP_TMP_DIR"),
+            "/tmp",
+            per_user_root,
+            tmp_root,
+        ]
+        errors = []
+        for root in dict.fromkeys(root for root in roots if root):
+            candidate = os.path.join(root, "aidp_context", call_id)
+            try:
+                os.makedirs(candidate, exist_ok=True)
+            except OSError as exc:
+                errors.append(f"{candidate}: {exc}")
+                continue
+            self._base_dir = candidate
+            break
+
+        if self._base_dir is None:
+            self._log(
+                "[compaction] WARNING: context-file storage is unavailable; "
+                "continuing without disk-backed compaction. " + "; ".join(errors)
+            )
 
     # ------------------------------------------------------------------
     # Public properties
@@ -50,6 +79,11 @@ class ContextCompactor:
         self._tool_call_count += 1
 
         filename = f"tool_{n:03d}_{tool_name}.txt"
+        if self._base_dir is None:
+            # Do not claim that output was saved when no writable directory
+            # exists. Returning it intact preserves the migration's context.
+            return result_str
+
         filepath = os.path.join(self._base_dir, filename)
 
         total_len = len(result_str)
@@ -215,6 +249,9 @@ class ContextCompactor:
         ``save_and_truncate``.  Returns a descriptive error string if the file
         cannot be read.
         """
+        if self._base_dir is None:
+            return "[context_compactor] Disk-backed context storage is unavailable."
+
         filepath = os.path.join(self._base_dir, filename)
         try:
             with open(filepath, "r", encoding="utf-8") as fh:

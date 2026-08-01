@@ -592,24 +592,30 @@ class DependencyResolver:
                 # workspace reference — fetch it via workspace/export, NOT
                 # via the GitHub proxy. Otherwise it'd be looked up in the
                 # repo and 404, then surface as `git_path_unresolved`.
-                is_workspace_ref = target.startswith(
-                    ("/Users/", "/Repos/", "/Shared/", "/dbfs/", "/mnt/")
-                )
                 # A relative %run in a git-backed notebook can get joined onto
                 # the parent's repo dir, producing an EMBEDDED workspace path
                 # like "Repo Dir/HelperFunctions/Users/x@y.com/nb". That isn't
                 # in the repo (404 on GitHub) — it's a workspace reference. If
                 # we find such a segment, rewrite the target to the absolute
                 # workspace path and fetch via workspace/export.
-                if not is_workspace_ref:
-                    rewritten = rewrite_embedded_workspace_ref(target)
-                    if rewritten != target:
-                        self.log(
-                            f"  [rewrite] git %run target had embedded "
-                            f"workspace path: {target} → {rewritten}"
-                        )
-                        target = rewritten
-                        is_workspace_ref = True
+                #
+                # Normalize before classifying the target as absolute. A
+                # malformed path can already start with /Users/ and contain a
+                # second /Users/ root, for example:
+                #   /Users/parent/Users/actual/notebook
+                # Classifying first caused the embedded-root correction to be
+                # skipped and the exporter to request the invalid combined
+                # path.
+                rewritten = rewrite_embedded_workspace_ref(target)
+                if rewritten != target:
+                    self.log(
+                        f"  [rewrite] %run target had embedded "
+                        f"workspace path: {target} → {rewritten}"
+                    )
+                    target = rewritten
+                is_workspace_ref = target.startswith(
+                    ("/Users/", "/Repos/", "/Shared/", "/dbfs/", "/mnt/")
+                )
                 if is_workspace_ref:
                     child_git_owner = None
                     child_git_repo = None

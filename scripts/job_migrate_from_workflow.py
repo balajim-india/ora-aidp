@@ -673,6 +673,7 @@ async def main():
     print(f"{'='*60}")
 
     name = result.get("job_name", job_name)
+    migration_failed = "error" in result
     if "error" in result:
         print(f"  {name}: ERROR - {result['error']}")
     else:
@@ -687,8 +688,14 @@ async def main():
         if skipped:
             line += f" | Tasks skipped={skipped}"
         print(line)
+        # A workflow notebook is marked successful when this launcher exits
+        # zero.  Do not let a task-level migration error be hidden by a
+        # successfully written report.
+        migration_failed = bool(fail or errored)
 
     await session.close()
+    if migration_failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

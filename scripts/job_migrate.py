@@ -2170,6 +2170,15 @@ _SQL_TABLE_OPS_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+_SQL_LOCATION_RE = re.compile(
+    r"""\bLOCATION\s+
+        (?P<quote>["'])
+        (?P<path>oci://[^"'\s]+)
+        (?P=quote)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
 # SQL FROM <table>, JOIN <table>, INTO <table> (for SELECT side of MERGE) —
 # captures reads.
 _SQL_READ_RE = re.compile(
@@ -2606,8 +2615,11 @@ def _apply_write_redirects(exec_code: str, source_op_hint: str = "") -> str:
     #   customer's real table is untouched and our temp table cleans up.
     #   The writer-wrapper interceptor (drop_database/drop_table/delete_table)
     #   already provides an additional layer for wrapper-form DROPs.
+    redirected_create_table = False
+
     def _sql_op_sub(match):
         nonlocal modified
+        nonlocal redirected_create_table
         # Idempotency guard: skip matches inside a SQL line-comment.
         full_text = match.string
         line_start = full_text.rfind("\n", 0, match.start()) + 1
@@ -2625,6 +2637,8 @@ def _apply_write_redirects(exec_code: str, source_op_hint: str = "") -> str:
         if ident.upper() in _SQL_KEYWORD_NEVER_AS_IDENT:
             return match.group(0)
         if _is_already_redirected_table(ident):
+            if op.startswith("CREATE"):
+                redirected_create_table = True
             return match.group(0)
         canon = _canonicalize_table_id(ident)
         if not canon:
@@ -2634,10 +2648,34 @@ def _apply_write_redirects(exec_code: str, source_op_hint: str = "") -> str:
         if canon not in _write_redirect_table_map:
             _write_redirect_table_map[canon] = redirected
             _record_redirect("table", ident, redirected, f"sql-{op.lower().split()[0]}")
+        if op.startswith("CREATE"):
+            redirected_create_table = True
         # Reconstruct the matched substring with the redirected identifier
         return match.group(0).replace(ident, redirected, 1)
 
     modified = _SQL_TABLE_OPS_RE.sub(_sql_op_sub, modified)
+
+    # A redirected CREATE TABLE must not retain its explicit production OCI
+    # LOCATION. Redirect it to the same isolated object-storage bucket used by
+    # DataFrameWriter paths. This changes execution code only; saved notebook
+    # source retains the original LOCATION for its intended production runtime.
+    if redirected_create_table:
+        def _sql_location_sub(match):
+            path = match.group("path")
+            if _is_already_redirected_path(path):
+                return match.group(0)
+            redirected = _redirect_target_for_path(path)
+            if not redirected:
+                return match.group(0)
+            canon = _canonicalize_path(path)
+            if canon and canon not in _write_redirect_path_map:
+                _write_redirect_path_map[canon] = redirected
+                _record_redirect(
+                    "path", path, redirected, "sql-create-table-location"
+                )
+            return match.group(0).replace(path, redirected, 1)
+
+        modified = _SQL_LOCATION_RE.sub(_sql_location_sub, modified)
 
     return modified
 
@@ -2692,6 +2730,30 @@ def _apply_read_redirects(exec_code: str) -> str:
         return match.group(0).replace(ident, redirected, 1)
 
     modified = _SQL_READ_RE.sub(_sql_read_sub, modified)
+
+    # SQL table-qualified column references must follow the same redirect as
+    # their FROM/JOIN relation.  Rewriting only
+    #
+    #   FROM db.tbl  -> FROM default.oracle_ai_automation_overwrite.db_tbl
+    #
+    # while leaving ``db.tbl.column`` later in the predicate produces an
+    # unresolved qualifier.  This is common in correlated NOT EXISTS queries.
+    # Replace only 2/3-part qualifiers followed by a column-access dot; avoid
+    # one-part names because the surrounding text can be ordinary Python
+    # attribute access.  The optional {...} segment supports f-string table
+    # suffixes such as ``db.tbl_v{fl_version}.decision_id``.
+    for (catalog, db, tbl), redirected in _write_redirect_table_map.items():
+        qualifiers = [f"{db}.{tbl}"]
+        if catalog and catalog.lower() != "default":
+            qualifiers.insert(0, f"{catalog}.{db}.{tbl}")
+        for qualifier in qualifiers:
+            qualifier_re = re.compile(
+                r"(?<![\w.`])"
+                + re.escape(qualifier)
+                + r"(?=(?:\{[^{}\r\n]+\})?\.)",
+                re.IGNORECASE,
+            )
+            modified = qualifier_re.sub(redirected, modified)
 
     return modified
 
@@ -4490,7 +4552,9 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         # semantics for slash-less paths. Any change here must be paired with
         # a matching change in Priority-2 or the two sides will disagree.
         def _norm(p):
-            p = p.strip().replace(" ", "_")
+            p = p.strip().replace(" ", "_").rstrip("/")
+            if p.endswith("/.ipynb"):
+                p = p[:-len("/.ipynb")] + ".ipynb"
             # Strip leading ./ and ../ segments — keep the meaningful suffix
             while p.startswith("./") or p.startswith("../"):
                 p = p[2:] if p.startswith("./") else p[3:]
@@ -4556,7 +4620,7 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
         # The path token is everything up to the first whitespace; preserve the
         # rest verbatim so $params survive the rewrite.
         _parts = raw_full.split(None, 1)
-        raw = _parts[0]
+        raw = _parts[0].rstrip("/")
         trailing = (" " + _parts[1]) if len(_parts) > 1 else ""
         # Fix 7s: A DBX bare-absolute path (`Users/…`, `Repos/…`, `Shared/…`)
         # is NOT relative in Databricks — it's shorthand for `/Workspace/<raw>`.
@@ -4716,6 +4780,7 @@ def _rewrite_internal_paths(source: str, migrated_base: str, notebook_path: str 
     def _resolve_run_path(raw_path: str) -> str:
         """Resolve a notebook.run() path to its absolute migrated equivalent.
         Mirrors _fix_run's priority chain so %run and notebook.run() agree."""
+        raw_path = raw_path.rstrip("/")
         # Fix 7s: DBX bare-absolute prefixes (Users/, Repos/, Shared/) — see
         # _fix_run for the full rationale. Kept in lockstep so %run and
         # notebook.run() resolve the same paths identically. PR-34, 2026-07-27:
@@ -5750,10 +5815,86 @@ _IMPLICIT_IMPORT_RULES: list = [
      "from datetime import timedelta  # Oracle tool modification: added missing import", "python"),
     (r'\bdate\b(?!\s*=)(?!time)(?!\.)',
      "from datetime import date  # Oracle tool modification: added missing import", "python"),
+    # Spark SQL functions are implicitly available in many Databricks kernels,
+    # but AIDP requires explicit imports when they are used without an `F.`
+    # prefix. Keep these as individual rules so we only add what the cell uses.
+    (r'(?<![\w.])to_date\b(?!\s*=)',
+     "from pyspark.sql.functions import to_date  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])to_timestamp\b(?!\s*=)',
+     "from pyspark.sql.functions import to_timestamp  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])regexp_extract\b(?!\s*=)',
+     "from pyspark.sql.functions import regexp_extract  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])regexp_replace\b(?!\s*=)',
+     "from pyspark.sql.functions import regexp_replace  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])input_file_name\b(?!\s*=)',
+     "from pyspark.sql.functions import input_file_name  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])date_format\b(?!\s*=)',
+     "from pyspark.sql.functions import date_format  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])unix_timestamp\b(?!\s*=)',
+     "from pyspark.sql.functions import unix_timestamp  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])from_unixtime\b(?!\s*=)',
+     "from pyspark.sql.functions import from_unixtime  # Oracle tool modification: added missing import", "python"),
 ]
 
 
-def _add_missing_imports(source: str) -> str:
+_PYSPARK_FUNCTION_IMPORT_RE = re.compile(
+    r'^\s*from\s+pyspark\.sql\.functions\s+import\s+(.+?)\s*$', re.MULTILINE)
+
+
+def _has_pyspark_function_import(source: str, symbol: str) -> bool:
+    """Return whether a bare Spark SQL function is already imported.
+
+    Supports both a one-symbol import and a comma-separated import list. This
+    avoids duplicate injections when an operator or an earlier migration pass
+    grouped several functions into one import statement.
+    """
+    for match in _PYSPARK_FUNCTION_IMPORT_RE.finditer(source):
+        imported = match.group(1).split("#", 1)[0]
+        if re.search(rf'\b{re.escape(symbol)}\b', imported):
+            return True
+    return False
+
+
+def _python_active_source(source: str) -> str:
+    """Return Python source with comments and string literals masked.
+
+    Regex-only detection treats SQL text and diagnostic messages as real symbol
+    usage. ``tokenize`` keeps executable identifiers while removing those
+    inert mentions. If the candidate is temporarily incomplete, fall back to
+    the conservative legacy stripping rather than failing migration.
+    """
+    import io
+    import tokenize
+
+    masked_types = {tokenize.COMMENT, tokenize.STRING}
+    for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+        token_type = getattr(tokenize, name, None)
+        if token_type is not None:
+            masked_types.add(token_type)
+
+    try:
+        tokens = []
+        for token_info in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token_info.type in masked_types:
+                token_info = tokenize.TokenInfo(
+                    token_info.type,
+                    "",
+                    token_info.start,
+                    token_info.end,
+                    token_info.line,
+                )
+            tokens.append(token_info)
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        active = re.sub(r'#[^\n]*', '', source)
+        active = re.sub(r'"""[\s\S]*?"""', '', active)
+        return re.sub(r"'''[\s\S]*?'''", '', active)
+
+
+def _add_missing_imports(
+    source: str,
+    symbol_scope: Optional[Dict[str, Any]] = None,
+) -> str:
     """Deterministically inject known Databricks implicit imports that AIDP requires.
 
     Checks each known usage pattern against the active (uncommented) source.
@@ -5766,12 +5907,23 @@ def _add_missing_imports(source: str) -> str:
     is_scala = source.lstrip().startswith("%scala")
     lang = "scala" if is_scala else "python"
 
-    # Strip comments for usage detection (same approach as cell_analyzer.py)
-    active = re.sub(r'#[^\n]*', '', source)          # Python line comments
-    active = re.sub(r'//[^\n]*', '', active)          # Scala line comments
-    active = re.sub(r'/\*[\s\S]*?\*/', '', active)    # Scala block comments
-    active = re.sub(r'"""[\s\S]*?"""', '', active)    # Python triple-quoted strings
-    active = re.sub(r"'''[\s\S]*?'''", '', active)    # Python triple-quoted strings
+    if lang == "python":
+        active = _python_active_source(source)
+    else:
+        active = re.sub(r'//[^\n]*', '', source)
+        active = re.sub(r'/\*[\s\S]*?\*/', '', active)
+
+    # Fix 7h's notebook/%run symbol table already knows customer-defined
+    # names. Also scan the candidate itself so direct helper use cannot shadow
+    # a function defined in the same cell.
+    defined_symbols = set((symbol_scope or {}).get("defined", set()))
+    if lang == "python":
+        try:
+            defined_symbols.update(
+                _scan_cells_for_defined_symbols([source]).get("defined", set())
+            )
+        except Exception:
+            pass
 
     imports_to_add = []
     for pattern, import_line, rule_lang in _IMPLICIT_IMPORT_RULES:
@@ -5783,6 +5935,14 @@ def _add_missing_imports(source: str) -> str:
         import_token = import_line.split("  #")[0].split("  //")[0].strip()
         if import_token in source:
             continue
+        pyspark_match = re.fullmatch(
+            r"from pyspark\.sql\.functions import ([A-Za-z_]\w*)", import_token)
+        if pyspark_match:
+            symbol = pyspark_match.group(1)
+            if symbol in defined_symbols:
+                continue
+            if _has_pyspark_function_import(source, symbol):
+                continue
         imports_to_add.append(import_line)
 
     if not imports_to_add:
@@ -6953,6 +7113,30 @@ JOB_ROOT = ""  # workspace root from manifest, stripped from paths by normalize_
 # path-doubling). Empty string = non-export flow, behaviour unchanged.
 EXPORT_BASE = ""
 
+
+def _source_api_fallback_path(child_path: str) -> str:
+    """Return the workspace-relative path used by the source API fallback.
+
+    A child already under MIGRATED_BASE is reduced to its job-relative path.
+    Any other absolute AIDP workspace path has exactly one ``/Workspace/``
+    prefix removed. These branches must be mutually exclusive: applying the
+    MIGRATED_BASE replacement to an unrelated absolute path leaves the original
+    value unchanged and previously produced
+    ``<JOB_ROOT>//Workspace/Users/...``.
+    """
+    migrated_prefix = MIGRATED_BASE.rstrip("/") + "/" if MIGRATED_BASE else ""
+    if migrated_prefix and child_path.startswith(migrated_prefix):
+        nb_rel = child_path[len(migrated_prefix):]
+    elif child_path.startswith("/Workspace/"):
+        nb_rel = child_path[len("/Workspace/"):]
+    else:
+        nb_rel = child_path.lstrip("/")
+
+    if JOB_ROOT and not nb_rel.startswith(JOB_ROOT) and not nb_rel.startswith("Users/"):
+        nb_rel = f"{JOB_ROOT.rstrip('/')}/{nb_rel}"
+    return nb_rel
+
+
 def _native_lang_from_nb(nb: dict) -> str:
     """Return 'scala'/'sql' if a parsed notebook's default language is native
     Scala/SQL (from metadata), else ''. Used to prefix bare default-language
@@ -7178,11 +7362,7 @@ except Exception as e:
 
     # --- Source 4: AIDP source API download (original — last resort) ---
     if child_cells is None:
-        nb_rel = child_path.replace("/Workspace/", "")
-        if MIGRATED_BASE.startswith("/Workspace"):
-            nb_rel = child_path.replace(MIGRATED_BASE + "/", "")
-        if JOB_ROOT and not nb_rel.startswith(JOB_ROOT) and not nb_rel.startswith("Users/"):
-            nb_rel = f"{JOB_ROOT.rstrip('/')}/{nb_rel}"
+        nb_rel = _source_api_fallback_path(child_path)
         log.log(f"    [child:{child_path.split('/')[-1]}] Falling back to original API download: {nb_rel}")
         content = await download_notebook_async(nb_rel)
         if content:
@@ -9045,7 +9225,9 @@ if _p and 'dbutils' in dir():
                     migrated_code = _apply_dbfs_translations(migrated_code)
                     migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                     migrated_code = _fix_path_replace_idempotency(migrated_code)
-                    migrated_code = _add_missing_imports(migrated_code)
+                    migrated_code = _add_missing_imports(
+                        migrated_code, _task_symbol_scope
+                    )
 
                     _path_issues = _validate_migrated_run_paths(migrated_code, MIGRATED_BASE)
                     for _issue in _path_issues:
@@ -9072,7 +9254,9 @@ if _p and 'dbutils' in dir():
                         # No Databricks markers — try as-is on the cluster.
                         # call_fix in the execute+verify+fix loop is the safety
                         # net if the cell still fails for a reason we missed.
-                        migrated_code = _add_missing_imports(_candidate)
+                        migrated_code = _add_missing_imports(
+                            _candidate, _task_symbol_scope
+                        )
                         log.log(f"Cell {i}/{total_cells}: AS_IS_CANDIDATE — no DB markers, will try as-is")
                         if migrated_code != source:
                             migration_notes.append(f"Cell {i}: deterministic transforms only (no Opus)")
@@ -9094,7 +9278,9 @@ if _p and 'dbutils' in dir():
                         migrated_code = _fix_path_replace_idempotency(migrated_code)
                         migrated_code = _detect_table_to_path_regression(source, migrated_code)
                         migrated_code = _detect_path_returning_to_identifier_regression(source, migrated_code)
-                        migrated_code = _add_missing_imports(migrated_code)
+                        migrated_code = _add_missing_imports(
+                            migrated_code, _task_symbol_scope
+                        )
 
                         # Sanity-check the migrated cell for known path-mangling patterns
                         # (doubled MIGRATED_BASE, .ipynb<digit>.ipynb basename mangling,
@@ -10267,7 +10453,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                                 _migrated = _fix_path_replace_idempotency(_migrated)
                                 _migrated = _detect_table_to_path_regression(_src, _migrated)
                                 _migrated = _detect_path_returning_to_identifier_regression(_src, _migrated)
-                                _migrated = _add_missing_imports(_migrated)
+                                _migrated = _add_missing_imports(
+                                    _migrated, _task_symbol_scope
+                                )
                                 _new_cell["source"] = [_migrated]
                             except Exception as _e:
                                 # On any transform error, keep the original cell as-is —
@@ -11133,14 +11321,18 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
                 if p.startswith("$"):
                     params[p[1:]] = ""  # param name without $
             # Clean path
-            path = re.sub(r'\$\w+', '', path).strip()
+            path = re.sub(r'\$\w+', '', path).strip().rstrip("/")
+            if not path:
+                continue
             if not path.endswith(".ipynb"):
                 path += ".ipynb"
             deps.append((path, params))
 
         # dbutils.notebook.run("path", ...) or oidlUtils.notebook.run("path", ...)
         for match in re.finditer(r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*["\']([^"\']+)["\']', source):
-            path = match.group(1)
+            path = match.group(1).rstrip("/")
+            if not path:
+                continue
             if not path.endswith(".ipynb"):
                 path += ".ipynb"
             deps.append((path, {}))
@@ -11871,6 +12063,9 @@ def normalize_nb_path(path: str) -> str:
     Replaces spaces with underscores for the *normalized* (key) form;
     actual file lookups via download_notebook() try both space and underscore
     variants, so the source filename can have either."""
+    path = path.rstrip("/")
+    if path.endswith("/.ipynb"):
+        path = path[:-len("/.ipynb")] + ".ipynb"
     if path.startswith("/Workspace/"):
         path = path[len("/Workspace/"):]
     if path.startswith("/"):
