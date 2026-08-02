@@ -41,6 +41,7 @@ from .cluster_converter import (
 from .dbx_client import DbxClient, DbxConfig, DbxExportError
 from .dependency_resolver import DependencyResolver, Graph
 from .job_converter import convert_dbx_job
+from .param_analysis import analyze_task_params
 from .report import (
     FileResult,
     JobResult,
@@ -1493,6 +1494,20 @@ def phase3_create_clusters_and_workflows(
                    f"the default cluster '{default_cluster_key}'. Review cluster_status.")
             report.errors.append(
                 f"cluster-create-failed: {aidp_workflow_name}: tasks rebound to {default_cluster_key}")
+        # Q1/Q2 parameter analysis: scan each task's (already-parsed) notebook
+        # for shared widget reads (→ hoist to job level) and taskValues set/get
+        # (→ wire {{tasks.X.values.K}} references). Notebook code is otherwise
+        # invisible to job_converter, which sees only the DBX job definition.
+        _param_settings = job_node.job_def.get("settings") or job_node.job_def
+        _nb_by_task: Dict[str, Any] = {}
+        for _t in _param_settings.get("tasks", []) or []:
+            _nb = _t.get("notebook_task") or {}
+            _p = (_nb.get("notebook_path") or "").strip()
+            _node = graph.notebooks.get(_p)
+            if _node is not None and _node.nb_dict is not None:
+                _nb_by_task[_t.get("task_key", "")] = _node.nb_dict
+        param_plan = analyze_task_params(_param_settings, _nb_by_task, log=tprint)
+
         payload = convert_dbx_job(
             job_data=job_node.job_def,
             target_base=target_base,
@@ -1501,6 +1516,7 @@ def phase3_create_clusters_and_workflows(
             dbx_existing_cluster_id_to_aidp_key=dbx_existing_to_aidp_key,
             aidp_default_cluster_key=default_cluster_key,
             force_pause_schedule=force_pause_schedule,
+            param_plan=param_plan,
         )
 
         # Surface schedule handling: pausing an otherwise-active DBX cron is the
