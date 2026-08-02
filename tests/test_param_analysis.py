@@ -1,0 +1,234 @@
+"""Tests for dbx_export/param_analysis.py + its job_converter wiring.
+
+Q1: shared widget params (read-but-undeclared) hoist to job level.
+Q2: dbutils.jobs.taskValues set/get wire to {{tasks.X.values.K}} references.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # dbx_export
+
+from dbx_export.param_analysis import analyze_task_params  # noqa: E402
+from dbx_export.job_converter import convert_dbx_job, _merge_params  # noqa: E402
+
+
+def _nb(*cells):
+    return {"cells": [{"cell_type": "code", "source": c} for c in cells]}
+
+
+def _settings(tasks, parameters=None):
+    return {"name": "job", "parameters": parameters or [], "tasks": tasks}
+
+
+# ── Q1: widget hoist ────────────────────────────────────────────────────────
+
+def test_read_but_undeclared_widget_hoisted_to_job_level():
+    s = _settings([
+        {"task_key": "a", "notebook_task": {"notebook_path": "/a"}},
+        {"task_key": "b", "notebook_task": {"notebook_path": "/b"},
+         "depends_on": [{"task_key": "a"}]},
+    ])
+    nbs = {"a": _nb('x = dbutils.widgets.get("model_name")'),
+           "b": _nb('y = dbutils.widgets.get("model_name")')}
+    plan = analyze_task_params(s, nbs)
+    assert "model_name" in plan.job_level_params
+
+
+def test_declared_widget_not_hoisted():
+    # base_parameters declaration → self-sufficient → not hoisted
+    s = _settings([{"task_key": "a",
+                    "notebook_task": {"notebook_path": "/a",
+                                      "base_parameters": {"decision_path": ""}}}])
+    nbs = {"a": _nb('d = dbutils.widgets.get("decision_path")')}
+    plan = analyze_task_params(s, nbs)
+    assert "decision_path" not in plan.job_level_params
+
+
+def test_widgets_text_declaration_not_hoisted_and_default_carried():
+    # task A declares with a default; task B reads it undeclared → hoisted with
+    # A's default (so A isn't clobbered with an empty string).
+    s = _settings([
+        {"task_key": "a", "notebook_task": {"notebook_path": "/a"}},
+        {"task_key": "b", "notebook_task": {"notebook_path": "/b"}},
+    ])
+    nbs = {"a": _nb('dbutils.widgets.text("env", "prod")\ne = dbutils.widgets.get("env")'),
+           "b": _nb('e = dbutils.widgets.get("env")')}
+    plan = analyze_task_params(s, nbs)
+    assert plan.job_level_params.get("env") == "prod"
+
+
+def test_existing_job_param_not_rehoisted():
+    s = _settings([{"task_key": "a", "notebook_task": {"notebook_path": "/a"}}],
+                  parameters=[{"name": "model_name", "value": "v"}])
+    nbs = {"a": _nb('m = dbutils.widgets.get("model_name")')}
+    plan = analyze_task_params(s, nbs)
+    assert "model_name" not in plan.job_level_params
+
+
+# ── Q2: taskValues wiring ───────────────────────────────────────────────────
+
+def test_taskvalues_set_get_wires_reference():
+    s = _settings([
+        {"task_key": "setter", "notebook_task": {"notebook_path": "/s"}},
+        {"task_key": "reader", "notebook_task": {"notebook_path": "/r"},
+         "depends_on": [{"task_key": "setter"}]},
+    ])
+    nbs = {
+        "setter": _nb('dbutils.jobs.taskValues.set("fl_score_table", "db.fl")'),
+        "reader": _nb('v = dbutils.jobs.taskValues.get(taskKey="setter", key="fl_score_table")'),
+    }
+    plan = analyze_task_params(s, nbs)
+    assert plan.task_extra_params["reader"] == [
+        {"name": "fl_score_table", "value": "{{tasks.setter.values.fl_score_table}}"}]
+    assert plan.task_extra_params["setter"] == [{"name": "fl_score_table", "value": ""}]
+
+
+def test_taskvalues_get_without_taskkey_uses_setter_map():
+    s = _settings([
+        {"task_key": "setter", "notebook_task": {"notebook_path": "/s"}},
+        {"task_key": "reader", "notebook_task": {"notebook_path": "/r"},
+         "depends_on": [{"task_key": "setter"}]},
+    ])
+    nbs = {
+        "setter": _nb('dbutils.jobs.taskValues.set("k", "v")'),
+        "reader": _nb('v = dbutils.jobs.taskValues.get(key="k")'),  # no taskKey
+    }
+    plan = analyze_task_params(s, nbs)
+    assert plan.task_extra_params["reader"][0]["value"] == "{{tasks.setter.values.k}}"
+
+
+def test_taskvalues_dynamic_key_warns_no_wiring():
+    s = _settings([{"task_key": "reader", "notebook_task": {"notebook_path": "/r"}}])
+    nbs = {"reader": _nb('kv = "fl"\nv = dbutils.jobs.taskValues.get(taskKey="x", key=kv)')}
+    plan = analyze_task_params(s, nbs)
+    assert "reader" not in plan.task_extra_params      # nothing wired
+    assert any("non-literal" in w for w in plan.warnings)
+
+
+def test_taskvalues_missing_dependency_warns():
+    s = _settings([
+        {"task_key": "setter", "notebook_task": {"notebook_path": "/s"}},
+        {"task_key": "reader", "notebook_task": {"notebook_path": "/r"}},  # no depends_on
+    ])
+    nbs = {
+        "setter": _nb('dbutils.jobs.taskValues.set("k", "v")'),
+        "reader": _nb('v = dbutils.jobs.taskValues.get(taskKey="setter", key="k")'),
+    }
+    plan = analyze_task_params(s, nbs)
+    assert any("not a (transitive) upstream task" in w for w in plan.warnings)
+
+
+def test_taskvalues_transitive_dependency_no_warn():
+    # A → B → C chain; C reads a value A produced. A is a TRANSITIVE ancestor of
+    # C, so the reference resolves — no warning (regression on direct-dep check).
+    s = _settings([
+        {"task_key": "A", "notebook_task": {"notebook_path": "/a"}},
+        {"task_key": "B", "notebook_task": {"notebook_path": "/b"},
+         "depends_on": [{"task_key": "A"}]},
+        {"task_key": "C", "notebook_task": {"notebook_path": "/c"},
+         "depends_on": [{"task_key": "B"}]},
+    ])
+    nbs = {
+        "A": _nb('dbutils.jobs.taskValues.set("k", "v")'),
+        "B": _nb('pass'),
+        "C": _nb('x = dbutils.jobs.taskValues.get(taskKey="A", key="k")'),
+    }
+    plan = analyze_task_params(s, nbs)
+    assert not any("upstream task" in w for w in plan.warnings)
+    assert plan.task_extra_params["C"][0]["value"] == "{{tasks.A.values.k}}"
+
+
+# ── _merge_params ───────────────────────────────────────────────────────────
+
+def test_merge_params_reference_overrides_empty_base():
+    base = [{"name": "k", "value": ""}]
+    out = _merge_params(base, [{"name": "k", "value": "{{tasks.s.values.k}}"}])
+    assert out == [{"name": "k", "value": "{{tasks.s.values.k}}"}]
+
+
+def test_merge_params_adds_new_and_preserves_base_value():
+    base = [{"name": "keep", "value": "real"}]
+    out = _merge_params(base, [{"name": "new", "value": ""}])
+    assert {"name": "keep", "value": "real"} in out
+    assert {"name": "new", "value": ""} in out
+
+
+# ── integration: full convert_dbx_job payload ───────────────────────────────
+
+def test_convert_dbx_job_applies_plan():
+    s = _settings([
+        {"task_key": "serve_cache",
+         "notebook_task": {"notebook_path": "/x/sc", "base_parameters": {"decision_path": ""}}},
+        {"task_key": "FL_table_scoring", "notebook_task": {"notebook_path": "/x/fl"},
+         "depends_on": [{"task_key": "serve_cache"}]},
+        {"task_key": "agg_scores", "notebook_task": {"notebook_path": "/x/agg"},
+         "depends_on": [{"task_key": "FL_table_scoring"}]},
+    ])
+    job_data = {"job_id": "1", "settings": s}
+    nbs = {
+        "serve_cache": _nb('m = dbutils.widgets.get("model_name")'),
+        "FL_table_scoring": _nb('u = dbutils.widgets.get("unique_identifier")\n'
+                                'dbutils.jobs.taskValues.set("fl_score_table", "db.fl")'),
+        "agg_scores": _nb('v = dbutils.jobs.taskValues.get(taskKey="FL_table_scoring", '
+                          'key="fl_score_table", debugValue="test1")'),
+    }
+    plan = analyze_task_params(s, nbs)
+    payload = convert_dbx_job(job_data, "/Workspace/ai", "ai_tool", {},
+                              aidp_default_cluster_key="ck", param_plan=plan)
+    jp = {p["name"]: p["value"] for p in payload["parameters"]}
+    assert jp == {"model_name": "", "unique_identifier": ""}   # hoisted; decision_path not
+    tasks = {t["taskKey"]: t for t in payload["tasks"]}
+    assert {"name": "fl_score_table", "value": ""} in tasks["FL_table_scoring"]["parameters"]
+    assert {"name": "fl_score_table",
+            "value": "{{tasks.FL_table_scoring.values.fl_score_table}}"} \
+        in tasks["agg_scores"]["parameters"]
+    assert {"name": "decision_path", "value": ""} in tasks["serve_cache"]["parameters"]
+
+
+def test_hoisted_empty_task_param_stripped_from_task_level():
+    # serve_cache declares model_name (empty) in base_parameters; a downstream
+    # task reads it undeclared → hoisted to job level → serve_cache's empty
+    # duplicate is stripped (would otherwise shadow the job value).
+    s = _settings([
+        {"task_key": "serve_cache",
+         "notebook_task": {"notebook_path": "/sc", "base_parameters": {"model_name": ""}}},
+        {"task_key": "fl", "notebook_task": {"notebook_path": "/fl"},
+         "depends_on": [{"task_key": "serve_cache"}]},
+    ])
+    nbs = {"serve_cache": _nb('m = dbutils.widgets.get("model_name")'),
+           "fl": _nb('m = dbutils.widgets.get("model_name")')}
+    plan = analyze_task_params(s, nbs)
+    payload = convert_dbx_job({"job_id": "1", "settings": s}, "/Workspace/ai", "ai_tool", {},
+                              aidp_default_cluster_key="ck", param_plan=plan)
+    assert {"name": "model_name", "value": ""} in payload["parameters"]     # hoisted
+    sc = [t for t in payload["tasks"] if t["taskKey"] == "serve_cache"][0]
+    assert all(p["name"] != "model_name" for p in sc["parameters"])         # stripped
+
+
+def test_nonempty_task_override_kept_even_if_hoisted():
+    # A real per-task value (not an empty placeholder) is a genuine override
+    # and must survive the shadow-strip.
+    s = _settings([
+        {"task_key": "a",
+         "notebook_task": {"notebook_path": "/a", "base_parameters": {"model_name": "special"}}},
+        {"task_key": "b", "notebook_task": {"notebook_path": "/b"},
+         "depends_on": [{"task_key": "a"}]},
+    ])
+    nbs = {"a": _nb('m = dbutils.widgets.get("model_name")'),
+           "b": _nb('m = dbutils.widgets.get("model_name")')}
+    plan = analyze_task_params(s, nbs)
+    payload = convert_dbx_job({"job_id": "1", "settings": s}, "/Workspace/ai", "ai_tool", {},
+                              aidp_default_cluster_key="ck", param_plan=plan)
+    a = [t for t in payload["tasks"] if t["taskKey"] == "a"][0]
+    assert {"name": "model_name", "value": "special"} in a["parameters"]    # override kept
+
+
+def test_convert_dbx_job_no_plan_is_backwards_compatible():
+    s = _settings([{"task_key": "a",
+                    "notebook_task": {"notebook_path": "/a", "base_parameters": {"p": "1"}}}])
+    payload = convert_dbx_job({"job_id": "1", "settings": s}, "/Workspace/ai", "ai_tool", {},
+                              aidp_default_cluster_key="ck")   # no param_plan
+    assert payload["parameters"] == []
+    assert payload["tasks"][0]["parameters"] == [{"name": "p", "value": "1"}]

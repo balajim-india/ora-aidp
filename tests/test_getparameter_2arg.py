@@ -45,6 +45,35 @@ class TestDeterministicEmitter:
         assert not _ONE_ARG.search(out)
 
 
+class TestTaskValuesGetSentinel:
+    """taskValues.get → getParameter: the Databricks `debugValue` is debug-only
+    and must NOT become the runtime default (it would silently mask a missing
+    cross-task value). A real `default` is kept; otherwise the sentinel
+    `__PARAM_NOT_SET__` is emitted. Always 2-arg (AIDP requirement)."""
+
+    def test_debugvalue_replaced_with_sentinel(self, jm):
+        src = ('x = dbutils.jobs.taskValues.get(taskKey="FL_table_scoring", '
+               'key="fl_score_table", debugValue="test1")')
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out.strip() == ('x = oidlUtils.parameters.getParameter('
+                               '"fl_score_table", "__PARAM_NOT_SET__")')
+        assert "test1" not in out            # debugValue must not survive
+
+    def test_real_default_is_kept(self, jm):
+        src = 'y = dbutils.jobs.taskValues.get(taskKey="A", key="k", default="real")'
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out.strip() == 'y = oidlUtils.parameters.getParameter("k", "real")'
+
+    def test_no_default_gets_sentinel_not_one_arg(self, jm):
+        # Regression: previously emitted a bare 1-arg getParameter("only_key"),
+        # which raises Py4JException on AIDP. Must be 2-arg with the sentinel.
+        src = 'z = dbutils.jobs.taskValues.get(taskKey="A", key="only_key")'
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out.strip() == ('z = oidlUtils.parameters.getParameter('
+                               '"only_key", "__PARAM_NOT_SET__")')
+        assert not _ONE_ARG.search(out)      # no crashing 1-arg form
+
+
 class TestPromptsTwoArg:
     def test_cell_migrate_prompt_no_one_arg_compound(self, jm):
         # the compound-read example in the prompt must be 2-arg

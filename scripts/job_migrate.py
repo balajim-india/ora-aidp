@@ -4215,6 +4215,15 @@ def _detect_path_returning_to_identifier_regression(original: str, migrated: str
 _TV_SET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.set\s*\(')
 _TV_GET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.get\s*\(')
 
+# Fallback default for a taskValues.get with no explicit `default`. We do NOT
+# carry the Databricks `debugValue` (it is a debug-ONLY value, ignored in real
+# job runs — carrying e.g. "test1" would silently mask a missing cross-task
+# value with plausible-looking data). Use a recognizable sentinel instead: it
+# satisfies AIDP's 2-arg getParameter requirement AND, if it ever leaks into a
+# real run (setter skipped, value unresolved), it is obviously-not-real so the
+# failure surfaces instead of producing garbage silently.
+_TASKVALUE_MISSING_DEFAULT = '"__PARAM_NOT_SET__"'
+
 
 def _match_close_paren(src: str, open_idx: int) -> int:
     """Index of the ')' matching the '(' at open_idx (string-aware), or -1."""
@@ -4339,8 +4348,14 @@ def _reshape_taskvalues_get(args: list):
         return None
     # taskKey is dropped (the AIDP bridge / native getParameter is flat, keyed
     # by name only — consistent with CELL_MIGRATE_PROMPT's .get→getParameter rule).
-    default = vals["default"] if vals["default"] is not None else vals["debugValue"]
-    return vals["key"] if default is None else f'{vals["key"]}, {default}'
+    #
+    # AIDP's getParameter requires TWO args (a 1-arg call raises Py4JException at
+    # job-run time — see tests/test_getparameter_2arg.py), so ALWAYS emit a
+    # default. Prefer an explicit `default` (a real intended runtime fallback);
+    # otherwise substitute the sentinel — deliberately NOT the `debugValue`,
+    # which is Databricks debug-only and would silently mask a missing value.
+    default = vals["default"] if vals["default"] is not None else _TASKVALUE_MISSING_DEFAULT
+    return f'{vals["key"]}, {default}'
 
 
 def _rewrite_dbutils_api_renames(source: str) -> str:
