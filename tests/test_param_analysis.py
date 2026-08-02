@@ -232,3 +232,67 @@ def test_convert_dbx_job_no_plan_is_backwards_compatible():
                               aidp_default_cluster_key="ck")   # no param_plan
     assert payload["parameters"] == []
     assert payload["tasks"][0]["parameters"] == [{"name": "p", "value": "1"}]
+
+
+# ── Review #44: setter-declaration strip (MAJOR) regression ─────────────────
+# A key that is BOTH a taskValues setter output AND a hoisted widget name must
+# not lose its setter declaration. Two independent guards:
+#   Fix A (job_converter): shadow-strip runs BEFORE Q2 extras are merged.
+#   Fix B (param_analysis): setter keys are excluded from the Q1 hoist.
+
+def test_fixA_q2_extra_survives_even_if_name_in_job_level():
+    # Direct convert_dbx_task: a Q2 setter declaration ({k: ""}) must survive
+    # even when its name is in job_level_names (the strip must not reach it).
+    from dbx_export.job_converter import convert_dbx_task
+    t = {"task_key": "s", "notebook_task": {"notebook_path": "/s", "base_parameters": {}}}
+    conv = convert_dbx_task(t, "/W", {}, extra_params=[{"name": "k", "value": ""}],
+                            job_level_names={"k"})
+    assert {"name": "k", "value": ""} in conv["parameters"]   # Fix A: not stripped
+
+
+def test_fixB_widget_fallback_setter_key_not_hoisted_and_survives():
+    # Trigger 1: A sets fl_score_table; B reads it via the fallback pattern
+    # (taskValues.get(...) or widgets.get("fl_score_table")). The widget read
+    # must NOT hoist the setter key, and the setter declaration must survive.
+    s = _settings([
+        {"task_key": "A", "notebook_task": {"notebook_path": "/a"}},
+        {"task_key": "B", "notebook_task": {"notebook_path": "/b"},
+         "depends_on": [{"task_key": "A"}]},
+    ])
+    nbs = {
+        "A": _nb('dbutils.jobs.taskValues.set("fl_score_table", "x")'),
+        "B": _nb('v = dbutils.jobs.taskValues.get(taskKey="A", key="fl_score_table") '
+                 'or dbutils.widgets.get("fl_score_table")'),
+    }
+    plan = analyze_task_params(s, nbs)
+    assert "fl_score_table" not in plan.job_level_params          # Fix B: not hoisted
+    payload = convert_dbx_job({"job_id": "1", "settings": s}, "/W", "ai_tool", {},
+                              aidp_default_cluster_key="ck", param_plan=plan)
+    tasks = {t["taskKey"]: t["parameters"] for t in payload["tasks"]}
+    assert {"name": "fl_score_table", "value": ""} in tasks["A"]  # setter decl survives
+    assert {"name": "fl_score_table",
+            "value": "{{tasks.A.values.fl_score_table}}"} in tasks["B"]  # reader ref
+
+
+def test_fixB_reexport_migrated_reader_getparameter_of_setter_key():
+    # Trigger 2: re-export of ALREADY-MIGRATED notebooks. A's setter is the
+    # migrated form (oidlUtils...setTaskValue) and its output declaration lives
+    # in base_parameters; B reads via getParameter (matches the widget-read
+    # regex). fl_score_table must be recognized as a setter key → excluded from
+    # the Q1 hoist → A's base declaration is NOT stripped.
+    s = _settings([
+        {"task_key": "A", "notebook_task": {"notebook_path": "/a",
+                                            "base_parameters": {"fl_score_table": ""}}},
+        {"task_key": "B", "notebook_task": {"notebook_path": "/b"},
+         "depends_on": [{"task_key": "A"}]},
+    ])
+    nbs = {
+        "A": _nb('oidlUtils.parameters.setTaskValue("fl_score_table", x)'),   # migrated setter
+        "B": _nb('v = oidlUtils.parameters.getParameter("fl_score_table")'),  # migrated reader
+    }
+    plan = analyze_task_params(s, nbs)
+    assert "fl_score_table" not in plan.job_level_params          # Fix B: not hoisted
+    payload = convert_dbx_job({"job_id": "1", "settings": s}, "/W", "ai_tool", {},
+                              aidp_default_cluster_key="ck", param_plan=plan)
+    a = [t for t in payload["tasks"] if t["taskKey"] == "A"][0]
+    assert {"name": "fl_score_table", "value": ""} in a["parameters"]  # base decl survives

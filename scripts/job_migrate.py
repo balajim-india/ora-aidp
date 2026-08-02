@@ -4222,6 +4222,12 @@ _TV_GET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.get\s*\(')
 # satisfies AIDP's 2-arg getParameter requirement AND, if it ever leaks into a
 # real run (setter skipped, value unresolved), it is obviously-not-real so the
 # failure surfaces instead of producing garbage silently.
+#
+# NOTE: the 2-arg getParameter requirement itself is PRE-EXISTING — it was
+# established for the widgets path in commit e4269f46 ("widgets.get compound-read
+# must use 2-arg getParameter"), not introduced here. This PR only EXTENDS that
+# same rule to the taskValues.get→getParameter rename and sets the fallback to
+# __PARAM_NOT_SET__ (replacing the Databricks debug-only debugValue).
 _TASKVALUE_MISSING_DEFAULT = '"__PARAM_NOT_SET__"'
 
 

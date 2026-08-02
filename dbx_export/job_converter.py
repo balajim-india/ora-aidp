@@ -185,15 +185,19 @@ def convert_dbx_task(
             "minRetryIntervalMillis": min_retry_interval_ms,
             "isRetryOnTimeout": retry_on_timeout,
             "cluster": cluster,
-            "parameters": _drop_shadowing_job_params(
-                _merge_params(
+            # Order matters: shadow-strip the BASE (widget) params FIRST, then
+            # merge the Q2 extras. Stripping after the merge could delete a Q2
+            # setter's valueless output declaration ({name, value: ""}) if that
+            # key were also job-level-hoisted — breaking {{tasks...}} resolution.
+            "parameters": _merge_params(
+                _drop_shadowing_job_params(
                     _convert_parameters(
                         [{"name": k, "value": v}
                          for k, v in (nb.get("base_parameters") or {}).items()]
                     ),
-                    extra_params,
+                    job_level_names,
                 ),
-                job_level_names,
+                extra_params,
             ),
             "timeoutSeconds": timeout,
         }

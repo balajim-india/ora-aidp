@@ -47,6 +47,14 @@ _WIDGET_DECL_RE = re.compile(
     r'''dbutils\.widgets\.(?:text|dropdown|combobox|multiselect)\s*\(\s*'''
     r'''(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*,\s*(['"])([^'"]*)\3'''
 )
+# Migrated setter form: oidlUtils.parameters.setTaskValue("key", ...). The DBX
+# form dbutils.jobs.taskValues.set is handled by AST in _taskvalue_calls; this
+# regex additionally catches ALREADY-MIGRATED setters so that on re-export a
+# setter key is still recognized (and thus excluded from the Q1 widget hoist —
+# its migrated getParameter read otherwise matches _WIDGET_READ_RE_QUOTED).
+_SETTASKVALUE_RE = re.compile(
+    r'''oidlUtils\.parameters\.setTaskValue\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1'''
+)
 
 
 @dataclass
@@ -195,6 +203,10 @@ def analyze_task_params(
         reads = _widget_reads(sources)
         decls = _widget_decls(sources)
         for n, d in decls.items():
+            if n in global_decls and global_decls[n] != d:
+                warn(f"widget '{n}' declared with different defaults across "
+                     f"tasks ({global_decls[n]!r} vs {d!r}); first-seen "
+                     f"({global_decls[n]!r}) is used for the job-level hoist")
             global_decls.setdefault(n, d)
         per_task[tk] = {"reads": reads, "decls": set(decls), "base": base,
                         "deps": deps, "sources": sources}
@@ -210,10 +222,24 @@ def analyze_task_params(
             elif call == ("dynamic", "set"):
                 warn(f"task '{tk}': taskValues.set() with a non-literal key — "
                      f"cannot declare the output statically; runtime shim only")
+        # Also register already-migrated setters (oidlUtils...setTaskValue) so a
+        # re-export recognizes them as setter keys and excludes them from the
+        # Q1 hoist (see _SETTASKVALUE_RE).
+        for s in sources:
+            for m in _SETTASKVALUE_RE.finditer(_active(s)):
+                setters.setdefault(m.group(2), sanitize_task_key(tk))
 
     # ── Q1: hoist read-but-undeclared widget names to job level ────────────
+    # EXCLUDE keys produced by taskValues.set() — a set key is a CROSS-TASK
+    # value (handled by Q2), never a shared widget. If one were hoisted, the
+    # shadow-strip in job_converter would delete the setter's valueless output
+    # declaration and break {{tasks...}} resolution. This also covers re-export
+    # of already-migrated readers, whose getParameter("k") matches the
+    # widget-read regex and would otherwise hoist a setter key.
+    _setter_keys = set(setters)
     for tk, f in per_task.items():
-        undeclared = f["reads"] - f["decls"] - f["base"] - existing_job_params
+        undeclared = (f["reads"] - f["decls"] - f["base"]
+                      - existing_job_params - _setter_keys)
         for name in undeclared:
             # default = a declared widget default anywhere, else empty string
             plan.job_level_params.setdefault(name, global_decls.get(name, ""))
@@ -250,6 +276,15 @@ def analyze_task_params(
             if not src_task:
                 warn(f"task '{tk}': taskValues.get(key='{key}') has no resolvable "
                      f"source task (no taskKey arg and no setter found) — skipped")
+                continue
+            if src_task == reader:
+                # A task that both sets and reads the same key would get a
+                # self-reference {{tasks.<self>.values.k}}, which AIDP cannot
+                # resolve (a task can't read its own task value). The in-kernel
+                # value is already live, so no wiring is needed — skip + warn.
+                warn(f"task '{tk}' both sets and reads taskValue '{key}' — "
+                     f"skipping self-reference (a task cannot read its own "
+                     f"task value via {{{{tasks...}}}})")
                 continue
             ref = f"{{{{tasks.{src_task}.values.{key}}}}}"
             _add_param(plan.task_extra_params, reader, key, ref)
