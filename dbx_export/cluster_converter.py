@@ -14,11 +14,18 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
-from .node_type_catalog import AIDP_SHAPE_GPU, ShapeResolution, format_mapping_log_line, resolve_shape
+from .node_type_catalog import (
+    AIDP_SHAPE_AMD,
+    AIDP_SHAPE_GPU,
+    AIDP_SHAPE_INTEL,
+    ShapeResolution,
+    format_mapping_log_line,
+    resolve_shape,
+)
 
 from .cluster_shape_mapping import (
     AUTO_TERMINATION_MAX,
@@ -662,6 +669,75 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     }
 
 
+# x86 shape families. AIDP hosts amd.generic and intel.generic on the same
+# instruction set; amd.generic is the strict superset (64 OCPU max vs
+# intel.generic's 32) and the only x86 shape live-verified against a real
+# workspace — so it is the harmonization target whenever the two roles land
+# on different x86 shapes.
+_X86_SHAPES = frozenset({AIDP_SHAPE_AMD, AIDP_SHAPE_INTEL})
+
+
+def harmonize_shape_family(
+    driver_res: ShapeResolution,
+    worker_res: ShapeResolution,
+) -> Tuple[ShapeResolution, ShapeResolution, List[str]]:
+    """Force driver and worker onto ONE common AIDP shape name.
+
+    AIDP rejects a cluster whose driver and worker use different shapes:
+        "Invalid driver shape amd.generic and executor Shape intel.generic.
+         Both need to have a same shape name"
+    (live-hit 2026-08-03). This happens whenever the two roles resolve to
+    different shapes — most commonly when one x86 role is big enough to be
+    overridden to amd.generic (e.g. c6i.24xlarge driver, 48 OCPU > intel's
+    32-OCPU ceiling) while its smaller x86 counterpart stays intel.generic.
+
+    resolve_shape() maps each role independently, so this harmonization is a
+    SECOND pass over the pair. Both roles are x86 in every realistic mismatch
+    (the override only ever targets amd.generic), so we snap both to
+    amd.generic — the x86 superset — and let _shape_config re-normalize each
+    role's OCPU/memory against the new shape (never downsizing capacity).
+
+    Returns ``(driver_res, worker_res, log_lines)`` with the shape name(s)
+    updated on whichever role(s) changed and a WARN line per change. A
+    cross-family mismatch (x86↔ARM, or GPU↔CPU) cannot be reconciled without
+    silently changing the instruction set or dropping GPUs, so it raises
+    ShapeCapacityError for the operator to resolve deliberately.
+    """
+    if driver_res.aidp_shape == worker_res.aidp_shape:
+        return driver_res, worker_res, []
+
+    dshape, wshape = driver_res.aidp_shape, worker_res.aidp_shape
+    if not (dshape in _X86_SHAPES and wshape in _X86_SHAPES):
+        raise ShapeCapacityError(
+            f"driver shape {dshape!r} and worker shape {wshape!r} are in "
+            f"different families — AIDP requires both roles to share one shape "
+            f"name, and reconciling these would change the instruction set or "
+            f"drop GPUs. Align the DBX driver/worker node types (or pick one "
+            f"AIDP shape) and re-export."
+        )
+
+    target = AIDP_SHAPE_AMD
+    lines: List[str] = []
+
+    def _retarget(res: ShapeResolution, role: str) -> ShapeResolution:
+        if res.aidp_shape == target:
+            return res
+        lines.append(
+            f"  [shape-harmonize][WARN] {role}: {res.aidp_shape} -> {target} "
+            f"to match the other role (AIDP requires driver and worker to "
+            f"share one shape name; amd.generic is the x86 superset)")
+        return dataclass_replace(
+            res,
+            aidp_shape=target,
+            note=f"{res.note} | harmonized to {target} so driver and worker "
+                 f"share one shape name",
+        )
+
+    driver_res = _retarget(driver_res, "driver")
+    worker_res = _retarget(worker_res, "worker")
+    return driver_res, worker_res, lines
+
+
 def learn_limits_and_renormalize(payload: Dict[str, Any],
                                  error_text: str) -> List[str]:
     """Self-heal a create payload after a shape-validation 400.
@@ -812,9 +888,17 @@ def convert_dbx_cluster(
     # the operator to review before running the migrated workflow.
     driver_res = resolve_shape(driver_type)
     worker_res = resolve_shape(worker_type)
+    # AIDP requires driver and worker to share ONE shape name. resolve_shape
+    # maps each role independently, so a capacity override on one role (e.g.
+    # a big Intel driver forced to amd.generic while a small Intel worker
+    # stays intel.generic) yields a mismatched pair AIDP rejects at create.
+    # Snap both onto a common shape before building the payload.
+    driver_res, worker_res, harmonize_lines = harmonize_shape_family(
+        driver_res, worker_res)
     shape_log_lines = [
         format_mapping_log_line("driver", driver_res),
         format_mapping_log_line("worker", worker_res),
+        *harmonize_lines,
         f"[worker-count] DBX num_workers={new_cluster.get('num_workers')}, "
         f"autoscale={new_cluster.get('autoscale')} -> AIDP autoscale "
         f"[min={min_workers}, max={max_workers}]",
