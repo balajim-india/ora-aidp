@@ -199,35 +199,50 @@ class TestGpuMinimumConfigPolicy:
 
     def test_gpu_cluster_forced_to_minimum_config(self):
         # g4dn.12xlarge is 48 vCPU / 192 GB / 4 T4 GPUs — a big DBX GPU node.
-        # After conversion, driver+worker MUST land on the AIDP minimum
+        # After conversion, driver+worker MUST land on the AIDP minimum (1 GPU)
         # regardless of DBX's 4-GPU ask.
         conv = self._convert({
             "node_type_id": "g4dn.12xlarge",
             "num_workers": 2,
         })
         p = conv.aidp_payload
-        # Driver + worker both forced to minimum
         for role_key in ("driverConfig", "workerConfig"):
             role = p[role_key]
             cfg = role.get("driverShapeConfig") if role_key == "driverConfig" \
                 else role.get("workerShapeConfig")
             assert cfg["gpus"] == 1, f"{role_key} should have 1 GPU (minimum)"
-            assert cfg["ocpus"] == 15, f"{role_key} should have 15 OCPU"
-            assert cfg["memoryInGBs"] == 240, f"{role_key} should have 240 GB"
+
+    def test_gpu_shape_config_is_gpus_only(self):
+        # REGRESSION (2026-08-03): gpu.a10 create REJECTS a driverShapeConfig
+        # that pins ocpus/memoryInGBs ("gpus should be 1 or 2", misleading) —
+        # it is a fixed bundle and AIDP fills OCPU/memory from the gpu count.
+        # The payload must therefore send gpus ONLY for GPU shapes.
+        conv = self._convert({"node_type_id": "g4dn.12xlarge", "num_workers": 1})
+        p = conv.aidp_payload
+        for role_key, cfg_key in (("driverConfig", "driverShapeConfig"),
+                                  ("workerConfig", "workerShapeConfig")):
+            cfg = p[role_key][cfg_key]
+            assert cfg == {"gpus": 1}, f"{cfg_key} must be gpus-only, got {cfg}"
+            assert "ocpus" not in cfg and "memoryInGBs" not in cfg
+
+    def test_cpu_shape_config_still_has_ocpus_and_memory(self):
+        # Guard the inverse: CPU shapes MUST keep ocpus/memoryInGBs (AIDP
+        # requires them there) — the GPU gpus-only change must not leak to CPU.
+        conv = self._convert({"node_type_id": "m5.xlarge", "num_workers": 1})
+        cfg = conv.aidp_payload["driverConfig"]["driverShapeConfig"]
+        assert "ocpus" in cfg and "memoryInGBs" in cfg and cfg.get("gpus") == 0
 
     def test_gpu_log_line_mentions_dbx_ask_and_minimum(self):
         # The log line must include what DBX asked (so the operator sees the
-        # gap) and the minimum config they're getting.
+        # gap) and that it's defaulting to the minimum GPU config.
         conv = self._convert({
             "node_type_id": "g4dn.12xlarge",
             "num_workers": 1,
         })
         log = "\n".join(conv.shape_mapping_log_lines)
-        assert "GPU shape — mapped to minimum" in log
-        # The A10 minimum values
-        assert "1 GPU / 15 OCPU / 240 GB" in log
-        # Operator instruction
-        assert "Adjust manually in AIDP if higher capacity is needed." in log
+        assert "GPU shape — mapped to gpu.a10 with 1 GPU" in log
+        assert "DBX asked for" in log
+        assert "adjust in AIDP if higher capacity is needed" in log
 
     def test_gpu_log_line_present_for_both_driver_and_worker(self):
         # One log line per role — clear provenance for the operator.
@@ -236,8 +251,7 @@ class TestGpuMinimumConfigPolicy:
             "num_workers": 1,
         })
         log_text = "\n".join(conv.shape_mapping_log_lines)
-        # Two occurrences of the GPU-minimum notice (driver + worker)
-        assert log_text.count("GPU shape — mapped to minimum") == 2
+        assert log_text.count("GPU shape — mapped to gpu.a10 with 1 GPU") == 2
 
 
 # ---------------------------------------------------------------------------

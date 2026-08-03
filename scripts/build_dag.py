@@ -150,14 +150,18 @@ for path in _nb_paths:
                         target = target[len("/Workspace/{workspace_root}"):]
                         if target.startswith("/"):
                             target = target[1:]
-                    target = target.strip()
+                    # A Databricks %run target can end with "/" even when it
+                    # identifies a notebook (for example, ".../Imports/").
+                    # Strip it before adding the notebook extension so we
+                    # produce ".../Imports.ipynb", not ".../Imports/.ipynb".
+                    target = target.strip().rstrip("/")
                     if not target.endswith(".ipynb"):
                         target += ".ipynb"
                     runs.append(target)
 
                 # dbutils.notebook.run (only uncommented lines)
                 for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\'\\)]', _active_src):
-                    target = m.strip()
+                    target = m.strip().rstrip("/")
                     if target.startswith("/Workspace/{workspace_root}/"):
                         target = target[len("/Workspace/{workspace_root}/"):]
                     if not target.endswith(".ipynb"):
@@ -246,18 +250,19 @@ else:
                 else:
                     target = target.split()[0]
                     target = re.sub(r'\\$\\w+', '', target).strip()
+                target = target.rstrip("/")
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
             # dbutils.notebook.run
             for m in re.findall(r'notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
-                target = m.strip()
+                target = m.strip().rstrip("/")
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)
             # oidlUtils.notebook.run
             for m in re.findall(r'oidlUtils\\.notebook\\.run\\s*\\(\\s*["\\'](.*?)["\\']', _active_src):
-                target = m.strip()
+                target = m.strip().rstrip("/")
                 if not target.endswith(".ipynb"):
                     target += ".ipynb"
                 runs.append(target)

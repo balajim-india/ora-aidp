@@ -25,8 +25,10 @@ def rewrite_embedded_workspace_ref(target: str) -> str:
     joined onto the parent's repo dir, yielding an EMBEDDED workspace path like
     ``/Workspace/<repo>/HelperFunctions/Users/x@y.com/nb`` that doesn't exist in
     the repo. If the target contains a ``/Users//Repos//Shared/`` segment past
-    position 0, rewrite it to that absolute workspace path (earliest segment
-    wins) so it resolves via the real workspace location. Otherwise return the
+    position 0, rewrite it to that absolute workspace path. Repeat until the
+    path is stable: dependency scans can prepend both the export root and the
+    parent notebook owner, producing more than one embedded workspace root.
+    The deepest root is the actual absolute reference. Otherwise return the
     target unchanged.
 
     Single source of truth — used by dependency_resolver (dbx_export) and
@@ -38,12 +40,19 @@ def rewrite_embedded_workspace_ref(target: str) -> str:
     incorrectly truncated at that segment. Low likelihood (these are reserved
     workspace roots), but callers should be aware.
     """
-    best = -1
-    for root in ("/Users/", "/Repos/", "/Shared/"):
-        idx = target.find(root)
-        if idx > 0 and (best == -1 or idx < best):
-            best = idx
-    return target[best:] if best > 0 else target
+    current = target
+    while True:
+        best = -1
+        for root in ("/Users/", "/Repos/", "/Shared/"):
+            # Start at position 1 so an already-rooted path such as
+            # ``/Users/owner/Users/actual/notebook`` can still detect the
+            # second, embedded workspace root.
+            idx = current.find(root, 1)
+            if idx > 0 and (best == -1 or idx < best):
+                best = idx
+        if best <= 0:
+            return current
+        current = current[best:]
 
 # Buckets under <target-base>/  — every artifact lives in exactly one.
 KIND_NOTEBOOK = "notebook"

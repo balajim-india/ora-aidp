@@ -480,6 +480,235 @@ def _detect_kernel_global_shadow(code: str):
     )
 
 
+# ─── run_on_cluster read-only guard ─────────────────────────────────────────
+#
+# `run_on_cluster` is a diagnostic tool, but it shares the same live Spark
+# session as migrated-cell validation.  A diagnostic that calls INSERT (or a
+# DataFrame writer) therefore mutates customer data outside the migrated cell's
+# normal sandbox/redirect path.  This happened in ai_tool_Dsproxy_O1_FL on
+# 2026-07-29: three "inspect the error" probes executed the failing INSERT and
+# spent ~7.5 minutes filtering/writing Delta files.
+#
+# Keep this guard deliberately scoped to run_on_cluster.  Migrated cells still
+# go through the existing cell-text and writer-wrapper sandbox redirects.
+_READ_ONLY_SQL_COMMANDS = frozenset({
+    "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE",
+    "REFRESH", "SET",
+})
+_MUTATING_SQL_COMMANDS = frozenset({
+    "ALTER", "ANALYZE", "COMMENT", "COPY", "CREATE", "DELETE", "DROP",
+    "GRANT", "INSERT", "LOAD", "MERGE", "MSCK", "OPTIMIZE", "REPLACE",
+    "RESTORE", "REVOKE", "TRUNCATE", "UPDATE", "VACUUM",
+})
+_SPARK_WRITER_ATTRIBUTES = frozenset({
+    "write", "writeStream", "writeTo",
+})
+
+
+def _static_string_value(node, bindings):
+    """Best-effort static value for a SQL argument.
+
+    Formatted values become ``{...}``, preserving the SQL command around them.
+    Returning None means the value cannot be proven statically.
+    """
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return bindings.get(node.id)
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                parts.append("{...}")
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_string_value(node.left, bindings)
+        right = _static_string_value(node.right, bindings)
+        if left is not None and right is not None:
+            return left + right
+    # "SELECT ... {}".format(value) — formatting does not change the command.
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "format"):
+        return _static_string_value(node.func.value, bindings)
+    return None
+
+
+def _sql_without_comments_or_literals(sql_text: str) -> str:
+    """Mask SQL comments and quoted literals while preserving SQL keywords."""
+    # This is a conservative lexer, not a full SQL parser.  It handles the
+    # quoting/comment forms used by Spark SQL and makes mutation keywords inside
+    # comments or string values invisible to the command classifier.
+    out = []
+    i = 0
+    quote = None
+    while i < len(sql_text):
+        ch = sql_text[i]
+        nxt = sql_text[i + 1] if i + 1 < len(sql_text) else ""
+        if quote:
+            if ch == quote:
+                if nxt == quote:       # SQL doubled quote: '' or ""
+                    out.extend((" ", " "))
+                    i += 2
+                    continue
+                quote = None
+            out.append(" ")
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            while i < len(sql_text) and sql_text[i] not in "\r\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.extend((" ", " "))
+            i += 2
+            while i < len(sql_text):
+                if sql_text[i:i + 2] == "*/":
+                    out.extend((" ", " "))
+                    i += 2
+                    break
+                out.append(" ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _sql_mutation_reason(sql_text: str):
+    """Return a reason when SQL is mutating or cannot be classified read-only."""
+    masked = _sql_without_comments_or_literals(sql_text)
+    words = re.findall(r"[A-Za-z_]+", masked.upper())
+    if not words:
+        return "empty or unclassifiable Spark SQL"
+
+    command = words[0]
+    # EXPLAIN is explicitly safe even when the explained plan is an INSERT.
+    if command == "EXPLAIN":
+        return None
+    if command in _MUTATING_SQL_COMMANDS:
+        return f"mutating Spark SQL command {command}"
+    if command == "WITH":
+        # Spark permits WITH ... INSERT/MERGE/UPDATE/DELETE.  A CTE whose outer
+        # command is SELECT contains none of these mutation commands.
+        found = next((word for word in words if word in _MUTATING_SQL_COMMANDS), None)
+        if found:
+            return f"mutating Spark SQL command {found} after WITH"
+        return None
+    if command in _READ_ONLY_SQL_COMMANDS:
+        return None
+    return f"Spark SQL command {command} is not proven read-only"
+
+
+def _is_spark_sql_call(node):
+    """Whether an AST Call is a standard Spark/PySpark SQL entry point."""
+    import ast
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "sql":
+        return True
+    # aidp_compat exposes `sql` alongside `spark`; guard that convenience form.
+    return isinstance(node.func, ast.Name) and node.func.id == "sql"
+
+
+def _detect_run_on_cluster_mutation(code: str):
+    """Reject Spark mutations before run_on_cluster reaches the live kernel.
+
+    Returns None for code proven free of mutating Spark SQL/DataFrame writer
+    operations, otherwise an actionable BLOCKED message.  Unknown/dynamic SQL
+    is denied because a hard read-only boundary must fail closed.
+    """
+    import ast
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None  # preserve the normal kernel syntax-error path
+
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value_node = node.value
+            value = _static_string_value(value_node, bindings)
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    if value is None:
+                        bindings.pop(target.id, None)
+                    else:
+                        bindings[target.id] = value
+
+    parents = {
+        child: parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in _SPARK_WRITER_ATTRIBUTES:
+            # ``df.write`` is a property and is used as
+            # ``df.write.mode(...).save(...)``. A direct call ``obj.write(...)``
+            # is therefore not a Spark writer; it is commonly
+            # ``sys.stdout.write(...)`` or a local file handle. Keep bare
+            # ``df.write`` access blocked, and keep writeStream/writeTo
+            # unconditional because they do not collide with stdlib APIs.
+            parent = parents.get(node)
+            if (
+                node.attr == "write"
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+            ):
+                continue
+            return (
+                f"BLOCKED: run_on_cluster is strictly read-only; DataFrame "
+                f"`.{node.attr}` writer operations are not allowed. This guard "
+                f"only applies to diagnostics—normal migrated-cell sandbox "
+                f"redirects are unchanged. Inspect the schema/plan with "
+                f"`printSchema()`, `show()`, or `explain()` instead."
+            )
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr" and len(node.args) >= 2):
+            attr_name = _static_string_value(node.args[1], bindings)
+            if attr_name in _SPARK_WRITER_ATTRIBUTES:
+                return (
+                    f"BLOCKED: run_on_cluster is strictly read-only; dynamic "
+                    f"access to DataFrame `.{attr_name}` is not allowed."
+                )
+
+        if not _is_spark_sql_call(node):
+            continue
+        if not node.args:
+            return (
+                "BLOCKED: run_on_cluster is strictly read-only; Spark SQL "
+                "without a statically verifiable query is not allowed."
+            )
+        sql_text = _static_string_value(node.args[0], bindings)
+        if sql_text is None:
+            return (
+                "BLOCKED: run_on_cluster is strictly read-only; this Spark SQL "
+                "argument is dynamic and cannot be proven read-only. Use a "
+                "literal SELECT/DESCRIBE/SHOW/EXPLAIN query instead."
+            )
+        reason = _sql_mutation_reason(sql_text)
+        if reason:
+            return (
+                f"BLOCKED: run_on_cluster is strictly read-only ({reason}). "
+                f"Do not execute writes to reproduce an error. Use `EXPLAIN "
+                f"<statement>`, DESCRIBE, SELECT, or DataFrame `explain()` for "
+                f"diagnosis. Normal migrated-cell sandbox redirects are unchanged."
+            )
+    return None
+
+
 # ─── Pip Install Tracking ────────────────────────────────────────────────────
 
 _installed_packages: set = set()  # package names installed via pip during migration, cleared per job
@@ -1916,7 +2145,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "run_on_cluster",
-        "description": "Execute arbitrary Python/PySpark code on the AIDP cluster and return the output. Use this to: check table schemas (spark.sql('DESCRIBE table').show()), test data availability (spark.read.parquet('path').count()), inspect DataFrames, list files, or debug issues. The cluster has spark, sc, and aidp_compat available. Code must use print() to produce output. Keep code short and focused - this is for exploration, not for producing the final cell code.",
+        "description": "Execute strictly read-only Python/PySpark diagnostics on the AIDP cluster and return the output. Mutating Spark SQL (INSERT/CREATE/DROP/ALTER/MERGE/UPDATE/DELETE/etc.), dynamic SQL that cannot be proven read-only, and DataFrame write/writeStream/writeTo APIs are hard-blocked before execution. Use this to check table schemas (spark.sql('DESCRIBE table').show()), test data availability (spark.read.parquet('path').count()), inspect DataFrames, list files, EXPLAIN a write without executing it, or debug issues. The cluster has spark, sc, and aidp_compat available. Code must use print() to produce output. Keep code short and focused - this is for exploration, not for producing the final cell code.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -2455,6 +2684,9 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
     elif tool_name == "run_on_cluster":
         code = tool_input.get("code", "")
+        _mutation_msg = _detect_run_on_cluster_mutation(code)
+        if _mutation_msg:
+            return _mutation_msg
         # ─── Fix 7a (2026-07-25): hard code guardrail against FUSE-recursive scans ─
         #
         # These patterns are known to hang for tens of minutes on AIDP's FUSE-mounted

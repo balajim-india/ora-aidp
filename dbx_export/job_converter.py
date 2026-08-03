@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from . import sanitizer
+from .param_analysis import ParamPlan
 from .sanitizer import dbx_to_aidp_path, sanitize_task_key, sanitize_workflow_name
 
 
@@ -27,6 +28,38 @@ def _convert_parameters(items) -> List[Dict[str, str]]:
             if name is not None:
                 out.append({"name": str(name), "value": str(value) if value is not None else ""})
     return out
+
+
+def _merge_params(base: List[Dict[str, str]],
+                  extra: Optional[List[Dict[str, str]]]) -> List[Dict[str, str]]:
+    """Merge param-analysis extras (Q2 taskValues declarations) into a task's
+    base parameters, deduped by name. A non-empty extra value (the reader's
+    {{tasks...}} reference) overrides an empty base entry; base values are
+    otherwise preserved."""
+    if not extra:
+        return base
+    by_name = {p["name"]: p for p in base}
+    for p in extra:
+        cur = by_name.get(p["name"])
+        if cur is None:
+            base.append(p)
+            by_name[p["name"]] = p
+        elif p.get("value") and not cur.get("value"):
+            cur["value"] = p["value"]
+    return base
+
+
+def _drop_shadowing_job_params(params: List[Dict[str, str]],
+                               job_level_names: Optional[set]) -> List[Dict[str, str]]:
+    """Drop task-level params that are EMPTY placeholders for a name hoisted to
+    job level — they would shadow the job-level value (task overrides job). A
+    non-empty task value is a genuine override and is preserved. Job params
+    propagate to a task's getParameter without a task-level declaration
+    (confirmed AIDP behaviour), so the empty duplicate adds nothing but risk."""
+    if not job_level_names:
+        return params
+    return [p for p in params
+            if not (p["name"] in job_level_names and not p.get("value"))]
 
 
 def _convert_schedule(
@@ -69,8 +102,19 @@ def convert_dbx_task(
     dbx_cluster_key_to_aidp_key: Dict[str, str],
     dbx_existing_cluster_id_to_aidp_key: Optional[Dict[str, str]] = None,
     force_no_retries: bool = True,
+    extra_params: Optional[List[Dict[str, str]]] = None,
+    job_level_names: Optional[set] = None,
 ) -> Optional[Dict[str, Any]]:
     """Convert a single DBX task. Returns None if unsupported task type.
+
+    extra_params: task-value ({{tasks...}}) parameter declarations discovered by
+    param_analysis (setter valueless / reader reference), merged into the
+    notebook task's parameters. See dbx_export/param_analysis.py.
+
+    job_level_names: names hoisted to JOB level (Q1). An empty task-level entry
+    for such a name is a redundant placeholder that would SHADOW the job-level
+    value at runtime (task params override job params) — so it is dropped. A
+    non-empty task value is a real per-task override and is kept.
 
     Cluster resolution checks BOTH registries in this order:
       1. task.job_cluster_key → dbx_cluster_key_to_aidp_key (inline job_clusters[])
@@ -141,8 +185,19 @@ def convert_dbx_task(
             "minRetryIntervalMillis": min_retry_interval_ms,
             "isRetryOnTimeout": retry_on_timeout,
             "cluster": cluster,
-            "parameters": _convert_parameters(
-                [{"name": k, "value": v} for k, v in (nb.get("base_parameters") or {}).items()]
+            # Order matters: shadow-strip the BASE (widget) params FIRST, then
+            # merge the Q2 extras. Stripping after the merge could delete a Q2
+            # setter's valueless output declaration ({name, value: ""}) if that
+            # key were also job-level-hoisted — breaking {{tasks...}} resolution.
+            "parameters": _merge_params(
+                _drop_shadowing_job_params(
+                    _convert_parameters(
+                        [{"name": k, "value": v}
+                         for k, v in (nb.get("base_parameters") or {}).items()]
+                    ),
+                    job_level_names,
+                ),
+                extra_params,
             ),
             "timeoutSeconds": timeout,
         }
@@ -198,10 +253,15 @@ def convert_dbx_job(
     dbx_existing_cluster_id_to_aidp_key: Optional[Dict[str, str]] = None,
     aidp_default_cluster_key: Optional[str] = None,
     force_pause_schedule: bool = True,
+    param_plan: Optional[ParamPlan] = None,
 ) -> Dict[str, Any]:
     """Build the AIDP job payload (without the shell — caller POSTs shell first).
 
     Returns a dict ready for PUT /jobs/{key} with name, tasks, jobClusters, etc.
+
+    param_plan: optional result of param_analysis.analyze_task_params — hoists
+    shared widget params to job level (Q1) and injects taskValues {{tasks...}}
+    references onto reader/setter tasks (Q2).
     """
     settings = job_data.get("settings") or job_data
     dbx_name = settings.get("name") or f"dbx_job_{job_data.get('job_id','unknown')}"
@@ -216,10 +276,16 @@ def convert_dbx_job(
 
     tasks = []
     for t in settings.get("tasks", []):
+        extra_params = None
+        if param_plan and param_plan.task_extra_params:
+            extra_params = param_plan.task_extra_params.get(
+                sanitize_task_key(t.get("task_key", "")))
         converted = convert_dbx_task(
             t, target_base,
             dbx_cluster_key_to_aidp_key,
             dbx_existing_cluster_id_to_aidp_key=dbx_existing_cluster_id_to_aidp_key,
+            extra_params=extra_params,
+            job_level_names=set(param_plan.job_level_params) if param_plan else None,
         )
         if converted:
             # Default cluster fallback if task had no job_cluster_key
@@ -229,6 +295,14 @@ def convert_dbx_job(
             tasks.append(converted)
 
     job_params = _convert_parameters(settings.get("parameters", []))
+    # Q1: hoist shared widget params (read by a task but declared nowhere on it)
+    # to job level so every task's getParameter can resolve them — mirrors DBX
+    # run-level notebook_params being broadcast to all tasks.
+    if param_plan and param_plan.job_level_params:
+        existing = {p["name"] for p in job_params}
+        for name, val in sorted(param_plan.job_level_params.items()):
+            if name not in existing:
+                job_params.append({"name": name, "value": val})
 
     payload = {
         "name": aidp_name,

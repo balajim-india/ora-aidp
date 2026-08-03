@@ -583,12 +583,18 @@ class ClusterConversion:
 # risks bringing up an oversized (and very expensive) cluster the customer
 # didn't intend.
 #
-# Policy: on GPU shapes, force the SMALLEST config we know is valid on AIDP
-# (1 GPU / 15 OCPU) and log clearly what DBX asked. Operators can raise the
-# spec in AIDP if the workload truly needs more, but the default is safe.
+# Policy: on GPU shapes, force the SMALLEST valid config (1 GPU) and log what
+# DBX asked. Operators can raise the spec in AIDP if the workload needs more.
+#
+# IMPORTANT: gpu.a10 is a FIXED bundle — the create API fills OCPU/memory from
+# the gpu count and REJECTS a driverShapeConfig that also pins ocpus/memoryInGBs
+# ("gpus should be 1 or 2", misleading; verified 2026-08-03). So _shape_config
+# emits gpus ONLY for GPU shapes. The OCPU/MEMORY values below are INFORMATIONAL
+# — the bundle AIDP materializes (1 GPU → 15 OCPU / 240 GB; 2 → 30 / 480) — and
+# are intentionally NOT sent in the payload.
 _AIDP_GPU_MIN_GPUS = 1
-_AIDP_GPU_MIN_OCPUS = 15
-_AIDP_GPU_MIN_MEMORY_GB = 240   # A10 1x-bundle default; self-heal will correct if wrong
+_AIDP_GPU_MIN_OCPUS = 15        # informational: AIDP fills this for 1 GPU
+_AIDP_GPU_MIN_MEMORY_GB = 240   # informational: AIDP fills this for 1 GPU
 
 
 def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
@@ -614,19 +620,22 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     # GPU: always start at the minimum config; operators scale up in AIDP if
     # needed. See _AIDP_GPU_MIN_* constants above.
     if res.aidp_shape == AIDP_SHAPE_GPU:
+        # GPU shapes (gpu.a10) are FIXED bundles: the create API fills
+        # ocpus/memory from the gpu count and REJECTS a driverShapeConfig that
+        # also pins ocpus/memoryInGBs — it returns the misleading
+        # "driverShapeConfig is invalid! gpus should be 1 or 2" (empirically
+        # verified 2026-08-03: gpus-only creates succeed and AIDP materializes
+        # 1 GPU -> 15 OCPU/240 GB, 2 -> 30/480; sending ocpus/memory 400s).
+        # So emit gpus ONLY. Policy unchanged: default to the minimum 1-GPU
+        # bundle (GPU is costly); operators scale up in AIDP if needed.
         log_lines.append(
-            f"  [shape-normalize] {role}: GPU shape — mapped to minimum "
-            f"{AIDP_SHAPE_GPU} config ({_AIDP_GPU_MIN_GPUS} GPU / "
-            f"{_AIDP_GPU_MIN_OCPUS} OCPU / {_AIDP_GPU_MIN_MEMORY_GB} GB). "
-            f"DBX asked for {res.gpus} GPU / {res.ocpus} OCPU / "
-            f"{res.memory_gb} GB — GPU is costly, so we default to minimum. "
-            f"Adjust manually in AIDP if higher capacity is needed."
+            f"  [shape-normalize] {role}: GPU shape — mapped to {AIDP_SHAPE_GPU} "
+            f"with {_AIDP_GPU_MIN_GPUS} GPU (AIDP fills OCPU/memory from the fixed "
+            f"bundle). DBX asked for {res.gpus} GPU / {res.ocpus} OCPU / "
+            f"{res.memory_gb} GB — defaulting to minimum; adjust in AIDP if "
+            f"higher capacity is needed."
         )
-        return {
-            "ocpus": _AIDP_GPU_MIN_OCPUS,
-            "gpus": _AIDP_GPU_MIN_GPUS,
-            "memoryInGBs": _AIDP_GPU_MIN_MEMORY_GB,
-        }
+        return {"gpus": _AIDP_GPU_MIN_GPUS}
 
     try:
         norm = normalize_shape_config(
