@@ -324,6 +324,89 @@ class TestDatabricksConversion:
 
 
 # ---------------------------------------------------------------------------
+# Driver/worker shape-family harmonization
+#
+# AIDP rejects a create whose driver and worker use different shape names:
+#   "Invalid driver shape amd.generic and executor Shape intel.generic.
+#    Both need to have a same shape name"
+# Regression from the Navi export of DBX job 760704806286873 (2026-08-03):
+# driver c6i.24xlarge (48 OCPU) is overridden to amd.generic while the small
+# worker c6i.2xlarge stays intel.generic → mismatched pair → HTTP 400.
+# ---------------------------------------------------------------------------
+
+class TestDriverWorkerShapeHarmonization:
+    def _convert(self, spec):
+        from dbx_export.cluster_converter import convert_dbx_cluster
+        return convert_dbx_cluster(spec, "t", prefix="ai_tool")
+
+    def test_navi_job_760704806286873_mismatch_is_harmonized(self):
+        # The exact reported spec: big Intel driver + small Intel worker.
+        conv = self._convert({
+            "driver_node_type_id": "c6i.24xlarge",   # -> amd.generic (override)
+            "node_type_id": "c6i.2xlarge",           # -> intel.generic
+            "autoscale": {"min_workers": 1, "max_workers": 3},
+        })
+        payload = conv.aidp_payload
+        dc = payload["driverConfig"]
+        wc = payload["workerConfig"]
+        # Both roles now share ONE shape name — AIDP's requirement.
+        assert dc["driverShape"] == wc["workerShape"] == "amd.generic"
+        assert dc["driverNodeType"] == "amd.generic"
+        assert payload["nodeType"] == "amd.generic"
+        # Capacity preserved / snapped up on the common shape (never downsized).
+        assert (dc["driverShapeConfig"]["ocpus"],
+                dc["driverShapeConfig"]["memoryInGBs"]) == (64, 256)
+        assert (wc["workerShapeConfig"]["ocpus"],
+                wc["workerShapeConfig"]["memoryInGBs"]) == (4, 32)
+        # The change is surfaced, not silent.
+        assert any("shape-harmonize" in ln for ln in conv.shape_mapping_log_lines)
+
+    def test_matching_x86_shapes_not_touched(self):
+        # Both Intel and both within intel.generic's ceiling → stays intel.
+        conv = self._convert({
+            "driver_node_type_id": "m5.4xlarge",   # Intel 16 vCPU -> 8 OCPU
+            "node_type_id": "m5.xlarge",           # Intel 4 vCPU -> 2 OCPU
+            "num_workers": 2,
+        })
+        dc = conv.aidp_payload["driverConfig"]
+        wc = conv.aidp_payload["workerConfig"]
+        assert dc["driverShape"] == wc["workerShape"] == "intel.generic"
+        assert not any("shape-harmonize" in ln
+                       for ln in conv.shape_mapping_log_lines)
+
+    def test_helper_noop_when_shapes_already_equal(self):
+        from dbx_export.cluster_converter import harmonize_shape_family
+        from dbx_export.node_type_catalog import resolve_shape
+        d = resolve_shape("m5.4xlarge")
+        w = resolve_shape("m5.xlarge")
+        nd, nw, lines = harmonize_shape_family(d, w)
+        assert nd.aidp_shape == nw.aidp_shape == "intel.generic"
+        assert lines == []
+
+    def test_helper_coerces_x86_mismatch_to_amd(self):
+        from dbx_export.cluster_converter import harmonize_shape_family
+        from dbx_export.node_type_catalog import resolve_shape
+        d = resolve_shape("c6i.24xlarge")   # amd.generic (override)
+        w = resolve_shape("m5.xlarge")      # intel.generic
+        nd, nw, lines = harmonize_shape_family(d, w)
+        assert nd.aidp_shape == nw.aidp_shape == "amd.generic"
+        # Source arch stays truthful even after retargeting the shape.
+        assert nw.dbx_arch == "Intel"
+        assert "harmonized" in nw.note
+        assert len(lines) == 1 and "shape-harmonize" in lines[0]
+
+    def test_helper_raises_on_cross_family_mismatch(self):
+        # ARM driver + Intel worker cannot be reconciled without changing the
+        # instruction set — fail loudly rather than silently swap arch.
+        from dbx_export.cluster_converter import harmonize_shape_family
+        from dbx_export.node_type_catalog import resolve_shape
+        d = resolve_shape("r6g.4xlarge")    # arm.generic
+        w = resolve_shape("m5.xlarge")      # intel.generic
+        with pytest.raises(ShapeCapacityError, match="different families"):
+            harmonize_shape_family(d, w)
+
+
+# ---------------------------------------------------------------------------
 # Limits load/save round trip
 # ---------------------------------------------------------------------------
 
