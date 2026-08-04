@@ -51,6 +51,7 @@ def _load_module():
         "_neutralize_slack_execution",
         "_has_slack_evidence",
         "_get_receiver_before",
+        "_source_api_fallback_path",
     }
     wanted_names = {
         "_OLD_NB_BASES", "_DBX_ABS_PREFIXES", "_TV_SET_RE", "_TV_GET_RE",
@@ -78,6 +79,8 @@ def _load_module():
     mod.Tuple = Tuple
     mod.tprint = lambda *a, **k: None
     mod.EXPORT_BASE = ""
+    mod.MIGRATED_BASE = ""
+    mod.JOB_ROOT = ""
 
     mod_ast = ast.Module(body=keep, type_ignores=[])
     ast.fix_missing_locations(mod_ast)
@@ -92,6 +95,43 @@ def _load_module():
 
 
 M = _load_module()
+
+
+# ═══ Export snapshot fallback isolation ═══
+
+def test_source_api_fallback_uses_export_snapshot_for_migrated_child():
+    """A FUSE miss must not make an exported migration read live Users/ state."""
+    M.EXPORT_BASE = "ai_tool_exported/notebooks"
+    M.MIGRATED_BASE = "/Workspace/ai_tool_migrated/ai_tool_BSRISK_Scoring_Job/notebooks"
+    M.JOB_ROOT = ""
+
+    child = (
+        "/Workspace/ai_tool_migrated/ai_tool_BSRISK_Scoring_Job/notebooks/"
+        "Users/vaibhav.tripathi@navi.com/init_util.ipynb"
+    )
+    assert M._source_api_fallback_path(child) == (
+        "ai_tool_exported/notebooks/Users/vaibhav.tripathi@navi.com/init_util.ipynb"
+    )
+
+
+def test_source_api_fallback_non_export_behavior_is_unchanged():
+    M.EXPORT_BASE = ""
+    M.MIGRATED_BASE = "/Workspace/ai_tool_migrated/job/notebooks"
+    M.JOB_ROOT = ""
+
+    child = "/Workspace/ai_tool_migrated/job/notebooks/Users/user@example.com/util.ipynb"
+    assert M._source_api_fallback_path(child) == "Users/user@example.com/util.ipynb"
+
+
+def test_source_api_fallback_does_not_double_export_prefix():
+    M.EXPORT_BASE = "ai_tool_exported/notebooks"
+    M.MIGRATED_BASE = "/Workspace/ai_tool_migrated/job/notebooks"
+    M.JOB_ROOT = ""
+
+    child = "/Workspace/ai_tool_exported/notebooks/Users/user@example.com/util.ipynb"
+    assert M._source_api_fallback_path(child) == (
+        "ai_tool_exported/notebooks/Users/user@example.com/util.ipynb"
+    )
 
 
 # ═══════════════════════ Fix 7r: aidp_dbutils rewrite ═══════════════════════

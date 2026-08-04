@@ -1814,7 +1814,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Disqualifying failures
     task_failed = [n for n in graph.notebooks.values() if n.role == "task" and n.export_error is not None]
-    run_dep_failed = [n for n in graph.notebooks.values() if n.role == "run_dep" and n.export_error is not None]
+    run_dep_failed = [
+        n for n in graph.notebooks.values()
+        if n.role == "run_dep"
+        and n.export_error is not None
+        and n.strict_required
+    ]
     file_failed = [n for n in graph.files.values() if n.fetch_error not in (None, "external_uri_skipped")]
     child_job_failed = [j for j in graph.jobs.values() if j.fetch_error is not None and j.dbx_job_id != str(args.job_id)]
 

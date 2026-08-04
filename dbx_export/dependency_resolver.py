@@ -52,6 +52,11 @@ class NotebookNode:
     # False if it's a plain Python/Scala utility module (preserve extension).
     is_notebook: bool = True
     final_extension: str = ".ipynb"
+    # False only for candidates found by the loose all-string-literals scan.
+    # Those candidates are useful for indirect notebook.run patterns, but a
+    # failed export is not proof of a broken dependency because the scan is
+    # deliberately heuristic (and may encounter ordinary workspace paths).
+    strict_required: bool = True
 
 
 @dataclass
@@ -174,7 +179,12 @@ def _resolve_run_target(raw: str, parent_dir: str) -> str:
     return posixpath.normpath(target)
 
 
-def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=None) -> List[str]:
+def extract_run_targets(
+    nb_dict: Dict[str, Any],
+    notebook_dbx_path: str,
+    log=None,
+    inferred_out: Optional[Set[str]] = None,
+) -> List[str]:
     """Find %run, dbutils.notebook.run, oidlUtils.notebook.run targets.
 
     Works across notebook languages: %run and notebook.run literals are pulled
@@ -182,9 +192,14 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
     Python cells. When `log` is provided, a notebook.run() whose path argument
     is a runtime variable (not a string literal) is warned about — such refs
     cannot be resolved statically and would otherwise be silently dropped.
+
+    When ``inferred_out`` is supplied, it is populated with targets found only
+    by the loose path-literal fallback. Direct ``%run`` and notebook.run
+    references always take precedence if the same target is seen both ways.
     """
     parent_dir = posixpath.dirname(notebook_dbx_path)
-    out: List[str] = []
+    explicit_out: List[str] = []
+    heuristic_out: List[str] = []
 
     # Pre-pass: constant propagation. Collect variable -> string-literal
     # assignments across ALL code cells so a path stored in a variable and then
@@ -225,14 +240,14 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
         for m in _RUN_RE.finditer(active):
             t = _resolve_run_target(m.group(1), parent_dir)
             if t:
-                out.append(t)
+                explicit_out.append(t)
 
         # dbutils/oidlUtils.notebook.run("literal", ...) — language-agnostic
         # regex. Catches Scala/R/SQL cells where the AST pass below bails.
         for m in _NOTEBOOK_RUN_RE.finditer(active):
             t = _resolve_run_target(m.group(2), parent_dir)
             if t:
-                out.append(t)
+                explicit_out.append(t)
 
         # dbutils.notebook.run + oidlUtils.notebook.run — AST pass (Python).
         # Resolves: (a) hard-coded string-literal first args, and (b) a first
@@ -267,13 +282,13 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
                 continue
             arg0 = node.args[0]
             if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                out.append(_resolve_run_target(arg0.value, parent_dir))
+                explicit_out.append(_resolve_run_target(arg0.value, parent_dir))
             elif isinstance(arg0, ast.Name) and arg0.id in var_literals:
                 lits = var_literals[arg0.id]
                 for lit in lits:
                     t = _resolve_run_target(lit, parent_dir)
                     if t:
-                        out.append(t)
+                        explicit_out.append(t)
                 if log is not None:
                     log(f"  [info] {notebook_dbx_path}: notebook.run({arg0.id}) — "
                         f"path is a variable; resolved via constant propagation to "
@@ -326,11 +341,19 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
             if any(_vlower.endswith(ext) for ext in (
                     ".py", ".jar", ".whl", ".csv", ".json", ".pkl",
                     ".parquet", ".txt", ".yaml", ".yml", ".sh", ".sql",
-                    ".zip", ".tar.gz", ".html", ".md", ".xml")):
+                    ".zip", ".tar.gz", ".html", ".md", ".xml",
+                    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+                    ".bmp", ".tif", ".tiff", ".pdf")):
+                continue
+            # A user's workspace root is a directory, not a notebook. These
+            # commonly appear as configuration constants (for example in a
+            # shared BasicImports notebook) and must not become dependencies.
+            _canonical = _v[len("/Workspace"):] if _v.startswith("/Workspace/") else _v
+            if re.fullmatch(r"/Users/[^/]+", _canonical):
                 continue
             _t = _resolve_run_target(_v, parent_dir)
             if _t:
-                out.append(_t)
+                heuristic_out.append(_t)
                 if log is not None:
                     log(f"  [info] {notebook_dbx_path}: loose-scan discovered "
                         f"path-like literal '{_v}' → {_t} "
@@ -340,10 +363,12 @@ def extract_run_targets(nb_dict: Dict[str, Any], notebook_dbx_path: str, log=Non
     # Dedup, preserve order.
     seen = set()
     uniq = []
-    for t in out:
+    for t in explicit_out + heuristic_out:
         if t and t not in seen:
             seen.add(t)
             uniq.append(t)
+    if inferred_out is not None:
+        inferred_out.update(set(heuristic_out) - set(explicit_out))
     return uniq
 
 
@@ -584,7 +609,11 @@ class DependencyResolver:
             for _sp in new_siblings:
                 nb_queue.append(_sp)
 
-            for target in extract_run_targets(node.nb_dict, p, log=self.log):
+            inferred_targets: Set[str] = set()
+            run_targets = extract_run_targets(
+                node.nb_dict, p, log=self.log, inferred_out=inferred_targets,
+            )
+            for target in run_targets:
                 # %run children of a git-backed notebook are typically also
                 # in the same repo — inherit the parent's git context. BUT
                 # if the target is an absolute Databricks workspace path
@@ -630,6 +659,7 @@ class DependencyResolver:
                         git_owner=child_git_owner,
                         git_repo=child_git_repo,
                         git_branch=child_git_branch,
+                        strict_required=target not in inferred_targets,
                     )
                     nb_queue.append(target)
                 else:
@@ -777,12 +807,17 @@ class DependencyResolver:
         git_owner: Optional[str] = None,
         git_repo: Optional[str] = None,
         git_branch: Optional[str] = None,
+        strict_required: bool = True,
     ):
         if dbx_path in g.notebooks:
             existing = g.notebooks[dbx_path]
             existing.referenced_by.append(ref)
             if role == "task" and existing.role != "task":
                 existing.role = "task"
+            # A direct reference discovered after a heuristic reference
+            # upgrades the node to a required dependency.
+            if strict_required:
+                existing.strict_required = True
             # Inherit git info if we now have it and didn't before.
             if git_owner and not existing.git_owner:
                 existing.git_owner = git_owner
@@ -792,6 +827,7 @@ class DependencyResolver:
         g.notebooks[dbx_path] = NotebookNode(
             dbx_path=dbx_path, role=role, referenced_by=[ref],
             git_owner=git_owner, git_repo=git_repo, git_branch=git_branch,
+            strict_required=strict_required,
         )
 
     def _enqueue_file(self, g: Graph, uri: str, kind: str, ref: str):

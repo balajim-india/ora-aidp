@@ -5386,6 +5386,124 @@ def _rewrite_subprocess_pip_install(source: str) -> str:
     return out
 
 
+_LINE_MAGIC_PIP_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<command>(?:%|!)pip[ \t]+install\b(?P<args>[^\n]*))$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _rewrite_embedded_pip_magics(source: str) -> str:
+    """Neutralize ``%pip``/``!pip install`` lines embedded in Python cells.
+
+    Package discovery/install happens before cell execution (exporter-generated
+    requirements plus the executor's import scan).  Leaving an embedded IPython
+    shell magic in a mixed Python cell is therefore both redundant and unsafe:
+    AIDP can stop the cell at the magic, so later imports never establish their
+    symbols even though the package itself was installed successfully.
+
+    A cell containing only a pip magic is intentionally left unchanged for the
+    dedicated cluster-libraries handler in ``process_notebook``.  In a mixed
+    cell, each active pip-magic line is replaced by an indentation-preserving
+    ``pass`` statement.  ``pass`` (rather than a comment) keeps suites such as
+    ``except:`` and ``if:`` syntactically valid.  Matches inside comments and
+    string literals are ignored, and the transformation is idempotent.
+    """
+    lower = source.lower()
+    if "pip" not in lower or "install" not in lower or not _cell_is_python(source):
+        return source
+
+    matches = list(_LINE_MAGIC_PIP_RE.finditer(source))
+    if not matches:
+        return source
+
+    active_ranges = _python_active_ranges(source)
+    active_matches = [m for m in matches if _pos_in_active_range(m.start("command"), active_ranges)]
+    if not active_matches:
+        return source
+
+    # Preserve the existing whole-cell handler, which performs the cluster API
+    # install and records the cell as a package-management cell.  Comments and
+    # blank lines do not make a pip-only cell "mixed".
+    active_non_comment_lines = [
+        line.strip()
+        for line in source.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(active_matches) == 1 and len(active_non_comment_lines) == 1:
+        return source
+
+    out = source
+    for match in reversed(active_matches):
+        original = match.group("command").rstrip()
+        replacement = (
+            f"{match.group('indent')}pass  # Oracle tool modification: "
+            f"{original} stripped; package pre-installed via cluster libraries"
+        )
+        out = out[:match.start()] + replacement + out[match.end():]
+    return out
+
+
+_RECURSIVE_IMPORT_LIBRARIES_RE = re.compile(
+    r"^(?P<indent>[ \t]+)import_libraries\(\)[ \t]*(?:#.*)?$",
+    re.MULTILINE,
+)
+
+
+def _rewrite_recursive_import_libraries(source: str) -> str:
+    """Replace recursive missing-library retries with a re-raise.
+
+    Databricks helper cells commonly catch ImportError, attempt runtime pip,
+    then recursively call ``import_libraries()``.  Runtime pip is stripped on
+    AIDP because packages are installed through cluster libraries.  If a
+    package is still missing, recursion repeats the same failure indefinitely.
+    Re-raising preserves the original ModuleNotFoundError so the existing
+    runtime auto-installer can identify the exact module and retry safely.
+
+    Only indented recursive calls inside the canonical helper shape are
+    changed; the unindented top-level invocation remains intact.
+    """
+    if "def import_libraries" not in source or "libraries_to_install" not in source:
+        return source
+
+    def _replace(match):
+        return (
+            f"{match.group('indent')}raise  # Oracle tool modification: "
+            "cluster libraries are installed before execution; do not recurse"
+        )
+
+    return _RECURSIVE_IMPORT_LIBRARIES_RE.sub(_replace, source)
+
+
+def _extract_notebook_imports(content: bytes) -> Set[str]:
+    """Collect Python package imports from a downloaded notebook payload.
+
+    This is used for direct ``%run`` children before Pass-2 execution.  Root
+    cell plans intentionally stop analysis at ``%run`` cells, so without this
+    aggregation imports inside child notebooks never reach the cluster-library
+    preflight.  ``fuse_scanner.extract_imports`` handles nested imports and
+    literal ``libraries_to_install`` lists deterministically.
+    """
+    from fuse_scanner import extract_imports
+
+    try:
+        notebook = json.loads(content.decode("utf-8") if isinstance(content, bytes) else content)
+    except (AttributeError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        return set()
+
+    imports: Set[str] = set()
+    for cell in notebook.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        source = cell.get("source", "")
+        if isinstance(source, list):
+            source = "".join(source)
+        stripped = (source or "").lstrip().lower()
+        if stripped.startswith(("%scala", "%%scala", "%sql", "%%sql")):
+            continue
+        imports.update(extract_imports(source or ""))
+    return imports
+
+
 def _apply_field_learned_swaps(source: str) -> str:
     """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
 
@@ -5399,6 +5517,15 @@ def _apply_field_learned_swaps(source: str) -> str:
     # at cluster level via L1's pip_deps.txt aggregation). Prevents the
     # Model_Mon 001_library_importing.ipynb 17-minute hang.
     source = _rewrite_subprocess_pip_install(source)
+    # Fix 7c-ext L3: the whole-cell pip handler below cannot see an indented
+    # magic such as ``except: !pip install pulp``.  Strip those embedded
+    # commands before the full cell is executed, preserving suite syntax with
+    # ``pass``.  The package was already discovered/installed in Pass 1.
+    source = _rewrite_embedded_pip_magics(source)
+    # A stripped runtime-pip branch must not recursively retry the same failed
+    # imports forever. Re-raise the original ModuleNotFoundError so the normal
+    # cluster-level auto-install path can act on it.
+    source = _rewrite_recursive_import_libraries(source)
     return source
 
 
@@ -7155,6 +7282,18 @@ def _source_api_fallback_path(child_path: str) -> str:
 
     if JOB_ROOT and not nb_rel.startswith(JOB_ROOT) and not nb_rel.startswith("Users/"):
         nb_rel = f"{JOB_ROOT.rstrip('/')}/{nb_rel}"
+
+    # An exported migration must remain snapshot-consistent even when the AIDP
+    # FUSE mount misses a migrated child and the runtime inliner falls back to
+    # the workspace download API.  Previously this fallback returned
+    # ``Users/...`` and silently loaded the live source notebook, bypassing the
+    # exported snapshot used by ensure_migrated().  That allowed post-export
+    # edits (for example init_util adding /Workspace/dbc/invoke_job.ipynb) to
+    # leak into an otherwise frozen migration run.
+    if EXPORT_BASE:
+        export_prefix = EXPORT_BASE.strip("/") + "/"
+        if not nb_rel.startswith(export_prefix):
+            nb_rel = export_prefix + nb_rel.lstrip("/")
     return nb_rel
 
 
@@ -8413,11 +8552,15 @@ async def process_notebook(
                 dep_abs += ".ipynb"
             # Manifest-driven override: swap when naive resolution misses
             dep_abs = _resolve_relative_dep(notebook_path, dep_abs)
-            # Strip /Workspace/ for the AIDP downloadFileMeta API
+            # Strip /Workspace/ for the AIDP downloadFileMeta API. For an
+            # exported migration, retain snapshot isolation in this context
+            # preload too; otherwise nested imports can be discovered from a
+            # newer live Users/... notebook than the one Pass-1 migrates.
             dep_normalized = dep_abs.lstrip("/")
             if dep_normalized.startswith("Workspace/"):
                 dep_normalized = dep_normalized[len("Workspace/"):]
-            dep_content = download_notebook(dep_normalized)
+            dep_download_path = _source_api_fallback_path(dep_abs)
+            dep_content = download_notebook(dep_download_path)
             if dep_content:
                 downloaded_deps[dep_normalized] = dep_content
         dependent_context = get_dependent_notebook_context(content.decode('utf-8', errors='replace'), downloaded_deps)
@@ -8452,6 +8595,8 @@ async def process_notebook(
             all_imports = set()
             for plan in cell_plans:
                 all_imports.update(plan.get("dependencies", []))
+            for dep_content in downloaded_deps.values():
+                all_imports.update(_extract_notebook_imports(dep_content))
             if all_imports:
                 try:
                     from cluster_lifecycle import ensure_requirements_installed

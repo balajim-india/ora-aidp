@@ -168,6 +168,10 @@ _JM = _extract(JM_SRC, {
     "_cell_is_python",
     "_find_matching_paren",
     "_rewrite_subprocess_pip_install",
+    "_LINE_MAGIC_PIP_RE",
+    "_rewrite_embedded_pip_magics",
+    "_RECURSIVE_IMPORT_LIBRARIES_RE",
+    "_rewrite_recursive_import_libraries",
 })
 
 
@@ -238,6 +242,102 @@ def test_l2_idempotent_on_second_pass():
     once = _JM._rewrite_subprocess_pip_install(src)
     twice = _JM._rewrite_subprocess_pip_install(once)
     assert once == twice
+
+
+def test_l2_rewrites_indented_bang_pip_in_mixed_import_cell():
+    """State-Based Allocation regression: an embedded !pip command must not
+    prevent the imports after it from executing on AIDP."""
+    src = '''try:
+    import pulp
+except ImportError:
+    !pip install pulp
+
+import json
+import requests
+import pulp
+'''
+    out = _JM._rewrite_embedded_pip_magics(src)
+    assert "!pip install pulp" in out  # retained as explanatory comment text
+    assert "    pass  # Oracle tool modification:" in out
+    assert "import requests" in out
+    compile(out, "<embedded-pip>", "exec")
+
+
+def test_l2_rewrites_percent_pip_in_if_suite():
+    src = '''if needs_package:
+    %pip install requests==2.34.2
+after = True
+'''
+    out = _JM._rewrite_embedded_pip_magics(src)
+    assert "    pass  # Oracle tool modification:" in out
+    assert "after = True" in out
+    compile(out, "<embedded-percent-pip>", "exec")
+
+
+def test_l2_leaves_standalone_pip_cell_for_existing_handler():
+    for src in ("!pip install pulp", "%pip install requests==2.34.2\n"):
+        assert _JM._rewrite_embedded_pip_magics(src) == src
+
+
+def test_l2_embedded_pip_rewrite_is_idempotent():
+    src = '''try:
+    import pulp
+except:
+    !pip install pulp
+import requests'''
+    once = _JM._rewrite_embedded_pip_magics(src)
+    assert _JM._rewrite_embedded_pip_magics(once) == once
+
+
+def test_l2_does_not_rewrite_pip_text_in_comment_or_triple_string():
+    src = '''# !pip install comment_only
+example = """
+!pip install documentation_only
+"""
+value = 1
+'''
+    assert _JM._rewrite_embedded_pip_magics(src) == src
+
+
+def test_l2_recursive_import_helper_reraises_instead_of_recursing():
+    """Exact BSRISK dream-utils shape: keep the initial call, remove retry."""
+    src = '''def import_libraries():
+  try:
+    from slack_sdk import WebClient
+    from knockknock import slack_sender
+    import openpyxl
+  except:
+    libraries_to_install = ["slack_sdk", "knockknock", "openpyxl"]
+    for each_library in libraries_to_install:
+      None
+    import_libraries()
+  return
+
+import_libraries()
+'''
+    out = _JM._rewrite_recursive_import_libraries(src)
+    assert "    raise  # Oracle tool modification:" in out
+    call_lines = [line for line in out.splitlines() if line.strip() == "import_libraries()"]
+    assert call_lines == ["import_libraries()"]
+    compile(out, "<recursive-import-helper>", "exec")
+
+
+def test_l2_recursive_import_helper_rewrite_is_idempotent():
+    src = '''def import_libraries():
+    try:
+        import optional_pkg
+    except ImportError:
+        libraries_to_install = ["optional_pkg"]
+        import_libraries()
+import_libraries()
+'''
+    once = _JM._rewrite_recursive_import_libraries(src)
+    assert _JM._rewrite_recursive_import_libraries(once) == once
+
+
+def test_l2_unrelated_recursive_function_is_untouched():
+    src = "def walk():\n    walk()\nwalk()\n"
+    assert _JM._rewrite_recursive_import_libraries(src) == src
 
 
 def test_l2_multiline_call_with_kwargs():

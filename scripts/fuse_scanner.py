@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import json
+import ast
 import os
 import re
 import sys
@@ -201,11 +202,64 @@ def _load_external_db(db_path: str) -> None:
 
 
 def extract_imports(src: str) -> list[str]:
-    """Return list of top-level package names imported in cell source."""
-    pkgs = set()
-    for m in _IMPORT_RE.finditer(src):
-        raw = m.group(1) or m.group(2)
-        pkgs.add(raw.split(".")[0])
+    """Return importable top-level package names required by Python code.
+
+    AST walking deliberately includes imports nested in functions and
+    try/except blocks.  It also recognizes literal installer lists used by
+    many Databricks notebooks, such as
+    ``libraries_to_install = ["slack_sdk", "knockknock"]``.  Those packages
+    must be installed through the AIDP cluster-libraries API before executing
+    the cell; runtime pip is unsupported and recursive retry helpers can hang.
+
+    If a mixed/magic cell cannot be parsed, retain the legacy regex fallback.
+    Only valid import-module identifiers are returned from literal lists.
+    """
+    pkgs: set[str] = set()
+    clean_lines = [
+        line for line in (src or "").splitlines()
+        if not line.lstrip().startswith(("%", "!"))
+    ]
+    clean_source = "\n".join(clean_lines)
+
+    try:
+        tree = ast.parse(clean_source)
+    except SyntaxError:
+        for match in _IMPORT_RE.finditer(src or ""):
+            raw = match.group(1) or match.group(2)
+            pkgs.add(raw.split(".")[0])
+        return sorted(pkgs)
+
+    literal_list_names = {
+        "libraries_to_install",
+        "library_to_install",
+        "packages_to_install",
+        "package_to_install",
+        "libs_to_install",
+    }
+    valid_module = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                pkgs.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            pkgs.add(node.module.split(".")[0])
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(
+                isinstance(target, ast.Name) and target.id.lower() in literal_list_names
+                for target in targets
+            ):
+                continue
+            value = node.value
+            if not isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                continue
+            for element in value.elts:
+                if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                    module = element.value.strip()
+                    if valid_module.fullmatch(module):
+                        pkgs.add(module.split(".")[0])
+
     return sorted(pkgs)
 
 

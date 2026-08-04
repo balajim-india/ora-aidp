@@ -1,7 +1,7 @@
 """Path / name sanitization + target-base guardrails.
 
 Single source of truth for two concerns:
-  (a) turning DBX names / paths into AIDP-safe names (spaces -> underscore, etc.)
+  (a) turning DBX names / paths into AIDP-safe names (spaces/plus -> underscore, etc.)
   (b) computing the final AIDP target path under <target-base> and asserting
       that every write the rest of the codebase performs stays inside the
       export namespace.
@@ -77,14 +77,16 @@ _BUCKET_FOR_KIND = {
 def sanitize_segment(s: str) -> str:
     """Sanitize a single path segment or display name.
 
-    Replaces spaces/dashes/parens with underscore (matches the reference
-    notebook's translate(' -()', '____')), collapses repeated underscores,
-    strips leading/trailing punctuation. Preserves dots so '.ipynb' / '.jar'
-    extensions survive.
+    Replaces spaces, plus signs, dashes, and parentheses with underscores,
+    collapses repeated underscores, and strips leading/trailing punctuation.
+    AIDP rejects ``+`` in workspace object names even though Databricks allows
+    it. Preserves dots so '.ipynb' / '.jar' extensions survive.
     """
     if not s:
         return s
-    out = s.translate(str.maketrans({" ": "_", "-": "_", "(": "_", ")": "_"}))
+    out = s.translate(
+        str.maketrans({" ": "_", "+": "_", "-": "_", "(": "_", ")": "_"})
+    )
     out = re.sub(r"_+", "_", out)
     out = out.strip("_")
     # AIDP reserves the workspace-root name: a MID-PATH folder segment named
@@ -115,20 +117,42 @@ def sanitize_path(p: str) -> str:
 
 
 def sanitize_workflow_name(name: str, prefix: str) -> str:
-    """ai_tool_<sanitized>.  Reference cell 90 uses translate('-() ', '____')."""
-    base = sanitize_segment(name)
+    """Return an AIDP-safe workflow resource name under ``prefix``.
+
+    Workspace paths may legitimately contain characters such as ``@`` and
+    ``.`` so :func:`sanitize_segment` intentionally preserves them.  AIDP
+    workflow and cluster resource names are stricter: they must start with a
+    letter and may contain only letters, digits, underscores, and slashes.
+    Apply that resource-specific rule here instead of tightening path
+    sanitization globally.
+    """
+    base = _sanitize_resource_name(name)
     return f"{prefix}_{base}" if not base.startswith(f"{prefix}_") else base
 
 
 def sanitize_cluster_name(name: str, prefix: str) -> str:
     """ai_tool_<sanitized>. Same rules as workflow name."""
-    base = sanitize_segment(name)
+    base = _sanitize_resource_name(name)
     return f"{prefix}_{base}" if not base.startswith(f"{prefix}_") else base
+
+
+def _sanitize_resource_name(name: str) -> str:
+    """Sanitize the non-prefix part of an AIDP workflow/cluster name."""
+    base = sanitize_segment(name)
+    base = re.sub(r"[^A-Za-z0-9_/]", "_", base)
+    base = re.sub(r"_+", "_", base)
+    # Trim replacement punctuation at each slash boundary as well as at the
+    # ends, avoiding names such as ``A_job_v2_/daily``.
+    return "/".join(
+        segment.strip("_") for segment in base.split("/") if segment.strip("_")
+    )
 
 
 def sanitize_task_key(key: str) -> str:
     """Task keys allow underscores. Reference uses translate('-()', '___')."""
-    return key.translate(str.maketrans({"-": "_", "(": "_", ")": "_", " ": "_"}))
+    return key.translate(
+        str.maketrans({"-": "_", "+": "_", "(": "_", ")": "_", " ": "_"})
+    )
 
 
 def normalize_workspace_path(p: str) -> str:
