@@ -276,3 +276,30 @@ python3 scripts/test_jar_functionality.py \
 | `scripts/analyze_jars.py` | Download and analyze JARs for Spark 3.5 compatibility |
 | `scripts/consolidate_reports.py` | Aggregate all analysis reports into migration plan |
 | `scripts/setup_migration_cluster.py` | Provision baseline deps on a cluster (writes default_requirements.txt, copies baseline JARs, installs pip) |
+
+## 11. Migration Behavior Flags (environment variables)
+
+The migrator applies a few **deterministic** source rewrites while migrating a cell.
+Two of them change runtime semantics or the physical plan, so each is gated by an
+environment variable with three modes:
+
+- `apply` — perform the rewrite.
+- `report` — log what it *would* rewrite, but leave the code unchanged (dry-run/audit).
+- `off` — disable the rewrite entirely.
+
+Set them when launching the migrator, e.g.:
+
+```bash
+# Keep the original raise-on-missing-config behavior for this run
+AIDP_CONFIG_FALLBACK=off ./run_migration.sh --jobs MyJob
+```
+
+| Env var | Default | What it does | Why it's a knob |
+|---------|---------|--------------|-----------------|
+| `AIDP_CONFIG_FALLBACK` | `apply` | Adds `fallback=None` to `configparser` `.get/.getint/.getfloat/.getboolean` calls that lack it, so a missing Databricks `config.ini` (DBX secrets configs aren't staged on AIDP) returns `None` instead of raising `NoOptionError`/`NoSectionError` and sending Opus into a long fix grind. Strictly scoped to `ConfigParser()`-family objects created in the **same cell** — never touches `dict.get` / `os.environ.get` / `requests.get`. | It changes `raise` → `None`. Harmless when those values feed only disabled Databricks-side paths (PAT, base URL, Slack tokens — the common case; a genuinely-required value still surfaces as a `None` error downstream). Use `off` for a notebook where a missing config value must fail loudly; `report` to audit which calls it would touch first. |
+| `AIDP_CROSSJOIN_BROADCAST` | `report` | Wraps a small literal/inline dimension DataFrame in `F.broadcast(...)` (with `.coalesce(1)`) to avoid a cartesian `crossJoin` blowup. Result-identical (a physical-plan hint only); guarded so it never fires on a large or read-derived frame. | Performance-only. Defaults to `report` (logs a recommendation without changing code); set `apply` to actually perform the rewrite. |
+
+Both rewrites are **idempotent**, safe on unparseable input (return the source
+unchanged), and log every applied/would-apply change to the run log
+(`config-fallback APPLIED: ...`, `crossjoin-broadcast REPORT-ONLY (would apply): ...`)
+so the edit stays auditable.

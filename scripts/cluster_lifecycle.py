@@ -237,6 +237,32 @@ async def ensure_cluster_running(cluster_id: str, timeout: int = 1800):
     name = get_cluster_display_name(cluster_id)
     print(f"[cluster-lifecycle] Cluster {name} ({cluster_id[:12]}...): {state}", flush=True)
 
+    poll_interval = 30  # seconds
+    elapsed = 0
+
+    # A cluster can be mid-shutdown when we arrive — e.g. idle auto-termination
+    # fired during a stall. STOPPING/TERMINATING are TRANSIENT: we cannot start a
+    # cluster that is still stopping, and we must NOT treat it as a fatal
+    # "unexpected state" (the old behaviour, which hard-failed the job). Wait for
+    # it to reach a settled state, then fall through to the normal start path
+    # below. Shares the `elapsed` budget with the poll loop so total wait is
+    # still bounded by `timeout`.
+    if state in ("STOPPING", "TERMINATING"):
+        print(f"[cluster-lifecycle] Cluster {name} is {state} (mid-shutdown) — "
+              f"waiting for it to fully stop, then starting...", flush=True)
+        while elapsed < timeout:
+            await asyncio.sleep(poll_interval)
+            elapsed += poll_interval
+            state = get_cluster_state(cluster_id)
+            mins = elapsed // 60
+            secs = elapsed % 60
+            print(f"[cluster-lifecycle] {name}: {state} ({mins}m{secs:02d}s / {timeout // 60}m, settling)", flush=True)
+            if state in ("INACTIVE", "STOPPED", "ACTIVE"):
+                break
+            if state in ("FAILED", "DELETED", "DELETING"):
+                raise RuntimeError(
+                    f"Cluster {cluster_id} entered state '{state}' during shutdown — cannot proceed.")
+
     if state == "ACTIVE":
         return
 
@@ -249,9 +275,8 @@ async def ensure_cluster_running(cluster_id: str, timeout: int = 1800):
             f"Cluster {cluster_id} is in unexpected state '{state}' — "
             f"cannot auto-start. Please check the AIDP console.")
 
-    # Poll until ACTIVE
-    poll_interval = 30  # seconds
-    elapsed = 0
+    # Poll until ACTIVE (continues from `elapsed`, which the settle loop above
+    # may already have advanced).
     while elapsed < timeout:
         await asyncio.sleep(poll_interval)
         elapsed += poll_interval

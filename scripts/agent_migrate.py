@@ -908,18 +908,19 @@ ANALYSIS_PROMPT = """You are a Databricks-to-Oracle-AIDP migration analyst. Orac
 - Structured Streaming Databricks-specific sources/sinks
 
 ### LOW severity:
-- dbutils.widgets -> oidlUtils.parameters.getParameter (comment out original, add replacement)
+- dbutils.widgets -> aidputils.widgets (Python) / oidlUtils (%scala) (comment out original, add replacement)
 - Custom utility notebook references (available in workspace)
 - get_glue_table_s3_location
 - DBFS paths (work after Volume migration)
 
-## FEATURE MAPPINGS:
-- dbutils.exit -> oidlUtils.notebook.exit
-- dbutils.notebook.run -> oidlUtils.notebook.run
-- dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue
-- dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
-- dbutils.widgets.text/dropdown/combobox/multiselect -> comment out (not needed in AIDP)
+## FEATURE MAPPINGS (Python cells use aidputils — the native AIDP module; %scala cells keep oidlUtils, which is the JVM object present in the Scala kernel — aidputils is NOT available in Scala, validated 2026-08):
+- dbutils.notebook.exit -> aidputils.notebook.exit   [PYTHON]  /  oidlUtils.notebook.exit   [%scala]
+- dbutils.notebook.run  -> aidputils.notebook.run    [PYTHON]  /  oidlUtils.notebook.run    [%scala]
+- dbutils.jobs.taskValues.set -> oidlUtils.parameters.setTaskValue    (CROSS-TASK — keep oidl in BOTH Python & Scala; aidputils has no taskValues API)
+- dbutils.jobs.taskValues.get -> oidlUtils.parameters.getParameter     (CROSS-TASK — keep oidl)
+- dbutils.widgets.get("name") -> aidputils.widgets.get("name")   [PYTHON]  /  oidlUtils.parameters.getParameter("name", <default>)   [%scala]
+  (native aidp widgets API — one call reads the notebook default / job-task param / notebook.run param / taskValue, and RAISES on a truly-unset widget like Databricks; do NOT add a compound read or a hardcoded default)
+- dbutils.widgets.text/dropdown/combobox/multiselect(...) -> aidputils.widgets.*(...)  [PYTHON] — KEEP them (they register the widget so .get returns the default); getAll/remove/removeAll -> aidputils.widgets.*; %scala keeps oidl
 
 ## REPORT FORMAT:
 1. **Compatibility Status**: GREEN / YELLOW / RED
@@ -967,9 +968,16 @@ You will receive the notebook AND its analysis report. Produce a JSON object wit
 - %pip install: Comment out original with "# AIDP: install via cluster libraries", then add subprocess pip install so library is available during migration testing
 - Convert %sh to subprocess.run
 - Replace `from aidp_dbutils import _DBUtils` / `dbutils = _DBUtils(oidlUtils)` with the aidp_compat import
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
-  Comment out the original line and add the oidlUtils replacement below it.
-- dbutils.widgets.text/dropdown/combobox/multiselect: Comment out (not needed in AIDP).
+- dbutils.widgets.get("name") -> aidputils.widgets.get("name")   [PYTHON cells]. For %scala cells use
+  oidlUtils.parameters.getParameter("name", <default>) (aidputils is not in the Scala kernel). aidputils.widgets.get
+  reads the widget default / job-task param / notebook.run param / taskValue from ONE native API and RAISES on a
+  genuinely-unset widget (like Databricks), so the customer's try/except -> default works. Do NOT add a compound
+  get_parameters()/getParameter read; do NOT invent a hardcoded default. Comment the original and add the replacement below.
+- dbutils.widgets.text/dropdown/combobox/multiselect(...) -> aidputils.widgets.*(...)  [PYTHON] — KEEP them (do NOT
+  comment out); they register the widget so aidputils.widgets.get returns the default. getAll/remove/removeAll ->
+  aidputils.widgets.*. %scala cells keep native oidlUtils.
+- dbutils.notebook.run/exit -> aidputils.notebook.run/exit  [PYTHON]; %scala -> oidlUtils.notebook.*.
+- dbutils.jobs.taskValues.get/set (CROSS-TASK) -> oidlUtils.parameters.getParameter/setTaskValue (keep oidl — aidputils has no taskValues API).
 - Comment out spark.databricks.* configs
 - spark and sc are pre-initialized on AIDP
 - /Workspace/ paths work as-is
@@ -1095,18 +1103,14 @@ reads — those stay as table reads (see the unconditional rule above).
 Return ONLY valid JSON: {"cells": [...], "migration_notes": [...]}"""
 
 
-# TODO(credential-store): `_MLFLOW_TRACKING_URI` below is the single source of
-# truth for the MLflow tracking URI used by both FIX_PROMPT (in this file) and
-# CELL_MIGRATE_PROMPT (in job_migrate.py). Ahmed's PR-35 review (2026-07-28)
-# called out an earlier version of this file for having 5 literal copies of
-# the URL across prompt strings — this consolidates to one. The value is still
-# a plaintext credential in git; the correct fix is to move to a credential
-# store (OCI Vault / AIDP secrets) and rotate the current secret in tandem.
-# That migration is planned for a near-future release; a config-file
-# intermediate isn't worth the plumbing when the credential-store move will
-# supersede it. Kept in scripts/ (not aidp_compat) because this value is read
-# by the migration tool at load time on the laptop — no wheel-bump overhead.
-_MLFLOW_TRACKING_URI = "https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in"
+# MLflow tracking URI — SINGLE SOURCE OF TRUTH now lives in scripts/constants.py
+# (imported below). Used here by FIX_PROMPT and by CELL_MIGRATE_PROMPT in
+# job_migrate.py (via the `<MLFLOW_TRACKING_URI>` placeholder), and by
+# dbx_export/cluster_converter.recommended_env_vars() for the cluster-level env
+# var. DO NOT re-add a literal copy of the URL — import the constant instead
+# (Ahmed's PR-35 review flagged 5 duplicate copies; keep it to one). See
+# constants.py for the credential-store / public-release note.
+from constants import MLFLOW_TRACKING_URI as _MLFLOW_TRACKING_URI
 
 FIX_PROMPT = """You are fixing a PySpark , Scala or SQL cell that failed on OCI AIDP (Spark 3.5.0).
 Keep the fix minimal. Return ONLY the fixed code, no markdown.
@@ -1705,8 +1709,11 @@ Key AIDP facts:
   explicit non-OK status. Do NOT silently swallow real errors. If the child gets the wrong
   params, check the notebook.run Map keys match the child's getParameter("<key>") names
   (read the child with read_notebook_source) — prefer real names over positional arg1/arg2.
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))  # compound read. AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws Py4JException at job-run time. Pass "" then `or None` so an absent param collapses to None (visible downstream crash), not a silent "" default.
-  Comment out the original line and add the oidlUtils replacement below it.
+- dbutils.widgets.get("name") -> aidputils.widgets.get("name")   [PYTHON]; %scala -> oidlUtils.parameters.getParameter("name", <default>).
+  aidputils.widgets.get is the native AIDP widgets API — reads notebook default / job-task param / notebook.run
+  param / taskValue and RAISES on a genuinely-unset widget (like Databricks), so try/except -> default works. Do NOT
+  add a compound get_parameters()/getParameter read or a hardcoded default. Comment the original and add below.
+- dbutils.jobs.taskValues.get/set (CROSS-TASK) -> oidlUtils.parameters.getParameter/setTaskValue (keep oidl; aidputils has no taskValues API).
 - oci:// paths work via BmcFilesystem (configured at cluster level with API key auth)
 - OCI Python SDK auth: API key via CLI config file at /Workspace/sachin-connection-keys/Config
   (DEFAULT profile). Canonical init pattern when migrating code that creates OCI clients:
@@ -2075,21 +2082,49 @@ FIX_PROMPT = (
 
 def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[str, dict]:
     """Call Claude Opus 4.8 with streaming. Returns (response_text, usage)."""
-    text_parts = []
-
-    with claude().messages.stream(
-        model="claude-opus-4-8",
-        max_tokens=max_tokens,
-        timeout=600,  # 10 min timeout for the API call itself
-        system=system,
-        messages=[{"role": "user", "content": user_content}]
-    ) as stream:
-        for text in stream.text_stream:
-            text_parts.append(text)
-
-    response = stream.get_final_message()
-    full_text = "".join(text_parts)
-    return full_text, {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
+    import random
+    # Self-contained transient-retry for this SYNC streaming call (dep-migration
+    # hot path). Mirrors _create_message_with_529_retry's classification without
+    # touching it: retry an opaque 400 invalid_request_error / 529 overloaded /
+    # connection blip (bounded), but let "prompt is too long" and any other error
+    # propagate exactly as before (no regression — the happy path and non-transient
+    # errors behave identically; only transient blips now retry instead of failing).
+    _max_transient = 3
+    _attempt = 0
+    while True:
+        text_parts = []
+        try:
+            with claude().messages.stream(
+                model="claude-opus-4-8",
+                max_tokens=max_tokens,
+                timeout=600,  # 10 min timeout for the API call itself
+                system=system,
+                messages=[{"role": "user", "content": user_content}]
+            ) as stream:
+                for text in stream.text_stream:
+                    text_parts.append(text)
+            response = stream.get_final_message()
+            full_text = "".join(text_parts)
+            return full_text, {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
+        except Exception as exc:
+            _s = str(exc)
+            _is_conn = isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError))
+            _is_transient = (
+                _is_conn
+                or "Error code: 529" in _s or "overloaded_error" in _s
+                or (("Error code: 400" in _s or "invalid_request_error" in _s)
+                    and "prompt is too long" not in _s
+                    and "prompt_too_long" not in _s
+                    and "Grammar compilation timed out" not in _s)
+            )
+            if _is_transient and _attempt < _max_transient:
+                _attempt += 1
+                _wait = (2 ** _attempt) + random.random()
+                print(f"  [call_opus] transient Anthropic error — retry "
+                      f"{_attempt}/{_max_transient} in {_wait:.1f}s: {_s[:120]}")
+                time.sleep(_wait)
+                continue
+            raise
 
 
 # ─── Tool Definitions for OCI Path Exploration ───────────────────────
@@ -3213,7 +3248,8 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                                           max_retries: int = 5,
                                           grammar_max_retries: int = 3,
                                           rate_limit_max_retries: int = 5,
-                                          conn_max_retries: int = 6):
+                                          conn_max_retries: int = 6,
+                                          invalid_data_max_retries: int = 3):
     """Run an Anthropic messages.create call with retries on transient errors.
 
     create_fn: a no-arg callable that synchronously invokes claude().messages.create(...)
@@ -3248,8 +3284,15 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
       fine on a retry; verified: sibling tasks using the identical tool set succeed). Without
       a retry, ONE such timeout aborts an entire notebook task (0 cells migrated). Retry with
       backoff up to grammar_max_retries before giving up.
-    - On any other error (e.g. "prompt is too long", other invalid_request_error, etc.),
-      re-raises immediately so the caller's existing error-handling logic still runs.
+    - On any OTHER 400 invalid_request_error with a generic/opaque message — notably the
+      bare "Invalid request data" (no field path, unlike a real payload bug which names the
+      offending block) — treat it like the grammar timeout: a transient SERVER-SIDE
+      validation blip. Retry with backoff up to invalid_data_max_retries, THEN raise.
+      Bounded so a genuinely non-transient bad request still surfaces (just after a few
+      retries). EXCLUDES "prompt is too long" (also a 400 invalid_request_error) so the
+      caller's context-overflow emergency-trim still runs.
+    - On "prompt is too long" / any remaining error, re-raises immediately so the caller's
+      existing error-handling logic still runs.
     - If a retried error persists past its budget, raises RuntimeError chained from the last one.
     """
     import asyncio
@@ -3258,6 +3301,7 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
     attempt_grammar = 0
     attempt_429 = 0
     attempt_conn = 0
+    attempt_invalid = 0
     while True:
         try:
             return await loop.run_in_executor(None, create_fn)
@@ -3273,6 +3317,17 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
             # Match on the SDK exception type — the message is a bare "Connection error."
             is_conn = isinstance(exc, (anthropic.APIConnectionError,
                                        anthropic.APITimeoutError))
+            # Generic/opaque 400 invalid_request_error (e.g. the bare "Invalid request
+            # data" with no field path) — treat as a transient SERVER-SIDE validation blip
+            # and retry (bounded). MUST exclude "prompt is too long" (also a 400
+            # invalid_request_error) so it still propagates to the caller's context-overflow
+            # emergency-trim, and exclude the grammar-timeout case (its own branch above).
+            is_invalid_data = (
+                ("Error code: 400" in exc_str or "invalid_request_error" in exc_str)
+                and not is_grammar
+                and "prompt is too long" not in exc_str
+                and "prompt_too_long" not in exc_str
+            )
             if is_529:
                 if attempt_529 >= max_retries:
                     raise RuntimeError(
@@ -3325,6 +3380,17 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
                 label = (f"Anthropic connection error ({type(exc).__name__}) — "
                          f"retry {attempt_conn + 1}/{conn_max_retries} in {wait:.1f}s")
                 attempt_conn += 1
+            elif is_invalid_data:
+                if attempt_invalid >= invalid_data_max_retries:
+                    raise RuntimeError(
+                        f"Anthropic 400 invalid_request_error persisted after "
+                        f"{invalid_data_max_retries} retries — treating as non-transient "
+                        f"(malformed request, not a server blip). Last error: {exc}"
+                    ) from exc
+                wait = (2 ** attempt_invalid) + random.random()
+                label = (f"Anthropic 400 invalid_request_error (transient server blip?) — "
+                         f"retry {attempt_invalid + 1}/{invalid_data_max_retries} in {wait:.1f}s")
+                attempt_invalid += 1
             else:
                 raise
             if log_fn:
@@ -3710,7 +3776,11 @@ The code field must contain ONLY valid executable Python."""
                 for text in stream.text_stream:
                     text_parts.append(text)
             return "".join(text_parts)
-        resp = await loop.run_in_executor(None, _call_streaming)
+        # Route the streaming fix through the SAME transient-retry wrapper as the
+        # non-streaming calls (it runs _call_streaming in an executor internally),
+        # so an opaque 400 "Invalid request data" / 529 / connection blip on the
+        # fix path is retried instead of hard-failing the task.
+        resp = await _create_message_with_529_retry(loop, _call_streaming, log_fn=log_fn)
         return _extract_code_from_response(resp)
 
 
