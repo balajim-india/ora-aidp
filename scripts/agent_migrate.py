@@ -2109,13 +2109,15 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
         except Exception as exc:
             _s = str(exc)
             _is_conn = isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError))
+            # NARROWED (review #49): only the bare opaque "Invalid request data"
+            # server blip retries — not every 400/invalid_request (a real payload
+            # bug must propagate immediately, not burn backoff sleeps).
             _is_transient = (
                 _is_conn
                 or "Error code: 529" in _s or "overloaded_error" in _s
-                or (("Error code: 400" in _s or "invalid_request_error" in _s)
+                or ("Invalid request data" in _s
                     and "prompt is too long" not in _s
-                    and "prompt_too_long" not in _s
-                    and "Grammar compilation timed out" not in _s)
+                    and "prompt_too_long" not in _s)
             )
             if _is_transient and _attempt < _max_transient:
                 _attempt += 1
@@ -3322,8 +3324,14 @@ async def _create_message_with_529_retry(loop, create_fn, log_fn=None,
             # and retry (bounded). MUST exclude "prompt is too long" (also a 400
             # invalid_request_error) so it still propagates to the caller's context-overflow
             # emergency-trim, and exclude the grammar-timeout case (its own branch above).
+            # NARROWED (review #49): match ONLY the bare opaque "Invalid request
+            # data" server-side blip (observed live to succeed on retry), NOT every
+            # 400/invalid_request_error. A real payload bug names the offending
+            # block (a different message) and must propagate immediately, not burn
+            # 3 backoff sleeps. "prompt is too long" already won't match this, but
+            # keep the guards defensively.
             is_invalid_data = (
-                ("Error code: 400" in exc_str or "invalid_request_error" in exc_str)
+                "Invalid request data" in exc_str
                 and not is_grammar
                 and "prompt is too long" not in exc_str
                 and "prompt_too_long" not in exc_str

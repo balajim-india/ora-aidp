@@ -31,10 +31,20 @@ CONVENTION FOR DEVELOPERS — read before adding anything here
 SECURITY / PUBLIC-RELEASE NOTE
 ────────────────────────────────────────────────────────────────────────────
 MLFLOW_TRACKING_URI below embeds a plaintext credential. This is now the SINGLE
-place it lives, which makes it the one target for the planned move to a
+place it lives in SOURCE, which makes it the one target for the planned move to a
 credential store (OCI Vault / AIDP secrets) — rotate the secret in tandem with
 that move. Until then, treat this file as secret-bearing: never surface its
-value in logs or reports. This is the existing status quo, not a new exposure.
+value in logs or reports.
+
+EXPOSURE NOTE (review #49) — be accurate: source-code centralization is status
+quo, but injecting this value into every new cluster's `sparkEnvVariables`
+(consumer #1 below) is a NEW live-infrastructure exposure: after that, the
+credential is readable by anyone with cluster-describe permission and by any
+notebook running `env`. This is an ACCEPTED INTERIM state — the plan is to
+replace the value with an AIDP-credential / secret reference (not a plaintext
+URI). It is NOT persisted to the export report JSON (verified), but it does live
+in the live cluster-create payload. Rotate the credential (exposed in git since
+#35) as part of the AIDP-credential swap.
 """
 
 # MLflow tracking server for migrated notebooks.

@@ -6307,6 +6307,14 @@ _IMPLICIT_IMPORT_RULES: list = [
      "from pyspark.sql.functions import unix_timestamp  # Oracle tool modification: added missing import", "python"),
     (r'(?<![\w.])from_unixtime\b(?!\s*=)',
      "from pyspark.sql.functions import from_unixtime  # Oracle tool modification: added missing import", "python"),
+    # UDF family — Databricks pre-imports these; AIDP needs them explicit when used
+    # bare (no F. prefix). Distinctive names (low collision risk with user vars).
+    (r'(?<![\w.])udf\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import udf  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])pandas_udf\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import pandas_udf  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])broadcast\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import broadcast  # Oracle tool modification: added missing import", "python"),
 ]
 
 
@@ -8065,6 +8073,17 @@ except Exception as e:
         # `%matplotlib inline` / `from transformers import AdamW` in a %run child
         # would throw at execution and fall to the reactive fix loop.
         child_source = _apply_field_learned_swaps(child_source)
+
+        # Inject Databricks-implicit imports that AIDP requires explicitly
+        # (udf/pandas_udf/broadcast, datetime, OrderedDict, Scala JSONObject, …).
+        # Parent cells get this via _add_missing_imports after Opus migration;
+        # child cells are execute-first, so without it a bare `udf(...)` used
+        # without `from pyspark.sql.functions import udf` fails at runtime and
+        # the reactive triage aborts the whole child inline as PARAMETER_MISSING.
+        # Deterministic + conservative (adds only a known import when its usage
+        # pattern is present and it is not already imported/defined); lang-aware
+        # (Scala rules for %scala cells). No perf/regression impact.
+        child_source = _add_missing_imports(child_source, _child_symbol_scope)
 
         # The child cell is already pass-1 migrated (code-only).
         # Execute it directly. If it fails, THEN call Opus to fix.
