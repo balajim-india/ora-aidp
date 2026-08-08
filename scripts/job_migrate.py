@@ -207,6 +207,33 @@ else:
 """
 
 
+# Validation-time seed of the native aidputils widget store (PYTHON kernel only).
+# Registers each provided job parameter as an aidputils text widget so migrated
+# PYTHON cells can read it via aidputils.widgets.get(<name>) during an interactive
+# migration run — matching how a real AIDP workflow-run seeds the store. This lets
+# the preferred dbutils.widgets.get -> aidputils.widgets.get mapping validate on the
+# first try instead of Opus downgrading to oidlUtils.parameters.getParameter (which
+# would silently return a default instead of raising, changing behaviour).
+# Reads AIDP_PARAMS (already exported by the caller). NEVER written to the saved
+# notebook. Only PROVIDED keys are seeded, so a genuinely-missing param still raises
+# (preserves the Databricks raise-on-missing contract). Idempotent (text = upsert),
+# so it is safe to re-run after a %run. Guarded by `'aidputils' in dir()` so it is a
+# no-op in any context where the native module is absent (e.g. a non-Python kernel).
+_AIDPUTILS_WIDGET_SEED_CODE = """
+import os as _os, json as _json
+_p = _os.environ.get('AIDP_PARAMS')
+if _p and 'aidputils' in dir():
+    try:
+        for _k, _v in _json.loads(_p).items():
+            try:
+                aidputils.widgets.text(_k, '' if _v is None else str(_v))
+            except Exception:
+                pass
+    except Exception:
+        pass
+"""
+
+
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
 ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); set via --only-tasks
 SKIP_MIGRATED = False  # default DISABLED (2026-08-05): force fresh migration so nested %run deps
@@ -567,6 +594,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                 current_code = _fix_path_replace_idempotency(current_code)
                 current_code = _detect_table_to_path_regression(_pre_fix_code, current_code)
                 current_code = _detect_path_returning_to_identifier_regression(_pre_fix_code, current_code)
+                current_code = _reject_neutered_fix(_pre_fix_code, _pre_fix_code, current_code, log_fn)
             except Exception:
                 break
 
@@ -4503,6 +4531,53 @@ def _has_databricks_markers(source: str) -> bool:
     return False
 
 
+# Significant operations a genuine fix MUST preserve. A "fix" that DROPS one of
+# these and leaves the cell a pure no-op (print/pass/log) is MASKING — it turns a
+# FAILING cell into a false PASS (observed: entity_decrypt createTable replaced with
+# a print). The FIX_PROMPT already forbids stubbing/removing code, but that was not
+# always obeyed, so enforce it deterministically.
+_SIGNIFICANT_OP_RE = re.compile(
+    r'\bsaveAsTable\b|\binsertInto\b|\bcreateTable\w*\s*\(|\.write\b|\bwriteTo\b|'
+    r'createOrReplaceTempView|createGlobalTempView|registerTempTable|'
+    r'\bspark\.udf\.register\b|DPUdfRegistrar|\bentity_decrypt\b|'
+    r'CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW)|'
+    r'\bMERGE\s+INTO\b|\bINSERT\s+(?:INTO|OVERWRITE)\b',
+    re.IGNORECASE)
+# An "active" line that does NOTHING meaningful (so a cell made only of these,
+# after the operation was dropped, is a neutered no-op).
+_NOOP_ACTIVE_LINE_RE = re.compile(
+    r'^\s*(?:print\s*\(|display\s*\(|pass\b|return\b|logger?\s*\.|log\s*\.|'
+    r'[A-Za-z_][\w.]*\s*=\s*None\b|%[a-z]+)')
+
+
+def _reject_neutered_fix(orig_source: str, pre_fix: str, fixed: str,
+                         log_fn=None, label: str = "") -> str:
+    """Reject a masking 'fix' that disabled the cell's significant operation.
+
+    If the ORIGINAL cell performed a significant operation (write / DDL / temp-view /
+    UDF registration / entity_decrypt) but the FIXED cell dropped it and is now a pure
+    no-op (only print/pass/log), the fix is masking a real failure. Revert to `pre_fix`
+    so the operation is preserved and the cell FAILS HONESTLY (surfaces as a real error
+    / DATA_UNAVAIL) instead of a false PASS, and the real code is not removed from the
+    saved notebook. No-op when the operation is still present (e.g. a legitimately
+    redirected saveAsTable) or when the fixed cell still does real work.
+    """
+    if not orig_source or not fixed:
+        return fixed
+    if not _SIGNIFICANT_OP_RE.search(_active_lines(orig_source)):
+        return fixed  # nothing significant to protect
+    if _SIGNIFICANT_OP_RE.search(_active_lines(fixed)):
+        return fixed  # operation still present — genuine fix, not masking
+    active = [ln for ln in _active_lines(fixed).splitlines() if ln.strip()]
+    if all(_NOOP_ACTIVE_LINE_RE.match(ln) for ln in active):
+        if log_fn:
+            log_fn(f"{label}REJECTED masking fix: the failing operation was disabled and the cell "
+                   f"reduced to a no-op — reverting to preserve the real operation (cell will fail "
+                   f"honestly, not falsely PASS). If it truly cannot run, emit make_note + DATA_UNAVAIL.")
+        return pre_fix
+    return fixed
+
+
 def _detect_table_to_path_regression(original: str, migrated: str) -> str:
     """Soft-warning detector: when active code drops a `spark.read.table(...)` /
     `spark.table(...)` call AND adds a `spark.read.parquet/format/load/...`
@@ -5838,6 +5913,105 @@ def _rewrite_subprocess_pip_install(source: str) -> str:
     return out
 
 
+# ── entity_decrypt / entity_encrypt Taurus ARN injection (field-learned) ──────
+# entity_decrypt/entity_encrypt are Navi Taurus JVM UDFs (com.navi.dp / DPUdfRegistrar)
+# that need the AWS assumed-role ARN in the TAURUS_ARN JVM system property. On AIDP
+# that property is unset (no instance role), so the UDF fails — and LAZILY, so the
+# failure only surfaces at the first action (a write/createTable). Field-validated fix
+# (Navi/Subhadip, job Top5_1_30_field; re-verified live 2026-08-07 on 5bbc9848 +
+# 39adf6fa — real pincodes decrypted): set TAURUS_ARN on the driver AND re-set it on
+# every executor JVM (via an `ensure_arn` Scala UDF wrapping the encrypted column)
+# before the Taurus UDF runs. We inject this DETERMINISTICALLY — NOT via Opus guidance
+# (which was unreliable and degraded to a masking comment-out) and NOT via an
+# aidp_compat import — so every %scala cell using the Taurus UDFs gets it. The
+# anti-masking guard (_reject_neutered_fix) is the backstop if this ever doesn't apply.
+_ENTITY_CRYPTO_RE = re.compile(r'\b(?:entity_decrypt|entity_encrypt)\s*\(')
+
+
+def _wrap_call_first_arg(source: str, func: str, wrapper: str) -> str:
+    """Wrap the FIRST argument of every `func(...)` call in `wrapper(...)`.
+
+    Balanced-paren + string aware, so a nested-comma arg like
+    `entity_decrypt(get_json_object(source,'$.pinCode'), 'NLSP', ...)` wraps the whole
+    first arg. Idempotent (skips an arg already wrapped in `wrapper(`). Only matches
+    `func(` as a standalone call (preceding char not an identifier char)."""
+    needle = func + "("
+    out = []
+    i, n = 0, len(source)
+    while True:
+        j = source.find(needle, i)
+        if j < 0:
+            out.append(source[i:])
+            break
+        if j > 0 and (source[j - 1].isalnum() or source[j - 1] == '_'):
+            out.append(source[i:j + len(needle)])     # part of a larger identifier
+            i = j + len(needle)
+            continue
+        out.append(source[i:j + len(needle)])          # text up to and incl. 'func('
+        k = j + len(needle)
+        depth, instr = 0, None
+        while k < n:
+            ch = source[k]
+            if instr:
+                if ch == instr and source[k - 1] != '\\':
+                    instr = None
+            elif ch in ("'", '"'):
+                instr = ch
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break                              # single-arg call: end of args
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                break                                  # end of the first argument
+            k += 1
+        arg1 = source[j + len(needle):k]
+        stripped = arg1.strip()
+        if not stripped or stripped.startswith(wrapper + "("):
+            out.append(arg1)                            # empty / already wrapped
+        else:
+            lead = arg1[:len(arg1) - len(arg1.lstrip())]
+            trail = arg1[len(arg1.rstrip()):]
+            out.append(f"{lead}{wrapper}({stripped}){trail}")
+        i = k
+    return "".join(out)
+
+
+def _inject_taurus_arn(source: str) -> str:
+    """Deterministically enable entity_decrypt/entity_encrypt in a %scala cell: set
+    TAURUS_ARN + register the `ensure_arn` Scala UDF + wrap each Taurus-UDF first arg.
+    No-op for non-%scala cells, cells without the Taurus UDFs, or already-instrumented
+    cells (idempotent via the `ensure_arn` marker)."""
+    if not source or not source.lstrip().startswith("%scala"):
+        return source
+    active = _active_lines(source)
+    if not _ENTITY_CRYPTO_RE.search(active) or "ensure_arn" in active:
+        return source
+    try:
+        from constants import TAURUS_ARN as _ARN
+    except Exception:
+        return source            # ARN unavailable → leave as-is (Opus + anti-masking guard handle)
+    wrapped = _wrap_call_first_arg(source, "entity_decrypt", "ensure_arn")
+    wrapped = _wrap_call_first_arg(wrapped, "entity_encrypt", "ensure_arn")
+    setup = []
+    if "org.apache.spark.sql.functions.udf" not in wrapped:
+        setup.append('import org.apache.spark.sql.functions.udf  // Oracle tool modification: entity_decrypt/encrypt TAURUS_ARN support (field-validated)')
+    setup.append(f'System.setProperty("TAURUS_ARN", "{_ARN}")  // Oracle tool modification: Taurus assumed-role ARN (unset on AIDP; from constants.TAURUS_ARN)')
+    setup.append(f'spark.udf.register("ensure_arn", udf((data: String) => {{ if (System.getProperty("TAURUS_ARN") == null) System.setProperty("TAURUS_ARN", "{_ARN}"); data }}))  // Oracle tool modification: re-set ARN on each executor JVM before entity_decrypt runs')
+    lines = wrapped.split("\n")
+    insert_idx = None
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if "DPUdfRegistrar.registerUdf" in st and not st.startswith("//"):
+            insert_idx = idx + 1
+            break
+    if insert_idx is None:
+        insert_idx = 1 if lines and lines[0].strip().startswith("%scala") else 0
+    lines.insert(insert_idx, "\n".join(setup))
+    return "\n".join(lines)
+
+
 def _apply_field_learned_swaps(source: str) -> str:
     """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
 
@@ -5851,6 +6025,9 @@ def _apply_field_learned_swaps(source: str) -> str:
     # at cluster level via L1's pip_deps.txt aggregation). Prevents the
     # Model_Mon 001_library_importing.ipynb 17-minute hang.
     source = _rewrite_subprocess_pip_install(source)
+    # entity_decrypt/entity_encrypt: inject TAURUS_ARN + ensure_arn deterministically
+    # so the Taurus UDFs authenticate on AIDP (else they fail lazily at the first write).
+    source = _inject_taurus_arn(source)
     return source
 
 
@@ -6677,6 +6854,33 @@ def _normalize_job_triggers(source: str) -> tuple:
 #   - well-known SQL pseudo-tables (DUAL, VALUES, LATERAL)
 
 
+# Session TEMP VIEWs (createOrReplaceTempView / registerTempTable / CREATE TEMP VIEW)
+# are UNQUALIFIED + session-scoped — catalog-qualifying a temp-view read to
+# `default.default.<name>` breaks it ("temp views can't be catalog-qualified"). The
+# creator can be a DIFFERENT cell/language than the reader (e.g. %scala
+# createOrReplaceTempView -> Python spark.read.table), so track names JOB-WIDE (temp
+# views are session-global) and skip qualification for any bare name that matches.
+# Populated as cells are preprocessed in order (creator precedes reader in valid code).
+_KNOWN_TEMP_VIEWS: set = set()
+_TEMP_VIEW_METHOD_RE = re.compile(
+    r'\.(?:createOrReplaceTempView|createOrReplaceGlobalTempView|createTempView|'
+    r'createGlobalTempView|registerTempTable)\s*\(\s*["\']([^"\']+)["\']')
+_TEMP_VIEW_SQL_RE = re.compile(
+    r'CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+)?TEMP(?:ORARY)?\s+VIEW\s+'
+    r'(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)`?', re.IGNORECASE)
+
+
+def _note_temp_views(source: str) -> None:
+    """Record session temp views this cell registers so downstream reads of them are
+    NOT catalog-qualified by _to_three_part. Job-wide (temp views are session-global)."""
+    if not source:
+        return
+    for m in _TEMP_VIEW_METHOD_RE.finditer(source):
+        _KNOWN_TEMP_VIEWS.add(m.group(1).split(".")[-1])
+    for m in _TEMP_VIEW_SQL_RE.finditer(source):
+        _KNOWN_TEMP_VIEWS.add(m.group(1))
+
+
 def _to_three_part(ident: str) -> tuple:
     """Return (normalized_ident, changed). Preserves backticks if present.
     Backtick-quoted idents may contain hyphens / dollar signs (Spark allows
@@ -6691,6 +6895,10 @@ def _to_three_part(ident: str) -> tuple:
     if not valid:
         return ident, False
     parts = clean.split(".")
+    # A session TEMP VIEW is unqualified + session-scoped; qualifying it to
+    # default.default.<name> breaks the read. Leave any known temp-view name bare.
+    if len(parts) == 1 and clean in _KNOWN_TEMP_VIEWS:
+        return ident, False
     if len(parts) == 3:
         # 3-part name. AIDP uses 'default' as the sole catalog, so remap a
         # non-default source catalog (main, spark_catalog, hive_metastore, …)
@@ -6888,6 +7096,10 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
     """
     if not source or not source.strip():
         return source
+
+    # Record temp views this Scala cell registers (e.g. createOrReplaceTempView)
+    # so a later Python read of them is not catalog-qualified. See _note_temp_views.
+    _note_temp_views(source)
 
     import re as _re
     if dep_path_map is None:
@@ -7159,6 +7371,10 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     """
     if not source or not source.strip():
         return source
+
+    # Record temp views this cell registers so a later read of them (here or in
+    # another cell/language) is not catalog-qualified. See _note_temp_views.
+    _note_temp_views(source)
 
     import re as _re
 
@@ -8357,6 +8573,7 @@ except Exception as e:
                     current_code = _fix_path_replace_idempotency(current_code)
                     current_code = _detect_table_to_path_regression(child_source, current_code)
                     current_code = _detect_path_returning_to_identifier_regression(child_source, current_code)
+                    current_code = _reject_neutered_fix(child_source, exec_code, current_code, log.log, f"    [child:{child_name}] ")
                     # OCI namespace is authoritative from the source/mapping — Opus
                     # must not invent/"correct" it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
                     current_code = _apply_namespace_from_mapping(current_code)
@@ -8952,6 +9169,30 @@ async def process_notebook(
             if parameters:
                 params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
                 await session.execute(params_code, timeout=30)
+                # ── Seed the native aidputils widget store (PYTHON kernel only) ──
+                # Job-level parameters are read by the migrated PYTHON cells via
+                # aidputils.widgets.get(<name>) (the preferred dbutils.widgets.get
+                # mapping — both RAISE on a missing key, matching Databricks exactly).
+                # In a real AIDP workflow run the platform seeds that native store
+                # from the job parameters; our interactive migration session does NOT
+                # go through the workflow-run path, so the store is empty and
+                # aidputils.widgets.get would raise "Widget not found" for a param
+                # that actually exists — which previously forced Opus to downgrade the
+                # cell to oidlUtils.parameters.getParameter(key, default). That is a
+                # BEHAVIOUR CHANGE (getParameter returns the default instead of
+                # raising), so we avoid it by making the harness match production:
+                # register each PROVIDED param as an aidputils widget (text = upsert),
+                # so aidputils.widgets.get returns the value on the first try.
+                # Validation-time only — never written into the saved notebook.
+                # Scope notes: (1) PYTHON only — aidputils is not available in the
+                # %scala kernel; Scala cells read job params via oidlUtils.parameters
+                # backed by spark.conf ('spark.aidp.param.*'), handled separately.
+                # (2) Only PROVIDED keys are seeded, so a genuinely-missing param
+                # still raises (preserves the dbutils raise-on-missing contract).
+                # (3) Idempotent (text upsert) — safe to re-run after %run.
+                # Validated on-cluster 2026-08-07: exact byte-for-byte round-trip for
+                # a 1165-char nested-JSON param + unseeded key still raises.
+                await session.execute(_AIDPUTILS_WIDGET_SEED_CODE, timeout=30)
             notebook_dir = os.path.dirname(notebook_path)
             # Local in-tree modules: prepend their src roots to sys.path so
             # `import system_config` / `from modules.config import …` resolve
@@ -9634,6 +9875,11 @@ if _p and 'dbutils' in dir():
     except Exception:
         pass
 """, timeout=15)
+                        # Re-seed the native aidputils widget store too — a child
+                        # notebook may reset kernel state; text() is an idempotent
+                        # upsert so this just refreshes the PYTHON widget values.
+                        # (Python-only; Scala params go via spark.conf/oidlUtils.)
+                        await session.execute(_AIDPUTILS_WIDGET_SEED_CODE, timeout=15)
 
                     # In the saved notebook, keep %run with the migrated path
                     migrated_code = f'%run {child_path}'
@@ -10769,6 +11015,25 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 _ne_scope = _resolve_symbol_scope(notebook_path, cells)
                 _ne_verdict = _check_name_error_can_recover(output or "", _ne_scope)
                 if _ne_verdict is not None:
+                    # ── pyspark auto-import self-heal (reactive, deterministic) ──
+                    # Before halting, check whether the missing symbol is a real
+                    # pyspark.sql.functions/types export (Databricks-implicit
+                    # symbol used bare). If so, inject the specific import into
+                    # THIS cell and retry — the saved notebook keeps the import so
+                    # it runs standalone. Only touches an already-failing cell;
+                    # builtins are excluded; genuinely-missing symbols fall through
+                    # to the PARAMETER_MISSING halt below. Idempotent: once the
+                    # import is in current_code we don't re-inject (prevents a loop
+                    # if the import somehow doesn't resolve the symbol).
+                    _autoimp = await _resolve_pyspark_import(_ne_verdict["symbol"], session)
+                    if _autoimp and _autoimp.split("#")[0].strip() not in current_code:
+                        current_code = _autoimp + "\n" + current_code
+                        log.log(
+                            f"  [pyspark-autoimport] Cell {i}/{total_cells}: injected "
+                            f"'{_ne_verdict['symbol']}' ({_autoimp.split('#')[0].strip()}) "
+                            f"— retrying"
+                        )
+                        continue
                     log.log(
                         f"Cell {i}/{total_cells}: {_ne_verdict['kind']}: "
                         f"{_ne_verdict['diagnostic']} — skipping Opus retries. "
@@ -10864,10 +11129,12 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         eval_fix = locals().get('eval_fix_suggestion', '')
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
+                        _pre_neuter_code = current_code
                         current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
                         current_code = _fix_path_replace_idempotency(current_code)
                         current_code = _detect_table_to_path_regression(source, current_code)
                         current_code = _detect_path_returning_to_identifier_regression(source, current_code)
+                        current_code = _reject_neutered_fix(source, _pre_neuter_code, current_code, log.log, f"Cell {i}: ")
                         # OCI namespace authoritative from source/mapping — never let
                         # Opus change it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
                         current_code = _apply_namespace_from_mapping(current_code)
@@ -12427,6 +12694,61 @@ def _resolve_symbol_scope(
         "has_dynamic_injection": dyn,
         "visited_paths": visited,
     }
+
+
+async def _resolve_pyspark_import(symbol: str, session) -> Optional[str]:
+    """Reactive self-heal for a Databricks-implicit pyspark symbol.
+
+    Databricks notebooks routinely use bare `get_json_object(...)`, `col(...)`,
+    `explode(...)`, `FloatType()`, `StructType()`, … without importing them. On
+    AIDP those raise NameError, and the PARAMETER_MISSING gate would then treat
+    the symbol as an unresolvable upstream-dep symbol and SKIP the fix loop,
+    halting the task. When that happens, this checks — on the LIVE kernel, so it
+    always matches the cluster's pyspark version — whether `symbol` is a real
+    export of pyspark.sql.functions or pyspark.sql.types. If so, it returns the
+    specific import line to inject into (and persist in) the failing cell, so the
+    saved notebook runs standalone. Returns None otherwise (→ genuine
+    PARAMETER_MISSING halt, unchanged).
+
+    SAFETY: only ever consulted for a cell that ALREADY NameErrored, so it cannot
+    affect a passing cell. Python builtins are explicitly excluded (`hasattr(
+    builtins, sym)` → None), so sum/max/min/abs/round/filter are never injected
+    and no builtin shadowing can occur (they also never NameError, so this is
+    belt-and-suspenders). Only a single specific symbol is imported — never a
+    star-import — so nothing else in the cell's namespace changes.
+    """
+    if not symbol or not symbol.isidentifier():
+        return None
+    probe = (
+        "import json as _json, builtins as _bi\n"
+        f"_sym = {symbol!r}\n"
+        "_mod = None\n"
+        "if not hasattr(_bi, _sym):\n"
+        "    try:\n"
+        "        import pyspark.sql.functions as _F\n"
+        "        if hasattr(_F, _sym): _mod = 'pyspark.sql.functions'\n"
+        "    except Exception: pass\n"
+        "    if _mod is None:\n"
+        "        try:\n"
+        "            import pyspark.sql.types as _T\n"
+        "            if hasattr(_T, _sym): _mod = 'pyspark.sql.types'\n"
+        "        except Exception: pass\n"
+        "print('PYSPARK_IMPORT_MOD=' + _json.dumps(_mod))\n"
+    )
+    try:
+        result = await session.execute(probe, timeout=30)
+        raw = format_outputs(result.get("outputs", [])) or ""
+    except Exception:
+        return None
+    m = re.search(r'PYSPARK_IMPORT_MOD=("pyspark\.sql\.(?:functions|types)"|null)', raw)
+    if not m or m.group(1) == "null":
+        return None
+    mod = m.group(1).strip('"')
+    return (
+        f"from {mod} import {symbol}"
+        f"  # Oracle tool modification: Databricks-implicit pyspark symbol used "
+        f"bare; import added so the migrated notebook runs standalone on AIDP"
+    )
 
 
 def _check_name_error_can_recover(

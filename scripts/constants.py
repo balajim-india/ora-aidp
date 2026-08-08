@@ -56,3 +56,19 @@ in the live cluster-create payload. Rotate the credential (exposed in git since
 #      job_migrate.CELL_MIGRATE_PROMPT substitute it for the `<MLFLOW_TRACKING_URI>`
 #      placeholder so Opus can add mlflow.set_tracking_uri(...) when needed.
 MLFLOW_TRACKING_URI = "https://admin:lyDh%3DBS%5DHkhoGu1%3C@mlflow-oci.prod.navi-sa.in"
+
+# Taurus entity_decrypt / entity_encrypt assumed-role ARN.
+# entity_decrypt/entity_encrypt are Navi Taurus JVM UDFs (com.navi.dp / DPUdfRegistrar).
+# On Databricks the AWS assumed-role ARN they need was picked up from the EC2 instance
+# role via the `TAURUS_ARN` JVM system property. AIDP has no instance role, so the
+# property is unset and the UDF fails at execution. The field-validated fix (Navi/Subhadip,
+# job Top5_1_30_field) is to set TAURUS_ARN explicitly + wrap the encrypted column in an
+# `ensure_arn` Scala UDF that re-sets the property inside every executor JVM before the
+# Taurus UDF runs. The migration tool injects that snippet deterministically for %scala
+# cells using entity_decrypt/entity_encrypt — see _inject_taurus_arn in job_migrate.py.
+# Live-verified 2026-08-07 on clusters 5bbc9848 + 39adf6fa (real pincodes decrypted).
+#
+# NAVI-SPECIFIC VALUE (like MLFLOW_TRACKING_URI above) — interim. TODO(config): replace
+# with a config/env value (e.g. AIDP_TAURUS_ARN) or the AIDP credential feature at
+# public-release time; keep this constant as the default fallback.
+TAURUS_ARN = "arn:aws:sts::594542361424:assumed-role/databricks-ec2-role/i-0865b4b13a1c49e86"

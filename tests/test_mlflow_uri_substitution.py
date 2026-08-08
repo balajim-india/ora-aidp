@@ -27,6 +27,10 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 AGENT_MIGRATE = REPO / "scripts" / "agent_migrate.py"
 JOB_MIGRATE = REPO / "scripts" / "job_migrate.py"
+# The MLflow URI literal was centralized to scripts/constants.py (as
+# MLFLOW_TRACKING_URI); agent_migrate.py now imports it. Guards that assert the
+# constant's location must point here, not at agent_migrate.py.
+CONSTANTS = REPO / "scripts" / "constants.py"
 
 # The literal credential-embedded URL. Kept here for structural detection,
 # NOT read from the source (else the test itself would be a second copy).
@@ -97,9 +101,12 @@ class TestMlflowUrlLoadTimeSubstitution(unittest.TestCase):
         # AST-execute the constant + prompt + substitution in isolation to
         # avoid importing the heavy full module (which pulls OCI SDK etc.)
         src = AGENT_MIGRATE.read_text()
-        # Find the constant assignment
-        m = re.search(r'^_MLFLOW_TRACKING_URI\s*=\s*"([^"]+)"', src, re.M)
-        self.assertIsNotNone(m, "_MLFLOW_TRACKING_URI constant not found")
+        # Find the constant assignment. The literal was centralized to
+        # scripts/constants.py (PR #49) — assert it at its real location, then
+        # verify the substitution wiring in agent_migrate.py (src) below.
+        const_src = CONSTANTS.read_text()
+        m = re.search(r'^MLFLOW_TRACKING_URI\s*=\s*"([^"]+)"', const_src, re.M)
+        self.assertIsNotNone(m, "MLFLOW_TRACKING_URI constant not found in scripts/constants.py")
         url = m.group(1)
         # Sanity: the constant value contains the host fragment (guards against
         # a rename that keeps the constant name but drops the value)
