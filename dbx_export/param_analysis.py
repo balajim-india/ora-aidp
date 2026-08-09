@@ -61,7 +61,11 @@ _SETTASKVALUE_RE = re.compile(
 class ParamPlan:
     """Result of analyze_task_params.
 
-    job_level_params: name -> default value to declare at JOB level (Q1 hoist).
+    job_level_params: name -> default value to declare at JOB level. Q1 hoist
+        REMOVED 2026-08-05 (see analyze_task_params), so this now stays EMPTY —
+        the field is retained for API/consumer compatibility (job_converter still
+        reads it and simply adds nothing). Undeclared widget reads are no longer
+        hoisted; they raise on AIDP like Databricks and the notebook handles them.
     task_extra_params: SANITIZED task_key -> [{"name","value"}] to add to that
         task's parameters (Q2 setter/reader declarations).
     warnings: human-readable notes for the operator (dynamic keys, missing
@@ -229,20 +233,24 @@ def analyze_task_params(
             for m in _SETTASKVALUE_RE.finditer(_active(s)):
                 setters.setdefault(m.group(2), sanitize_task_key(tk))
 
-    # ── Q1: hoist read-but-undeclared widget names to job level ────────────
-    # EXCLUDE keys produced by taskValues.set() — a set key is a CROSS-TASK
-    # value (handled by Q2), never a shared widget. If one were hoisted, the
-    # shadow-strip in job_converter would delete the setter's valueless output
-    # declaration and break {{tasks...}} resolution. This also covers re-export
-    # of already-migrated readers, whose getParameter("k") matches the
-    # widget-read regex and would otherwise hoist a setter key.
-    _setter_keys = set(setters)
-    for tk, f in per_task.items():
-        undeclared = (f["reads"] - f["decls"] - f["base"]
-                      - existing_job_params - _setter_keys)
-        for name in undeclared:
-            # default = a declared widget default anywhere, else empty string
-            plan.job_level_params.setdefault(name, global_decls.get(name, ""))
+    # ── Q1 REMOVED (2026-08-05): do NOT hoist read-but-undeclared widgets to
+    # job level. Confirmed against the AIDP widget PRD ("Support for aidputils
+    # widgets" / "Notebook AIDP Utils Widget Support"): a widget must be
+    # DECLARED in the notebook (aidputils.widgets.text/dropdown/…) to be
+    # resolvable, and a Job/Task parameter overrides a widget ONLY when its name
+    # matches a DECLARED widget ("if widget names match parameter names,
+    # parameter values override widget defaults"). Hoisting a read-but-undeclared
+    # widget as a job param with "" therefore (a) can't legitimately populate
+    # anything on AIDP and (b) injected an empty value that BROKE notebooks whose
+    # own code detects "was this widget supplied?" via try/except around get()
+    # (Navi USE_ENSEMBLE → _widget_supplied wrongly True → silently forced
+    # SCORING_MODE='dl_only', skipping the ensemble). Undeclared reads now raise
+    # on AIDP exactly like Databricks; the notebook's own default/try-except
+    # handles them. DBX job-level params + base_parameters still carry over
+    # (job_converter._convert_parameters); Q2 cross-task taskValues below is
+    # unaffected. plan.job_level_params intentionally stays empty.
+    #
+    # Setter keys are still recorded above for Q2; nothing to hoist here.
 
     # Transitive ancestor sets (sanitized keys). A {{tasks.X.values.K}}
     # reference resolves as long as X ran before the reader — i.e. X is a

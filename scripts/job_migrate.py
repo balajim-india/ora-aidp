@@ -44,6 +44,7 @@ import requests as http_requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession, format_outputs, get_oci_signer
+import dbfs_oci  # deterministic large-DBFS-single-file spark.read -> oci:// redirect (Fix A)
 from context_tools import (
     load_catalog_snapshot, get_dependent_notebook_context,
     build_cell_context, extract_notebook_dependencies,
@@ -118,6 +119,17 @@ OUTPUT_BASE = None
 # for realistic multi-dep workflows; `_auto_installed_modules` dedup still
 # prevents same-module re-install loops.
 MAX_AUTO_INSTALLS = 10
+
+# D (2026-08-05): AWS SDK modules must NOT be auto-installed on a missing-module
+# error. They cannot function on OCI (no AWS creds/endpoints), and the cluster
+# has no outbound internet — so a pip install either fails outright or, worse,
+# burns one of the MAX_AUTO_INSTALLS slots and delays the real fix. The correct
+# handling is CONVERSION to OCI-native APIs (the Opus fix loop, e.g. the boto3
+# Glue → DESCRIBE FORMATTED location rewrite in agent_migrate.py). So when the
+# missing module is an AWS SDK we skip the install entirely and fall through to
+# Opus. Matched by name against the module in "No module named 'X'". Kept narrow
+# and exact (no substring matching) so unrelated packages are unaffected.
+_AWS_SDK_MODULES = {"boto3", "botocore", "awscli", "s3transfer"}
 
 
 def build_oidlutils_bridge_snippet(output_base: str, job_name: str) -> str:
@@ -196,9 +208,39 @@ else:
 """
 
 
+# Validation-time seed of the native aidputils widget store (PYTHON kernel only).
+# Registers each provided job parameter as an aidputils text widget so migrated
+# PYTHON cells can read it via aidputils.widgets.get(<name>) during an interactive
+# migration run — matching how a real AIDP workflow-run seeds the store. This lets
+# the preferred dbutils.widgets.get -> aidputils.widgets.get mapping validate on the
+# first try instead of Opus downgrading to oidlUtils.parameters.getParameter (which
+# would silently return a default instead of raising, changing behaviour).
+# Reads AIDP_PARAMS (already exported by the caller). NEVER written to the saved
+# notebook. Only PROVIDED keys are seeded, so a genuinely-missing param still raises
+# (preserves the Databricks raise-on-missing contract). Idempotent (text = upsert),
+# so it is safe to re-run after a %run. Guarded by `'aidputils' in dir()` so it is a
+# no-op in any context where the native module is absent (e.g. a non-Python kernel).
+_AIDPUTILS_WIDGET_SEED_CODE = """
+import os as _os, json as _json
+_p = _os.environ.get('AIDP_PARAMS')
+if _p and 'aidputils' in dir():
+    try:
+        for _k, _v in _json.loads(_p).items():
+            try:
+                aidputils.widgets.text(_k, '' if _v is None else str(_v))
+            except Exception:
+                pass
+    except Exception:
+        pass
+"""
+
+
 START_TASK = ""  # if set, skip all tasks before this key (substring match); set via --start-task
 ONLY_TASKS = []  # if set, run ONLY these tasks (substring match on task_key); set via --only-tasks
-SKIP_MIGRATED = True  # skip notebooks already migrated (checked via migration registry)
+SKIP_MIGRATED = False  # default DISABLED (2026-08-05): force fresh migration so nested %run deps
+                       # are Opus-converted, not served from execute-first copies. CLI entrypoints
+                       # override this from --skip-migrated/--no-skip-migrated (both default False);
+                       # this module-level default matches so programmatic importers behave the same.
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 
 # ─── BEGIN: skip-cells-on-connection-died (opt-out, feature-flagged) ────────
@@ -553,6 +595,7 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
                 current_code = _fix_path_replace_idempotency(current_code)
                 current_code = _detect_table_to_path_regression(_pre_fix_code, current_code)
                 current_code = _detect_path_returning_to_identifier_regression(_pre_fix_code, current_code)
+                current_code = _reject_neutered_fix(_pre_fix_code, _pre_fix_code, current_code, log_fn)
             except Exception:
                 break
 
@@ -861,39 +904,37 @@ CRITICAL - NOTEBOOK DEPENDENCIES (%run / dbutils.notebook.run / oidlUtils.notebo
   prefer the child's real parameter names so the child resolves them (e.g.
   Map("dateStr"->d) not Map("arg1"->d)) — read the child with read_notebook_source
   to confirm the names it expects.
-- dbutils.notebook.exit() -> oidlUtils.notebook.exit() (AIDP native equivalent)
-  CRITICAL: NEVER comment out or replace notebook.exit() with pass/print. notebook.exit() controls
-  execution flow — if disabled, all downstream cells execute in a code path that was supposed to be
-  unreachable, causing cascading failures that are expensive to debug. ALWAYS translate it.
-- dbutils.jobs.taskValues.set() -> oidlUtils.parameters.setTaskValue()
-- dbutils.jobs.taskValues.get() -> oidlUtils.parameters.getParameter()
-- dbutils.widgets.get("name") -> (oidlUtils.notebook.get_parameters().get("name") or (oidlUtils.parameters.getParameter("name", "") or None))
-  AIDP's JVM getParameter REQUIRES 2 args — a 1-arg getParameter("name") throws
-  Py4JException at job-run time. Pass "" then `or None` so an absent param
-  collapses to None (visible downstream crash), not a silent "" default.
-  Comment out the original dbutils.widgets.get line and add the compound
-  replacement below it. This works in both PySpark and Scala (oidlUtils is
-  a JVM object exposed via Py4J).
-  RATIONALE — AIDP has TWO separate parameter APIs populated in different
-  execution contexts:
-    (a) oidlUtils.notebook.get_parameters().get(K) — populated ONLY when the
-        notebook was invoked via oidlUtils.notebook.run(child, ..., {"K":V});
-        returns the runtime dict from the caller.
-    (b) oidlUtils.parameters.getParameter(K) — populated ONLY when the
-        notebook was launched as a workflow task with base_parameters
-        containing {"K": V}.
-  A notebook that can be invoked EITHER WAY must read from both. Emit the
-  compound `(A or B)` form so a non-empty value from either wins. When both
-  are empty, the variable is None and downstream code crashes visibly —
-  which is the CORRECT behavior; do NOT hardcode a default value.
-  DO NOT invent a hardcoded default value (e.g. `"" ` empty string, `"M14"`,
-  or any placeholder). Hardcoded defaults ship silent-wrong behavior to
-  production (observed 2026-07-21: an empty-string default on the wrong API
-  masked a "wrong API" bug — child ran successfully with experiment_name=""
-  then KeyError-crashed downstream). If a param is truly missing at
-  migration validation, emit `make_note` and mark the cell DATA_UNAVAIL.
-- dbutils.widgets.text/dropdown/combobox/multiselect: Comment out these widget registration calls.
-  They are not needed in AIDP — workflow parameters come through oidlUtils.parameters.
+- dbutils.notebook.exit(msg) -> aidputils.notebook.exit(msg)   [PYTHON cells].
+  For %scala cells use oidlUtils.notebook.exit(msg) — aidputils is a Python-only module, NOT in the
+  Scala kernel (validated 2026-08 on cluster d899d6c4).
+  CRITICAL: NEVER comment out or replace notebook.exit() with pass/print. It controls execution flow —
+  if disabled, downstream cells that were meant to be unreachable execute anyway. ALWAYS translate it.
+- dbutils.notebook.run(path, timeout, args) -> aidputils.notebook.run(path, timeout, args)   [PYTHON cells].
+  For %scala cells use oidlUtils.notebook.run(...) (same Python-only reason). timeout must be > 0 (AIDP
+  rejects 0/null).
+- dbutils.jobs.taskValues.set(k, v) -> oidlUtils.parameters.setTaskValue(k, v)      [CROSS-TASK — keep oidl]
+- dbutils.jobs.taskValues.get(...)  -> oidlUtils.parameters.getParameter(key, default)   [CROSS-TASK — keep oidl]
+  Cross-task values propagate ONLY through the AIDP-native oidlUtils.parameters path (aidputils has no
+  `jobs`/taskValues API — validated 2026-08). Do NOT move these to aidputils.
+- dbutils.widgets.get("name") -> aidputils.widgets.get("name")   [PYTHON cells].
+  For %scala cells use oidlUtils.parameters.getParameter("name", <default>) (aidputils not in Scala kernel).
+  aidputils.widgets.get reads the widget value from ONE native API regardless of source — notebook default,
+  job/task parameter, aidputils.notebook.run(...) param, or an upstream taskValue — and RAISES
+  (IllegalArgumentException) on a genuinely-unset widget, EXACTLY like Databricks' dbutils.widgets.get. So the
+  customer's existing `try/except -> default` works unchanged. Therefore:
+    * Do NOT add a compound get_parameters()/getParameter read.
+    * Do NOT invent a hardcoded default (e.g. "", "M14"). A truly-missing widget should raise so the failure
+      surfaces; if it's genuinely unavailable at migration validation, emit make_note and mark DATA_UNAVAIL.
+  Comment out the original dbutils.widgets.get line and add the aidputils call below it.
+- dbutils.widgets.text/dropdown/combobox/multiselect(name, defaultValue[, choices][, label]) ->
+  aidputils.widgets.text/dropdown/combobox/multiselect(...)   [PYTHON cells]. KEEP these — do NOT comment them
+  out. They register the widget so aidputils.widgets.get returns the default when no override is passed.
+  dbutils.widgets.getAll() -> aidputils.widgets.getAll();  .remove(name) -> aidputils.widgets.remove(name);
+  .removeAll() -> aidputils.widgets.removeAll().  For %scala cells keep native oidlUtils.
+- PREFER aidputils over oidlUtils wherever available (oidlUtils is legacy and will be deprecated). aidputils is
+  the native AIDP Python module (widgets, notebook, secrets), pre-loaded in every PYTHON kernel — do NOT import
+  it. EXCEPTIONS that stay on oidlUtils: (1) %scala cells (aidputils is Python-only), and (2) cross-task
+  taskValues get/set (aidputils has no jobs API).
 - oidlUtils is a NATIVE AIDP module — it is pre-loaded in every kernel. Do NOT import it.
   No "from aidp_compat import oidlUtils" or "import oidlUtils" — just use oidlUtils.xxx directly.
 
@@ -1658,8 +1699,8 @@ CODE FIXES (direct replacements, no data loss):
   If the code imports dbutils from aidp_compat, no change needed. If it constructs its
   own dbutils or calls entry_point without dbutils, replace with:
   dbutils.notebook.entry_point.getDbutils().notebook().getContext().toJson()
-- dbutils.notebook.exit("message") -> oidlUtils.notebook.exit("message")
-- dbutils.notebook.run("path", timeout) -> oidlUtils.notebook.run("path", timeout)
+- dbutils.notebook.exit("message") -> aidputils.notebook.exit("message")   [PYTHON]; %scala -> oidlUtils.notebook.exit("message")
+- dbutils.notebook.run("path", timeout) -> aidputils.notebook.run("path", timeout)   [PYTHON]; %scala -> oidlUtils.notebook.run("path", timeout)
 - /Volumes path in os.makedirs: Keep the full /Volumes/... path — never strip the prefix
 - Hardcoded dapi... token in request headers: Replace with os.environ.get('DATABRICKS_TOKEN', '')
 - df.write.mode('overwrite').saveAsTable(tbl) immediately followed by spark.table(tbl):
@@ -1792,6 +1833,31 @@ _EMPTY_DATA_OUTPUT_PATTERNS = (
 _INDEXED_ACCESS_RE = re.compile(
     r"\.(?:collect\(\)\s*\[\s*\d+\s*\]|first\(\)|head\(\s*\d*\s*\))"
 )
+
+
+def _detect_connection_died(output: str, issue_summary: str, raw_outputs=None) -> bool:
+    """True if a cell failure is a WebSocket ConnectionDied (server closed the WS
+    mid-execution). Fix C (core).
+
+    AIDP surfaces a WS drop EITHER as text in the rendered output/issue_summary OR
+    as a STRUCTURED error field ({'type':'error','ename':'ConnectionDied',
+    'evalue':'WebSocket connection died during execution'}) whose rendered
+    output/issue_summary comes back EMPTY. The original string-grep saw only the
+    text form, so a structured-only drop slipped past, the skip-handler never
+    fired, and Opus/fixup_cell ground for ~27 min rebuilding wiped kernel state
+    (top5_v5_inference rule_engine cell 46). Check both forms."""
+    if ("ConnectionDied" in (output or "")
+            or "WebSocket connection died" in (issue_summary or "")
+            or "ConnectionDied" in (issue_summary or "")):
+        return True
+    for _o in (raw_outputs or []):
+        if isinstance(_o, dict) and (
+            _o.get("ename") == "ConnectionDied"
+            or "ConnectionDied" in str(_o.get("evalue", ""))
+            or "WebSocket connection died" in str(_o.get("evalue", ""))
+        ):
+            return True
+    return False
 
 
 def _is_empty_data_failure(output: str, exec_code: str) -> bool:
@@ -2303,10 +2369,15 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
             return None
         return roles.get(positional[def_idx])
 
-    def _redirect_for_role(role: str, current: str) -> Optional[str]:
+    def _redirect_for_role(role: str, current: str, orig_db: Optional[str] = None) -> Optional[str]:
         """Compute the redirected value for `current` given the role.
         Returns None if no redirect applies (current already redirected,
-        local path, etc.)."""
+        local path, etc.).
+
+        `orig_db` is the ORIGINAL (pre-redirect) value of the sibling
+        `db`-role argument in the same call, when it is a known literal. It is
+        used by the `table` role to build the collision-safe `<db>_<tbl>`
+        sandbox table name (see below)."""
         if role == "db":
             if current == _AIDP_REDIRECT_DB:
                 return None  # idempotent
@@ -2323,34 +2394,82 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
                 return None
             redirected = _redirect_target_for_path(current)
             return redirected if redirected != current else None
+        if role == "table":
+            # The table-NAME arg of a split-arg writer (createTable family:
+            # createTable(df, table_name, database_name, ...)). The sibling
+            # `database_name` arg is swapped to the sandbox schema by the `db`
+            # role; here we rename the table to the collision-safe
+            # `<orig_db>_<tbl>` form so two source schemas that share a table
+            # name can't clobber each other in the single sandbox schema. This
+            # mirrors _redirect_target_for_table (<db>_<tbl>). PREVIOUSLY THIS
+            # ROLE WAS DECLARED IN THE CATALOG BUT NOT IMPLEMENTED (silent
+            # no-op) — that is the bug this restores.
+            parts = [_strip_backticks(p) for p in current.split(".")]
+            if any(not p for p in parts):
+                return None
+            if len(parts) >= 2:
+                # table arg already carries its own schema (db.tbl / cat.db.tbl)
+                cdb, ctbl = parts[-2], parts[-1]
+                if cdb == _AIDP_REDIRECT_DB:
+                    return None  # already redirected (idempotent)
+                merged = f"{cdb}_{ctbl}"
+            else:
+                # bare table name → prefix with the sibling db arg, but only if
+                # that db is a KNOWN LITERAL. When db is passed as a variable we
+                # cannot compute the prefix statically; leave it untouched and
+                # let the runtime kernel wrapper (which sees resolved values)
+                # handle it. This keeps the driver path correct for literals and
+                # never emits a wrong prefix for variables.
+                if not (orig_db and orig_db != _AIDP_REDIRECT_DB
+                        and re.match(r"^[A-Za-z0-9_]+$", orig_db)):
+                    return None
+                if current.startswith(f"{orig_db}_"):
+                    return None  # already prefixed (idempotent)
+                merged = f"{orig_db}_{current}"
+            return merged if merged != current else None
         if role == "full_id":
-            # 'tbl' / 'db.tbl' / 'cat.db.tbl' → rewrite db slot to temp.
+            # 'tbl' / 'db.tbl' / 'cat.db.tbl' single-arg writer target.
             canon = _canonicalize_table_id(current)
             if not canon:
                 return None
             cat, db, tbl = canon
             if db == _AIDP_REDIRECT_DB:
                 return None  # idempotent
-            # Use catalog convention: 2-part `<temp_db>.<orig_db>_<tbl>`
-            # to match _redirect_target_for_table behavior, but for full_id
-            # form we just rewrite the db component (no underscore-merging).
-            return f"{_AIDP_REDIRECT_DB}.{tbl}"
+            # Collision-safe `<temp_db>.<orig_db>_<tbl>` — matches
+            # _redirect_target_for_table (was previously `<temp_db>.<tbl>`,
+            # dropping the schema and losing uniqueness — the same bug).
+            return f"{_AIDP_REDIRECT_DB}.{db}_{tbl}"
         return None
 
     changed: List[str] = []  # for logging
 
-    def _maybe_rewrite_constant(node: ast.AST, role: str, fn_name: str) -> bool:
+    def _maybe_rewrite_constant(node: ast.AST, role: str, fn_name: str,
+                                orig_db: Optional[str] = None) -> bool:
         """If `node` is a string Constant whose value should be redirected
         per `role`, replace its value in-place. Returns True if changed."""
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
             return False
         current = node.value
-        new_value = _redirect_for_role(role, current)
+        new_value = _redirect_for_role(role, current, orig_db)
         if new_value is None:
             return False
         node.value = new_value
         changed.append(f"{fn_name}:{role} {current!r}->{new_value!r}")
         return True
+
+    def _find_orig_db_literal(call_node: ast.Call, spec: dict) -> Optional[str]:
+        """Return the ORIGINAL string value of the call's `db`-role argument if
+        it is a literal, else None (variable/absent → the `table` role can't
+        build a static prefix and defers to the runtime wrapper)."""
+        for i, arg in enumerate(call_node.args):
+            if (_resolve_role(spec, None, i) == "db"
+                    and isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+                return arg.value
+        for kw in call_node.keywords:
+            if (kw.arg and _resolve_role(spec, kw.arg, None) == "db"
+                    and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)):
+                return kw.value.value
+        return None
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -2366,12 +2485,24 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
         spec = actionable.get(fn_name)
         if spec is None:
             continue
+        # Capture the ORIGINAL db-role literal (before any rewrite) so a sibling
+        # `table` role can build the collision-safe <db>_<tbl> sandbox name.
+        # NOTE (data-safety): each arg is redirected independently. If the db
+        # arg is a literal it is ALWAYS swapped to the sandbox schema (so the
+        # write can never escape to production), even when the table arg is a
+        # variable — in that case the table keeps its bare name in the sandbox
+        # (still safe, just not collision-unique). We deliberately do NOT skip
+        # the whole call on a variable table arg: there is no live kernel-side
+        # wrapper to finish the job (that path is dormant — see
+        # _build_writer_interceptor_install_code), so skipping would let the
+        # write land in the real schema.
+        orig_db = _find_orig_db_literal(node, spec)
         # Positional args
         for i, arg in enumerate(node.args):
             role = _resolve_role(spec, None, i)
             if role is None:
                 continue
-            _maybe_rewrite_constant(arg, role, fn_name)
+            _maybe_rewrite_constant(arg, role, fn_name, orig_db)
         # Keyword args
         for kw in node.keywords:
             if kw.arg is None:  # **kwargs splat
@@ -2379,7 +2510,7 @@ def _apply_wrapper_call_redirect(exec_code: str, source_op_hint: str = "") -> st
             role = _resolve_role(spec, kw.arg, None)
             if role is None:
                 continue
-            _maybe_rewrite_constant(kw.value, role, fn_name)
+            _maybe_rewrite_constant(kw.value, role, fn_name, orig_db)
 
     if not changed:
         return exec_code  # no-op
@@ -3067,12 +3198,30 @@ try:
         _original_toPandas = _ps.DataFrame.toPandas
         def _safe_toPandas(self, *args, **kwargs):
             try:
-                _ncols = len(self.columns)
+                from pyspark.sql.types import ArrayType, MapType
                 _cnt = self.count()
-                _cells = _cnt * _ncols
+                # Array/map/vector columns hold many values per row; counting them
+                # as one column (len(self.columns)) undercounts payload so the guard
+                # never fires on e.g. array<double> feature columns. Sample ONE row
+                # to measure real width. Scalar-only frames keep the old cheap path
+                # (byte-identical -> no regression).
+                _complex_cols = [f.name for f in self.schema.fields
+                                 if isinstance(f.dataType, (ArrayType, MapType))
+                                 or type(f.dataType).__name__ in ('VectorUDT', 'MatrixUDT')]
+                if _complex_cols:
+                    _srows = self.take(1)
+                    _s = _srows[0] if _srows else None
+                    _eff = 0
+                    for _f in self.schema.fields:
+                        _v = _s[_f.name] if (_s is not None and _f.name in _complex_cols) else None
+                        _eff += len(_v) if (_v is not None and hasattr(_v, '__len__')) else 1
+                    _eff = max(_eff, 1)
+                else:
+                    _eff = len(self.columns)
+                _cells = _cnt * _eff
                 if _cells > _TOPANDAS_MAX_CELLS:
-                    _safe_rows = max(1000, _TOPANDAS_MAX_CELLS // max(_ncols, 1))
-                    print(f"[AIDP] toPandas() on {_cnt:,} rows x {_ncols:,} cols ({_cells:,} cells) exceeds limit. Limiting to {_safe_rows:,} rows.")
+                    _safe_rows = max(1000, _TOPANDAS_MAX_CELLS // _eff)
+                    print(f"[AIDP] toPandas() on {_cnt:,} rows x {_eff:,} eff-width ({_cells:,} cells) exceeds limit. Limiting to {_safe_rows:,} rows.")
                     return _original_toPandas(self.limit(_safe_rows), *args, **kwargs)
                 if _cnt > _TOPANDAS_ROW_LIMIT:
                     print(f"[AIDP] toPandas() on {_cnt:,} rows exceeds limit ({_TOPANDAS_ROW_LIMIT:,}). Auto-limiting to avoid OOM.")
@@ -3085,6 +3234,173 @@ try:
 except Exception:
     pass
 """
+
+
+# ─── Runtime READ-redirect (existence-based) ─────────────────────────
+#
+# The write-redirect (driver-side _apply_wrapper_call_redirect) sends tool-run
+# writes to the sandbox schema `oracle_ai_automation_overwrite` under the
+# collision-safe name `<db>_<tbl>`. A downstream READ that names its table
+# through a RUNTIME VARIABLE — e.g. `spark.table(base_table)`,
+# `spark.sql(f"... FROM {base_table}")`, `REFRESH TABLE {base_table}` — cannot
+# be rewritten by the static cell-text redirect, because the identifier only
+# exists as a string at execution time. This kernel shim resolves the name at
+# call time and, ONLY IF the sandbox copy actually exists, points the read at
+# it. Every other read falls through byte-for-byte, so for any table the tool
+# never redirected — and for any job that triggered no write-redirect at all —
+# this is a pure no-op (existence-gated; positive results cached, negatives
+# always re-checked so a table written later this run is still picked up).
+#
+# It is EXECUTION-ONLY: the saved/delivered notebook keeps the real schema.
+# Installed by appending to AIDP_TOPANDAS_SAFETY so it rides the same per-session
+# (re)connect bootstrap and can't desync across the setup call sites. Idempotent
+# (guarded by spark._aidp_read_redirected). READ contexts only (FROM / JOIN /
+# REFRESH TABLE) — never INSERT INTO / CREATE TABLE (those are writes).
+AIDP_READ_REDIRECT_CELL = '''\
+try:
+    import re as _aidp_rr_re
+    _aidp_rr_spark = spark
+    if _aidp_rr_spark is not None and not getattr(_aidp_rr_spark, "_aidp_read_redirected", False):
+        _AIDP_RR_DB = "__AIDP_RR_SANDBOX__"
+        _aidp_rr_pos_cache = set()
+        def _aidp_rr_candidates(ident):
+            # Ordered sandbox candidates for a read target, most-specific first:
+            #   1) '<sandbox>.<db>_<tbl>'  collision-safe prefixed name (how a
+            #      write with LITERAL table+db lands — the normal case).
+            #   2) '<sandbox>.<tbl>'       bare table name (how a write whose
+            #      table arg was a VARIABLE lands, since the static rewrite
+            #      cannot prefix a variable; also matches older tool runs).
+            # Trying both means a naming-format difference never causes a
+            # spurious miss. The read uses whichever EXISTS; if none exists it
+            # reads the real table unchanged. Prefixed is checked first so the
+            # collision-safe name always wins when present.
+            if not isinstance(ident, str) or not ident.strip():
+                return []
+            parts = [p.strip().strip("`") for p in ident.split(".")]
+            if any(not p for p in parts) or len(parts) < 2:
+                return []
+            db, tbl = parts[-2], parts[-1]
+            if db == _AIDP_RR_DB:
+                return []
+            return [_AIDP_RR_DB + "." + db + "_" + tbl, _AIDP_RR_DB + "." + tbl]
+        def _aidp_rr_exists(name):
+            if name in _aidp_rr_pos_cache:
+                return True
+            try:
+                ok = bool(_aidp_rr_spark.catalog.tableExists(name))
+            except Exception:
+                ok = False
+            if ok:
+                _aidp_rr_pos_cache.add(name)
+            return ok
+        def _aidp_rr_resolve(ident):
+            for c in _aidp_rr_candidates(ident):
+                if _aidp_rr_exists(c):
+                    return c
+            return ident
+        _AIDP_RR_SQL_RE = _aidp_rr_re.compile(
+            r"(?i)(\\bFROM\\s+|\\bJOIN\\s+|\\bREFRESH\\s+TABLE\\s+)`?([A-Za-z0-9_]+(?:`?\\.`?[A-Za-z0-9_]+){1,2})`?"
+        )
+        def _aidp_rr_sql_rewrite(q):
+            if not isinstance(q, str) or "." not in q:
+                return q
+            def _sub(m):
+                ident = m.group(2).replace("`", "")
+                r = _aidp_rr_resolve(ident)
+                return m.group(1) + r if r != ident else m.group(0)
+            return _AIDP_RR_SQL_RE.sub(_sub, q)
+        _aidp_rr_orig_table = _aidp_rr_spark.table
+        def _aidp_rr_table(name, *a, **k):
+            # SAFETY: redirect logic must never make a read fail. Any error here
+            # falls back to the ORIGINAL name, so worst case is a plain passthrough.
+            try:
+                r = _aidp_rr_resolve(name) if isinstance(name, str) else name
+                if isinstance(name, str) and r != name:
+                    print("[AIDP read-redirect] spark.table: " + repr(name) + " -> " + repr(r))
+            except Exception:
+                r = name
+            return _aidp_rr_orig_table(r, *a, **k)
+        _aidp_rr_spark.table = _aidp_rr_table
+        _aidp_rr_orig_sql = _aidp_rr_spark.sql
+        def _aidp_rr_sql_call(query, *a, **k):
+            # SAFETY: on any rewrite error, run the ORIGINAL query unchanged.
+            try:
+                nq = _aidp_rr_sql_rewrite(query) if isinstance(query, str) else query
+                if isinstance(query, str) and nq != query:
+                    print("[AIDP read-redirect] spark.sql rewrite applied")
+            except Exception:
+                nq = query
+            return _aidp_rr_orig_sql(nq, *a, **k)
+        _aidp_rr_spark.sql = _aidp_rr_sql_call
+        try:
+            from pyspark.sql.readwriter import DataFrameReader as _AidpDFR
+            if not getattr(_AidpDFR.table, "__aidp_rr__", False):
+                _aidp_rr_orig_dfr = _AidpDFR.table
+                def _aidp_rr_dfr_table(self, name, *a, **k):
+                    try:
+                        r = _aidp_rr_resolve(name) if isinstance(name, str) else name
+                        if isinstance(name, str) and r != name:
+                            print("[AIDP read-redirect] spark.read.table: " + repr(name) + " -> " + repr(r))
+                    except Exception:
+                        r = name
+                    return _aidp_rr_orig_dfr(self, r, *a, **k)
+                _aidp_rr_dfr_table.__aidp_rr__ = True
+                _AidpDFR.table = _aidp_rr_dfr_table
+        except Exception:
+            pass
+        # ---- WRITE redirect: send EVERY table write to the sandbox SCHEMA. ----
+        # For a MANAGED table the storage location follows the schema, so a
+        # correct (sandbox) schema puts both the catalog entry AND the data in
+        # the sandbox — never production. (External/path writes are separately
+        # guarded to the sandbox bucket by _aidp__write_guard__.) This patches
+        # the universal write sinks at the class level, so it catches VARIABLE
+        # targets (resolved at call time) and Opus-inlined writers that the
+        # static cell-text rewrite cannot. Execution-only; saved code untouched.
+        # NOTE: unlike reads, a redirect error is NOT swallowed — for a write we
+        # must never silently fall back to the real target. _aidp_rr_write_target
+        # is pure string logic and cannot raise for a valid identifier.
+        def _aidp_rr_write_target(name):
+            if not isinstance(name, str) or not name.strip():
+                return name
+            parts = [p.strip().strip("`") for p in name.split(".")]
+            if any(not p for p in parts):
+                return name
+            if len(parts) >= 2:
+                if parts[-2] == _AIDP_RR_DB:
+                    return name  # already sandbox
+                return _AIDP_RR_DB + "." + parts[-2] + "_" + parts[-1]
+            return _AIDP_RR_DB + "." + parts[-1]  # bare table -> sandbox schema
+        try:
+            from pyspark.sql.readwriter import DataFrameWriter as _AidpDFW
+            if not getattr(_AidpDFW.saveAsTable, "__aidp_rr__", False):
+                _aidp_rr_orig_sat = _AidpDFW.saveAsTable
+                def _aidp_rr_saveAsTable(self, name, *a, **k):
+                    nn = _aidp_rr_write_target(name) if isinstance(name, str) else name
+                    if isinstance(name, str) and nn != name:
+                        print("[AIDP write-redirect] saveAsTable: " + repr(name) + " -> " + repr(nn))
+                    return _aidp_rr_orig_sat(self, nn, *a, **k)
+                _aidp_rr_saveAsTable.__aidp_rr__ = True
+                _AidpDFW.saveAsTable = _aidp_rr_saveAsTable
+            if not getattr(_AidpDFW.insertInto, "__aidp_rr__", False):
+                _aidp_rr_orig_ii = _AidpDFW.insertInto
+                def _aidp_rr_insertInto(self, name, *a, **k):
+                    nn = _aidp_rr_write_target(name) if isinstance(name, str) else name
+                    if isinstance(name, str) and nn != name:
+                        print("[AIDP write-redirect] insertInto: " + repr(name) + " -> " + repr(nn))
+                    return _aidp_rr_orig_ii(self, nn, *a, **k)
+                _aidp_rr_insertInto.__aidp_rr__ = True
+                _AidpDFW.insertInto = _aidp_rr_insertInto
+        except Exception:
+            pass
+        _aidp_rr_spark._aidp_read_redirected = True
+        print("[AIDP table-redirect] installed (sandbox schema=" + _AIDP_RR_DB + ")")
+except Exception as _aidp_rr_err:
+    print("[AIDP table-redirect] install skipped: " + str(_aidp_rr_err)[:150])
+'''.replace("__AIDP_RR_SANDBOX__", _REDIRECT_TABLE_PREFIX.split(".", 1)[1])
+
+# Ride the per-session bootstrap: one execute installs the toPandas guard and
+# the table read+write redirect at every (re)connect point (no separate sites).
+AIDP_TOPANDAS_SAFETY = AIDP_TOPANDAS_SAFETY + "\n" + AIDP_READ_REDIRECT_CELL
 
 
 # ─── Per-Notebook Logger ──────────────────────────────────────────────
@@ -3112,6 +3428,190 @@ class NotebookLog:
 #
 # These run outside Opus to make critical transformations reliable.
 # All three are additive: they never delete or reorder existing code.
+
+# ── crossJoin → broadcast (Rule 4) ───────────────────────────────────
+# Broadcast the RHS of a .crossJoin(X) ONLY when X is a small DataFrame built
+# inline from a Python literal via spark.createDataFrame(<list/comprehension>, ...).
+# Result-identical (broadcast is a physical-plan hint); guarded so it can never
+# fire on a large / read-derived frame. Idempotent; safe on unparseable input.
+# Mode via AIDP_CROSSJOIN_BROADCAST env: "report" (default, log only) | "apply" | "off".
+# User-facing doc: CONFIGURATION.md §11 (Migration Behavior Flags).
+_CROSSJOIN_TOOL_TAG = "# Oracle tool modification: broadcast small literal dimension to avoid cartesian crossJoin (AIDP perf)"
+
+
+def _cj_find_createdataframe_call(node):
+    import ast as _ast
+    for sub in _ast.walk(node):
+        if (isinstance(sub, _ast.Call) and isinstance(sub.func, _ast.Attribute)
+                and sub.func.attr == "createDataFrame"):
+            return sub
+    return None
+
+
+def _cj_first_arg_is_literal(call):
+    import ast as _ast
+    if not call.args:
+        return False
+    return isinstance(call.args[0], (_ast.List, _ast.Tuple, _ast.ListComp, _ast.GeneratorExp))
+
+
+def _apply_crossjoin_broadcast(source):
+    """Return (new_source, changes). Deterministic Rule 4 — see header comment."""
+    import ast as _ast, re as _re
+    try:
+        tree = _ast.parse(source)
+    except SyntaxError:
+        return source, []
+    # F (pyspark.sql.functions) must be in scope, else F.broadcast NameErrors.
+    if not _re.search(r'\bF\.', source):
+        return source, []
+    # vars used as the single bare-Name arg of a .crossJoin(...)
+    crossjoin_vars = set()
+    for n in _ast.walk(tree):
+        if (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute)
+                and n.func.attr == "crossJoin" and len(n.args) == 1
+                and isinstance(n.args[0], _ast.Name)):
+            crossjoin_vars.add(n.args[0].id)
+    if not crossjoin_vars:
+        return source, []
+    # of those, which are assigned from spark.createDataFrame(<literal>, ...)
+    dim_calls = {}
+    for n in _ast.walk(tree):
+        if (isinstance(n, _ast.Assign) and len(n.targets) == 1
+                and isinstance(n.targets[0], _ast.Name)
+                and n.targets[0].id in crossjoin_vars):
+            cdf = _cj_find_createdataframe_call(n.value)
+            if cdf is not None and _cj_first_arg_is_literal(cdf):
+                dim_calls[n.targets[0].id] = cdf
+    if not dim_calls:
+        return source, []
+    new = source
+    changes = []
+    for var, cdf in dim_calls.items():
+        old_cj, new_cj = f".crossJoin({var})", f".crossJoin(F.broadcast({var}))"
+        if old_cj in new and new_cj not in new:
+            new = new.replace(old_cj, new_cj)
+            changes.append(f"crossJoin({var})->F.broadcast({var})")
+        seg = _ast.get_source_segment(source, cdf)
+        if seg and ".coalesce(" not in seg and seg in new and (seg + ".coalesce(1)") not in new:
+            new = new.replace(seg, seg + ".coalesce(1)", 1)
+            changes.append(f"{var}: +.coalesce(1)")
+    if changes and _CROSSJOIN_TOOL_TAG not in new:
+        new = _CROSSJOIN_TOOL_TAG + "\n" + new
+    return new, changes
+
+
+def _maybe_broadcast_crossjoin(code, log_fn=None, label=""):
+    """Apply Rule 4 per AIDP_CROSSJOIN_BROADCAST mode. Report-only by default:
+    logs what it WOULD change and returns code unchanged (no flow/behavior change)."""
+    import os as _os
+    mode = _os.environ.get("AIDP_CROSSJOIN_BROADCAST", "report").lower()
+    if mode == "off":
+        return code
+    try:
+        new, changes = _apply_crossjoin_broadcast(code)
+    except Exception:
+        return code  # never break the migration loop
+    if not changes:
+        return code
+    if mode == "apply":
+        if log_fn:
+            log_fn(f"{label}crossJoin-broadcast APPLIED: {'; '.join(changes)}")
+        return new
+    if log_fn:
+        log_fn(f"{label}crossJoin-broadcast REPORT-ONLY (would apply): {'; '.join(changes)}")
+    return code
+
+
+# ── config.ini fallback (Rule 1) ─────────────────────────────────────
+# Add fallback=None to configparser .get/.getint/.getfloat/.getboolean calls that
+# lack it, so a missing config.ini/section/key returns None on AIDP instead of
+# raising (which sent Opus into a long grind). STRICTLY scoped to ConfigParser()-
+# family objects created in the SAME cell -> never touches dict.get /
+# os.environ.get / requests.get. Idempotent; safe on unparseable input.
+# Mode via AIDP_CONFIG_FALLBACK env: "apply" (default) | "report" (log only) | "off".
+# User-facing doc: CONFIGURATION.md §11 (Migration Behavior Flags).
+# Rule 3 note: with creds read via fallback, an unused Databricks JobRunAPI client
+# instantiates harmlessly — no code-commenting needed; this rule leaves it alone.
+_CONFIGPARSER_CTORS = {"ConfigParser", "RawConfigParser", "SafeConfigParser"}
+_CONFIG_GET_METHODS = {"get", "getint", "getfloat", "getboolean"}
+
+
+def _cfg_instance_vars(tree):
+    import ast as _ast
+    out = set()
+    for n in _ast.walk(tree):
+        if isinstance(n, _ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], _ast.Name):
+            v = n.value
+            if isinstance(v, _ast.Call):
+                f = v.func
+                if (isinstance(f, _ast.Attribute) and f.attr in _CONFIGPARSER_CTORS) or \
+                   (isinstance(f, _ast.Name) and f.id in _CONFIGPARSER_CTORS):
+                    out.add(n.targets[0].id)
+    return out
+
+
+def _apply_configparser_fallback(source):
+    """Return (new_source, changes). Deterministic Rule 1 — see header comment."""
+    import ast as _ast
+    try:
+        tree = _ast.parse(source)
+    except SyntaxError:
+        return source, []
+    cfg_vars = _cfg_instance_vars(tree)
+    if not cfg_vars:
+        return source, []
+    targets = []
+    for n in _ast.walk(tree):
+        if (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute)
+                and n.func.attr in _CONFIG_GET_METHODS
+                and isinstance(n.func.value, _ast.Name) and n.func.value.id in cfg_vars):
+            if not any(kw.arg == "fallback" for kw in n.keywords) and len(n.args) >= 2:
+                targets.append(n)
+    if not targets:
+        return source, []
+    segs = {_ast.get_source_segment(source, n) for n in targets}
+    segs.discard(None)
+    new, changes = source, []
+    for seg in sorted(segs, key=len, reverse=True):   # longest-first: no substring clobber
+        if "fallback" in seg or not seg.endswith(")"):
+            continue
+        head = seg[:-1].rstrip()
+        if head.endswith(","):
+            head = head[:-1].rstrip()
+        new_seg = head + ", fallback=None)"
+        if seg in new and new_seg not in new:
+            new = new.replace(seg, new_seg)
+            changes.append(seg.split("(")[0] + "(...) +fallback=None")
+    return new, changes
+
+
+def _maybe_config_fallback(code, log_fn=None, label=""):
+    """Apply Rule 1 per AIDP_CONFIG_FALLBACK mode. APPLY by default (2026-08-05):
+    rewrites configparser .get(sec,key) -> .get(sec,key,fallback=None) so a missing
+    Databricks config.ini (common on AIDP — DBX secrets configs aren't staged) returns
+    None instead of raising NoOptionError/NoSectionError and cascading through the
+    dependent cells. Every applied change is logged ('config-fallback APPLIED: ...')
+    so it stays auditable; a genuinely-required missing value still surfaces downstream
+    as a None error. AIDP_CONFIG_FALLBACK=report -> log only; =off -> disable."""
+    import os as _os
+    mode = _os.environ.get("AIDP_CONFIG_FALLBACK", "apply").lower()
+    if mode == "off":
+        return code
+    try:
+        new, changes = _apply_configparser_fallback(code)
+    except Exception:
+        return code  # never break the migration loop
+    if not changes:
+        return code
+    if mode == "apply":
+        if log_fn:
+            log_fn(f"{label}config-fallback APPLIED: {'; '.join(changes)}")
+        return new
+    if log_fn:
+        log_fn(f"{label}config-fallback REPORT-ONLY (would apply): {'; '.join(changes)}")
+    return code
+
 
 # ── S3 → OCI Path Translation ────────────────────────────────────────
 
@@ -4057,6 +4557,53 @@ def _has_databricks_markers(source: str) -> bool:
     return False
 
 
+# Significant operations a genuine fix MUST preserve. A "fix" that DROPS one of
+# these and leaves the cell a pure no-op (print/pass/log) is MASKING — it turns a
+# FAILING cell into a false PASS (observed: entity_decrypt createTable replaced with
+# a print). The FIX_PROMPT already forbids stubbing/removing code, but that was not
+# always obeyed, so enforce it deterministically.
+_SIGNIFICANT_OP_RE = re.compile(
+    r'\bsaveAsTable\b|\binsertInto\b|\bcreateTable\w*\s*\(|\.write\b|\bwriteTo\b|'
+    r'createOrReplaceTempView|createGlobalTempView|registerTempTable|'
+    r'\bspark\.udf\.register\b|DPUdfRegistrar|\bentity_decrypt\b|'
+    r'CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW)|'
+    r'\bMERGE\s+INTO\b|\bINSERT\s+(?:INTO|OVERWRITE)\b',
+    re.IGNORECASE)
+# An "active" line that does NOTHING meaningful (so a cell made only of these,
+# after the operation was dropped, is a neutered no-op).
+_NOOP_ACTIVE_LINE_RE = re.compile(
+    r'^\s*(?:print\s*\(|display\s*\(|pass\b|return\b|logger?\s*\.|log\s*\.|'
+    r'[A-Za-z_][\w.]*\s*=\s*None\b|%[a-z]+)')
+
+
+def _reject_neutered_fix(orig_source: str, pre_fix: str, fixed: str,
+                         log_fn=None, label: str = "") -> str:
+    """Reject a masking 'fix' that disabled the cell's significant operation.
+
+    If the ORIGINAL cell performed a significant operation (write / DDL / temp-view /
+    UDF registration / entity_decrypt) but the FIXED cell dropped it and is now a pure
+    no-op (only print/pass/log), the fix is masking a real failure. Revert to `pre_fix`
+    so the operation is preserved and the cell FAILS HONESTLY (surfaces as a real error
+    / DATA_UNAVAIL) instead of a false PASS, and the real code is not removed from the
+    saved notebook. No-op when the operation is still present (e.g. a legitimately
+    redirected saveAsTable) or when the fixed cell still does real work.
+    """
+    if not orig_source or not fixed:
+        return fixed
+    if not _SIGNIFICANT_OP_RE.search(_active_lines(orig_source)):
+        return fixed  # nothing significant to protect
+    if _SIGNIFICANT_OP_RE.search(_active_lines(fixed)):
+        return fixed  # operation still present — genuine fix, not masking
+    active = [ln for ln in _active_lines(fixed).splitlines() if ln.strip()]
+    if all(_NOOP_ACTIVE_LINE_RE.match(ln) for ln in active):
+        if log_fn:
+            log_fn(f"{label}REJECTED masking fix: the failing operation was disabled and the cell "
+                   f"reduced to a no-op — reverting to preserve the real operation (cell will fail "
+                   f"honestly, not falsely PASS). If it truly cannot run, emit make_note + DATA_UNAVAIL.")
+        return pre_fix
+    return fixed
+
+
 def _detect_table_to_path_regression(original: str, migrated: str) -> str:
     """Soft-warning detector: when active code drops a `spark.read.table(...)` /
     `spark.table(...)` call AND adds a `spark.read.parquet/format/load/...`
@@ -4394,14 +4941,20 @@ def _rewrite_dbutils_api_renames(source: str) -> str:
 
     # notebook.exit — pure rename (skip commented-out originals). Use a
     # left-boundary regex (not str.replace) so `self.dbutils.notebook.exit(` /
-    # `mydbutils.notebook.exit(` are not mangled into `...oidlUtils...`.
+    # `mydbutils.notebook.exit(` are not mangled.
+    # 2026-08: Python cells target the native aidputils.notebook.exit; %scala
+    # cells keep oidlUtils.notebook.exit (aidputils is not in the Scala kernel —
+    # validated on cluster d899d6c4).
     _exit_re = re.compile(r'(?<![\w.])dbutils\.notebook\.exit\(')
+    _exit_target = ("oidlUtils.notebook.exit("
+                    if source.lstrip().lower().startswith("%scala")
+                    else "aidputils.notebook.exit(")
     out_lines = []
     for line in source.split("\n"):
         if line.lstrip().startswith("#"):
             out_lines.append(line)
         else:
-            out_lines.append(_exit_re.sub("oidlUtils.notebook.exit(", line))
+            out_lines.append(_exit_re.sub(_exit_target, line))
     source = "\n".join(out_lines)
 
     # Fix 7r: `aidp_dbutils` was Navi's legacy workspace-only shim (not on PyPI,
@@ -5386,6 +5939,105 @@ def _rewrite_subprocess_pip_install(source: str) -> str:
     return out
 
 
+# ── entity_decrypt / entity_encrypt Taurus ARN injection (field-learned) ──────
+# entity_decrypt/entity_encrypt are Navi Taurus JVM UDFs (com.navi.dp / DPUdfRegistrar)
+# that need the AWS assumed-role ARN in the TAURUS_ARN JVM system property. On AIDP
+# that property is unset (no instance role), so the UDF fails — and LAZILY, so the
+# failure only surfaces at the first action (a write/createTable). Field-validated fix
+# (Navi/Subhadip, job Top5_1_30_field; re-verified live 2026-08-07 on 5bbc9848 +
+# 39adf6fa — real pincodes decrypted): set TAURUS_ARN on the driver AND re-set it on
+# every executor JVM (via an `ensure_arn` Scala UDF wrapping the encrypted column)
+# before the Taurus UDF runs. We inject this DETERMINISTICALLY — NOT via Opus guidance
+# (which was unreliable and degraded to a masking comment-out) and NOT via an
+# aidp_compat import — so every %scala cell using the Taurus UDFs gets it. The
+# anti-masking guard (_reject_neutered_fix) is the backstop if this ever doesn't apply.
+_ENTITY_CRYPTO_RE = re.compile(r'\b(?:entity_decrypt|entity_encrypt)\s*\(')
+
+
+def _wrap_call_first_arg(source: str, func: str, wrapper: str) -> str:
+    """Wrap the FIRST argument of every `func(...)` call in `wrapper(...)`.
+
+    Balanced-paren + string aware, so a nested-comma arg like
+    `entity_decrypt(get_json_object(source,'$.pinCode'), 'NLSP', ...)` wraps the whole
+    first arg. Idempotent (skips an arg already wrapped in `wrapper(`). Only matches
+    `func(` as a standalone call (preceding char not an identifier char)."""
+    needle = func + "("
+    out = []
+    i, n = 0, len(source)
+    while True:
+        j = source.find(needle, i)
+        if j < 0:
+            out.append(source[i:])
+            break
+        if j > 0 and (source[j - 1].isalnum() or source[j - 1] == '_'):
+            out.append(source[i:j + len(needle)])     # part of a larger identifier
+            i = j + len(needle)
+            continue
+        out.append(source[i:j + len(needle)])          # text up to and incl. 'func('
+        k = j + len(needle)
+        depth, instr = 0, None
+        while k < n:
+            ch = source[k]
+            if instr:
+                if ch == instr and source[k - 1] != '\\':
+                    instr = None
+            elif ch in ("'", '"'):
+                instr = ch
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                if depth == 0:
+                    break                              # single-arg call: end of args
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                break                                  # end of the first argument
+            k += 1
+        arg1 = source[j + len(needle):k]
+        stripped = arg1.strip()
+        if not stripped or stripped.startswith(wrapper + "("):
+            out.append(arg1)                            # empty / already wrapped
+        else:
+            lead = arg1[:len(arg1) - len(arg1.lstrip())]
+            trail = arg1[len(arg1.rstrip()):]
+            out.append(f"{lead}{wrapper}({stripped}){trail}")
+        i = k
+    return "".join(out)
+
+
+def _inject_taurus_arn(source: str) -> str:
+    """Deterministically enable entity_decrypt/entity_encrypt in a %scala cell: set
+    TAURUS_ARN + register the `ensure_arn` Scala UDF + wrap each Taurus-UDF first arg.
+    No-op for non-%scala cells, cells without the Taurus UDFs, or already-instrumented
+    cells (idempotent via the `ensure_arn` marker)."""
+    if not source or not source.lstrip().startswith("%scala"):
+        return source
+    active = _active_lines(source)
+    if not _ENTITY_CRYPTO_RE.search(active) or "ensure_arn" in active:
+        return source
+    try:
+        from constants import TAURUS_ARN as _ARN
+    except Exception:
+        return source            # ARN unavailable → leave as-is (Opus + anti-masking guard handle)
+    wrapped = _wrap_call_first_arg(source, "entity_decrypt", "ensure_arn")
+    wrapped = _wrap_call_first_arg(wrapped, "entity_encrypt", "ensure_arn")
+    setup = []
+    if "org.apache.spark.sql.functions.udf" not in wrapped:
+        setup.append('import org.apache.spark.sql.functions.udf  // Oracle tool modification: entity_decrypt/encrypt TAURUS_ARN support (field-validated)')
+    setup.append(f'System.setProperty("TAURUS_ARN", "{_ARN}")  // Oracle tool modification: Taurus assumed-role ARN (unset on AIDP; from constants.TAURUS_ARN)')
+    setup.append(f'spark.udf.register("ensure_arn", udf((data: String) => {{ if (System.getProperty("TAURUS_ARN") == null) System.setProperty("TAURUS_ARN", "{_ARN}"); data }}))  // Oracle tool modification: re-set ARN on each executor JVM before entity_decrypt runs')
+    lines = wrapped.split("\n")
+    insert_idx = None
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if "DPUdfRegistrar.registerUdf" in st and not st.startswith("//"):
+            insert_idx = idx + 1
+            break
+    if insert_idx is None:
+        insert_idx = 1 if lines and lines[0].strip().startswith("%scala") else 0
+    lines.insert(insert_idx, "\n".join(setup))
+    return "\n".join(lines)
+
+
 def _apply_field_learned_swaps(source: str) -> str:
     """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
 
@@ -5399,6 +6051,9 @@ def _apply_field_learned_swaps(source: str) -> str:
     # at cluster level via L1's pip_deps.txt aggregation). Prevents the
     # Model_Mon 001_library_importing.ipynb 17-minute hang.
     source = _rewrite_subprocess_pip_install(source)
+    # entity_decrypt/entity_encrypt: inject TAURUS_ARN + ensure_arn deterministically
+    # so the Taurus UDFs authenticate on AIDP (else they fail lazily at the first write).
+    source = _inject_taurus_arn(source)
     return source
 
 
@@ -5855,6 +6510,14 @@ _IMPLICIT_IMPORT_RULES: list = [
      "from pyspark.sql.functions import unix_timestamp  # Oracle tool modification: added missing import", "python"),
     (r'(?<![\w.])from_unixtime\b(?!\s*=)',
      "from pyspark.sql.functions import from_unixtime  # Oracle tool modification: added missing import", "python"),
+    # UDF family — Databricks pre-imports these; AIDP needs them explicit when used
+    # bare (no F. prefix). Distinctive names (low collision risk with user vars).
+    (r'(?<![\w.])udf\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import udf  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])pandas_udf\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import pandas_udf  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])broadcast\b(?!\s*=)(?!\.)',
+     "from pyspark.sql.functions import broadcast  # Oracle tool modification: added missing import", "python"),
 ]
 
 
@@ -6217,6 +6880,99 @@ def _normalize_job_triggers(source: str) -> tuple:
 #   - well-known SQL pseudo-tables (DUAL, VALUES, LATERAL)
 
 
+# Session TEMP VIEWs (createOrReplaceTempView / registerTempTable / CREATE TEMP VIEW)
+# are UNQUALIFIED + session-scoped — catalog-qualifying a temp-view read to
+# `default.default.<name>` breaks it ("temp views can't be catalog-qualified"). The
+# creator can be a DIFFERENT cell/language than the reader (e.g. %scala
+# createOrReplaceTempView -> Python spark.read.table), so track names JOB-WIDE (temp
+# views are session-global) and skip qualification for any bare name that matches.
+# Populated as cells are preprocessed in order (creator precedes reader in valid code).
+_KNOWN_TEMP_VIEWS: set = set()
+_TEMP_VIEW_METHOD_RE = re.compile(
+    r'\.(?:createOrReplaceTempView|createOrReplaceGlobalTempView|createTempView|'
+    r'createGlobalTempView|registerTempTable)\s*\(\s*["\']([^"\']+)["\']')
+_TEMP_VIEW_SQL_RE = re.compile(
+    r'CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+)?TEMP(?:ORARY)?\s+VIEW\s+'
+    r'(?:IF\s+NOT\s+EXISTS\s+)?`?(\w+)`?', re.IGNORECASE)
+
+
+def _note_temp_views(source: str) -> None:
+    """Record session temp views this cell registers so downstream reads of them are
+    NOT catalog-qualified by _to_three_part. Job-wide (temp views are session-global)."""
+    if not source:
+        return
+    for m in _TEMP_VIEW_METHOD_RE.finditer(source):
+        _KNOWN_TEMP_VIEWS.add(m.group(1).split(".")[-1])
+    for m in _TEMP_VIEW_SQL_RE.finditer(source):
+        _KNOWN_TEMP_VIEWS.add(m.group(1))
+
+
+# ── Silent %scala/%sql failure detection via declared-side-effect post-condition ──
+# AIDP returns status='ok' even when a %scala/%sql cell THROWS, and the failure
+# text does not always match the "Command ID <uuid> failed with" / "Failing
+# command:" wrappers the output-scan detector greps for. A cell that DECLARES a
+# temp-view registration but whose object is absent afterward therefore looks OK
+# to the scan, and the real error surfaces MISLEADINGLY on a downstream reader
+# (observed: reverse_geocoding cell 26 %scala silently failed at a transient read
+# → cell 27 raised TABLE_OR_VIEW_NOT_FOUND gl_data_1, sending the fix loop after
+# the wrong cell). Verifying the declared side effect actually happened lands the
+# error on the RIGHT cell so the existing retry loop re-runs it (which clears a
+# transient). Reuses the _TEMP_VIEW_* regexes above.
+def _declared_registrations(source: str) -> set:
+    """Names a cell claims to register as a session/global temp view.
+
+    Scans ACTIVE code only: full-line `#` / `//` / `--` comments are dropped
+    first so a commented-out registration (e.g. `// old.createOrReplaceTempView
+    ("legacy")`) is NOT treated as a declared side effect — otherwise the B2
+    post-condition would flag a cell that ran perfectly (the view was never meant
+    to register) and hand working Scala/SQL to Opus. Residual (accepted, rare):
+    a registration guarded by an if-branch not taken at validation time, or one
+    embedded mid-line after code, is still counted — the fail-open catalog probe
+    plus the bounded retry keep that from corrupting a genuinely-passing cell."""
+    if not source:
+        return set()
+    active = "\n".join(
+        ln for ln in source.splitlines()
+        if not ln.lstrip().startswith(("#", "//", "--"))
+    )
+    names = set()
+    for m in _TEMP_VIEW_METHOD_RE.finditer(active):
+        names.add(m.group(1).split(".")[-1])
+    for m in _TEMP_VIEW_SQL_RE.finditer(active):
+        names.add(m.group(1))
+    return names
+
+
+async def _verify_registered(session, names) -> set:
+    """Return the subset of `names` NOT visible in the catalog after execution
+    (checked as session temp view OR global temp view). Catches a SILENT
+    %scala/%sql failure whose declared registration never happened.
+
+    FAIL-OPEN: only a definitive `False` from the probe flags a name as missing.
+    If the probe errors or its marker is absent (AIDP can drop stream output),
+    the name is NOT flagged — we never invent a failure. The probe runs as
+    Python (stdout reliably captured) so a %scala cell's registration is checked
+    from the shared session catalog (temp views are cross-language visible)."""
+    names = [n for n in names if n and re.match(r'^\w+$', n)]
+    if not names:
+        return set()
+    probe = "\n".join(
+        f'print("TVCHK::{n}::" + str(bool(spark.catalog.tableExists({n!r})) '
+        f'or bool(spark.catalog.tableExists("global_temp." + {n!r}))))'
+        for n in names)
+    try:
+        res = await session.execute(probe, timeout=60)
+        txt = format_outputs(res.get("outputs", [])) or ""
+    except Exception:
+        return set()  # fail-open
+    missing = set()
+    for n in names:
+        m = re.search(rf"TVCHK::{re.escape(n)}::(True|False)", txt)
+        if m and m.group(1) == "False":
+            missing.add(n)
+    return missing
+
+
 def _to_three_part(ident: str) -> tuple:
     """Return (normalized_ident, changed). Preserves backticks if present.
     Backtick-quoted idents may contain hyphens / dollar signs (Spark allows
@@ -6231,6 +6987,10 @@ def _to_three_part(ident: str) -> tuple:
     if not valid:
         return ident, False
     parts = clean.split(".")
+    # A session TEMP VIEW is unqualified + session-scoped; qualifying it to
+    # default.default.<name> breaks the read. Leave any known temp-view name bare.
+    if len(parts) == 1 and clean in _KNOWN_TEMP_VIEWS:
+        return ident, False
     if len(parts) == 3:
         # 3-part name. AIDP uses 'default' as the sole catalog, so remap a
         # non-default source catalog (main, spark_catalog, hive_metastore, …)
@@ -6428,6 +7188,10 @@ def _preprocess_scala_cell_source(source: str, dep_path_map: dict = None) -> str
     """
     if not source or not source.strip():
         return source
+
+    # Record temp views this Scala cell registers (e.g. createOrReplaceTempView)
+    # so a later Python read of them is not catalog-qualified. See _note_temp_views.
+    _note_temp_views(source)
 
     import re as _re
     if dep_path_map is None:
@@ -6700,6 +7464,10 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     if not source or not source.strip():
         return source
 
+    # Record temp views this cell registers so a later read of them (here or in
+    # another cell/language) is not catalog-qualified. See _note_temp_views.
+    _note_temp_views(source)
+
     import re as _re
 
     # ── 1. pandas S3 reads → wrap path with translate_path() ──────────
@@ -6949,31 +7717,25 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
     # Hudi-specific migrations (if needed) are handled by Opus per-cell
     # with full prompt context.
 
-    # ── 6. dbutils.widgets.get(...) → compound AIDP param read ──────────
-    # Added 2026-07-21. AIDP has TWO separate parameter APIs, populated in
-    # DIFFERENT execution contexts:
-    #   (a) oidlUtils.notebook.get_parameters().get(K)  — populated ONLY when
-    #       this notebook was invoked via oidlUtils.notebook.run(child, ...,
-    #       {"K": V}); returns the runtime dict passed by the caller.
-    #   (b) oidlUtils.parameters.getParameter(K)        — populated ONLY when
-    #       this notebook was launched as a workflow task with
-    #       base_parameters={"K": V} in the task spec.
-    # A notebook that could be invoked EITHER WAY must read from BOTH, because
-    # each API is empty in the OTHER context. The compound form below reads (a)
-    # first and falls through to (b) — non-None from either wins.
+    # ── 6. dbutils.widgets.get(...) → aidputils.widgets.get(...) [PYTHON] ─
+    # 2026-08: AIDP shipped a NATIVE aidputils.widgets API (validated live on
+    # cluster d899d6c4). aidputils.widgets.get(K) returns the widget value from a
+    # single API regardless of source — notebook default, job/task parameter,
+    # aidputils.notebook.run(...) param, or an upstream taskValue — and RAISES
+    # (IllegalArgumentException) on a genuinely-unset widget, exactly like
+    # Databricks' dbutils.widgets.get. That means the customer's own
+    # `try/except -> default` pattern works unchanged and the old `None` problem
+    # is gone WITHOUT the compound get_parameters()/getParameter read or any
+    # bridge. So we just rename to the native call.
     #
-    # AIDP's JVM getParameter REQUIRES two args — getParameter(name, default).
-    # A 1-arg getParameter("K") raises Py4JException("Method getParameter([String])
-    # does not exist") every time the fallback is reached (observed at job-run time
-    # 2026-07-23, LPP config_url cell). So we MUST pass the 2nd arg. We pass "" and
-    # then `or None`, so a genuinely-absent param collapses to None and downstream
-    # code still crashes visibly (KeyError/TypeError) — preserving the "no silent
-    # wrong default" intent (observed 2026-07-21: table_map[""] KeyError) WITHOUT
-    # the Py4J crash. `X or None` maps ""→None while keeping any real value.
+    # PYTHON-ONLY: this runs in _preprocess_cell_source (Python cells). %scala
+    # cells go through _preprocess_scala_cell_source, which keeps native
+    # oidlUtils — aidputils is NOT in the Scala kernel (validated 2026-08).
+    # Cross-task dbutils.jobs.taskValues.get/set is handled separately in
+    # _rewrite_dbutils_api_renames and stays on oidlUtils.parameters (untouched).
     #
-    # Rewrites (comment original, add compound below):
-    #   dbutils.widgets.get("K")   → (oidlUtils.notebook.get_parameters().get("K")
-    #                                 or (oidlUtils.parameters.getParameter("K", "") or None))
+    # Rewrites (comment original, add native call below):
+    #   dbutils.widgets.get("K")   → aidputils.widgets.get("K")
     _WIDGETS_GET_RE = _re.compile(r"dbutils\.widgets\.get\s*\(\s*([^)]+?)\s*\)")
     if _WIDGETS_GET_RE.search(modified):
         new_lines = []
@@ -6983,14 +7745,11 @@ def _preprocess_cell_source(source: str, dep_path_map: dict = None) -> str:
                 indent = len(line) - len(stripped)
                 pad = " " * indent
                 fixed_line = _WIDGETS_GET_RE.sub(
-                    lambda m: (
-                        f'(oidlUtils.notebook.get_parameters().get({m.group(1)}) '
-                        f'or (oidlUtils.parameters.getParameter({m.group(1)}, "") or None))'
-                    ),
+                    lambda m: f'aidputils.widgets.get({m.group(1)})',
                     line,
                 )
                 new_lines.append(
-                    f"{pad}# Oracle tool modification: dbutils.widgets.get → notebook.get_parameters().get() or parameters.getParameter() (AIDP: compound read; no hardcoded default)\n"
+                    f"{pad}# Oracle tool modification: dbutils.widgets.get → aidputils.widgets.get (AIDP native widgets API)\n"
                     f"{pad}# {stripped}\n"
                     f"{fixed_line}"
                 )
@@ -7623,6 +8382,17 @@ except Exception as e:
         # would throw at execution and fall to the reactive fix loop.
         child_source = _apply_field_learned_swaps(child_source)
 
+        # Inject Databricks-implicit imports that AIDP requires explicitly
+        # (udf/pandas_udf/broadcast, datetime, OrderedDict, Scala JSONObject, …).
+        # Parent cells get this via _add_missing_imports after Opus migration;
+        # child cells are execute-first, so without it a bare `udf(...)` used
+        # without `from pyspark.sql.functions import udf` fails at runtime and
+        # the reactive triage aborts the whole child inline as PARAMETER_MISSING.
+        # Deterministic + conservative (adds only a known import when its usage
+        # pattern is present and it is not already imported/defined); lang-aware
+        # (Scala rules for %scala cells). No perf/regression impact.
+        child_source = _add_missing_imports(child_source, _child_symbol_scope)
+
         # The child cell is already pass-1 migrated (code-only).
         # Execute it directly. If it fails, THEN call Opus to fix.
         current_code = child_source
@@ -7824,7 +8594,13 @@ except Exception as e:
                 # Original Fix 7f (auto-install once, fall through to Opus if
                 # install didn't help) preserved.
                 _mnf_match = re.search(r"No module named ['\"]?(\w+)['\"]?", output or "")
-                if _mnf_match and len(auto_installed_modules) < MAX_AUTO_INSTALLS:
+                if _mnf_match and _mnf_match.group(1) in _AWS_SDK_MODULES:
+                    # D (2026-08-05): AWS SDK — never auto-install (can't run on
+                    # OCI, no internet). Skip and fall through to the Opus fix
+                    # loop, which converts to OCI-native APIs. See _AWS_SDK_MODULES.
+                    log.log(f"    [child:{child_name}] [auto-install] '{_mnf_match.group(1)}' is an AWS SDK — "
+                            f"skipping install (cannot run on OCI); routing to Opus for OCI-native conversion.")
+                elif _mnf_match and len(auto_installed_modules) < MAX_AUTO_INSTALLS:
                     _missing_mod = _mnf_match.group(1)
                     if _missing_mod not in auto_installed_modules:
                         auto_installed_modules.add(_missing_mod)
@@ -7889,6 +8665,7 @@ except Exception as e:
                     current_code = _fix_path_replace_idempotency(current_code)
                     current_code = _detect_table_to_path_regression(child_source, current_code)
                     current_code = _detect_path_returning_to_identifier_regression(child_source, current_code)
+                    current_code = _reject_neutered_fix(child_source, exec_code, current_code, log.log, f"    [child:{child_name}] ")
                     # OCI namespace is authoritative from the source/mapping — Opus
                     # must not invent/"correct" it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
                     current_code = _apply_namespace_from_mapping(current_code)
@@ -8296,15 +9073,30 @@ async def process_notebook(
                 cells, parameters or {}, task_key
             )
             if missing_params:
+                # Downgraded 2026-08-05 from fail-fast ABORT to a WARNING.
+                # Fix 5b's premise — "missing widget → None at runtime → silent
+                # eval(None)/NameError cascade" — is obsolete under AIDP's native
+                # aidputils widgets: aidputils.widgets.get RAISES on an unset
+                # widget (like Databricks), so a missing value is no longer silent.
+                # We therefore DEFER to the notebook's OWN handling rather than
+                # pre-judging statically (try/except-scope detection was rejected
+                # as fragile):
+                #   • read wrapped in try/except (e.g. Navi's `_widget_supplied`)
+                #     or otherwise guarded → the notebook handles absence → runs;
+                #   • genuinely-required UNGUARDED read → raises at ITS cell → the
+                #     execute+verify+fix loop marks it DATA_UNAVAIL (never a
+                #     fabricated value, per the no-workaround rule) — a clean
+                #     per-cell failure exactly where Databricks would error.
+                # Still logged for the operator; NO early return (falls through to
+                # normal execution so the customer's exception handling runs).
                 log.log(
-                    f"PARAM_MISSING: task {task_key} reads widget(s) "
-                    f"{missing_params!r} but they are not in parameters, not "
-                    f"declared in-source with default, and have no call-site "
-                    f"default. Fail-fast — Opus cannot fix missing data."
+                    f"PARAM_MISSING (warning, not aborting): task {task_key} reads "
+                    f"widget(s) {missing_params!r} not in parameters / no in-source "
+                    f"default / no call-site default. aidputils.widgets.get raises "
+                    f"on unset like Databricks, so the notebook's own try/except "
+                    f"(or a clean per-cell DATA_UNAVAIL) handles it. Supply "
+                    f"--param key=value to override if a real value is required."
                 )
-                # Show operator which cells reference each missing widget,
-                # so they can either supply --param key=value or accept the
-                # task cannot migrate without an orchestrator.
                 for _pc in widget_report.get("per_cell", []):
                     if _pc.get("missing"):
                         log.log(
@@ -8320,16 +9112,6 @@ async def process_notebook(
                         f"  in-source declared defaults (already satisfied): "
                         f"{widget_report['declared_defaults']}"
                     )
-                return {
-                    "path": notebook_path,
-                    "task": task_key,
-                    "status": "PARTIAL_PARAM_MISSING",
-                    "missing_params": missing_params,
-                    "widget_report": widget_report,
-                    "cells_run": 0,
-                    "total_cells": total_cells,
-                    "tokens": 0,
-                }
 
         # ── Fix 7h (2026-07-25): pre-compute symbol scope for NameError fail-fast ──
         # Static scan of the notebook + its cached %run deps to answer, at
@@ -8479,6 +9261,30 @@ async def process_notebook(
             if parameters:
                 params_code = f"import os, json; os.environ['AIDP_PARAMS'] = {repr(json.dumps(parameters))}"
                 await session.execute(params_code, timeout=30)
+                # ── Seed the native aidputils widget store (PYTHON kernel only) ──
+                # Job-level parameters are read by the migrated PYTHON cells via
+                # aidputils.widgets.get(<name>) (the preferred dbutils.widgets.get
+                # mapping — both RAISE on a missing key, matching Databricks exactly).
+                # In a real AIDP workflow run the platform seeds that native store
+                # from the job parameters; our interactive migration session does NOT
+                # go through the workflow-run path, so the store is empty and
+                # aidputils.widgets.get would raise "Widget not found" for a param
+                # that actually exists — which previously forced Opus to downgrade the
+                # cell to oidlUtils.parameters.getParameter(key, default). That is a
+                # BEHAVIOUR CHANGE (getParameter returns the default instead of
+                # raising), so we avoid it by making the harness match production:
+                # register each PROVIDED param as an aidputils widget (text = upsert),
+                # so aidputils.widgets.get returns the value on the first try.
+                # Validation-time only — never written into the saved notebook.
+                # Scope notes: (1) PYTHON only — aidputils is not available in the
+                # %scala kernel; Scala cells read job params via oidlUtils.parameters
+                # backed by spark.conf ('spark.aidp.param.*'), handled separately.
+                # (2) Only PROVIDED keys are seeded, so a genuinely-missing param
+                # still raises (preserves the dbutils raise-on-missing contract).
+                # (3) Idempotent (text upsert) — safe to re-run after %run.
+                # Validated on-cluster 2026-08-07: exact byte-for-byte round-trip for
+                # a 1165-char nested-JSON param + unseeded key still raises.
+                await session.execute(_AIDPUTILS_WIDGET_SEED_CODE, timeout=30)
             notebook_dir = os.path.dirname(notebook_path)
             # Local in-tree modules: prepend their src roots to sys.path so
             # `import system_config` / `from modules.config import …` resolve
@@ -8629,6 +9435,14 @@ else:
         # after the loss point should not be trusted. We annotate the task
         # report at the end so the user can rerun the affected task manually.
         _task_start_state_loss_count = 0
+        # Fix C: set True if the --skip-cells-on-connection-died handler fired for a
+        # ConnectionDied this task. A long single-cell shuffle (the case that feature
+        # exists for) can make the recycle loop escalate reconnect→_do_fresh_session
+        # (kernel judged execution-hung), which ALSO bumps _state_loss_count even
+        # though skip-cells already handled the drop. Without this flag the
+        # kernel-lost branch below would override skip-cells into a wasted whole-task
+        # retry + false FAIL — a regression of the long-shuffle feature.
+        _connection_died_skipped = False
         try:
             from cluster_session import cluster as _cluster_singleton
             _task_start_state_loss_count = _cluster_singleton._state_loss_count
@@ -8667,6 +9481,7 @@ else:
                     if _stripped.startswith("#"):
                         continue
                     if (_stripped.startswith("oidlUtils.notebook.exit(") or
+                            _stripped.startswith("aidputils.notebook.exit(") or
                             _stripped.startswith("dbutils.notebook.exit(")):
                         if len(_ln) - len(_stripped) == 0:
                             _seen_unconditional_exit = True
@@ -8950,6 +9765,27 @@ else:
                     # normally returns 'ok' even for command failures).
                     if not has_error and result.get("status") not in (None, "ok"):
                         has_error = True
+                    # B2: silent-failure post-condition. AIDP returns status='ok'
+                    # even when %scala throws, and not every failure matches the
+                    # output-scan wrappers above. If this cell DECLARED a temp-view
+                    # registration but the object isn't present afterward, it failed
+                    # SILENTLY — flag it HERE so the error lands on this cell (retry/
+                    # Opus) instead of cascading to a downstream reader. Fail-open.
+                    if not has_error:
+                        _declared_reg = _declared_registrations(current_code)
+                        if _declared_reg:
+                            _missing_reg = await _verify_registered(session, _declared_reg)
+                            if _missing_reg:
+                                has_error = True
+                                out = (out or "") + (
+                                    f"\n[post-condition] declared temp view(s) not "
+                                    f"registered after execution: {sorted(_missing_reg)} "
+                                    f"— SILENT %scala failure (AIDP returned status='ok'). "
+                                    f"Re-running the cell.")
+                                log.log(
+                                    f"Cell {i}/{total_cells}: SILENT %scala FAILURE — "
+                                    f"declared {sorted(_missing_reg)} not registered; "
+                                    f"treating as error + retry")
                     if has_error:
                         # Log the FULL output so the real exception is visible (the
                         # AIDP wrapper truncates at "Failing command:" in a 200-char
@@ -9160,6 +9996,11 @@ if _p and 'dbutils' in dir():
     except Exception:
         pass
 """, timeout=15)
+                        # Re-seed the native aidputils widget store too — a child
+                        # notebook may reset kernel state; text() is an idempotent
+                        # upsert so this just refreshes the PYTHON widget values.
+                        # (Python-only; Scala params go via spark.conf/oidlUtils.)
+                        await session.execute(_AIDPUTILS_WIDGET_SEED_CODE, timeout=15)
 
                     # In the saved notebook, keep %run with the migrated path
                     migrated_code = f'%run {child_path}'
@@ -9270,6 +10111,8 @@ if _p and 'dbutils' in dir():
                     _candidate = _apply_dbfs_translations(_candidate)
                     _candidate = _rewrite_internal_paths(_candidate, MIGRATED_BASE, notebook_path, dep_path_map)
                     _candidate = _fix_path_replace_idempotency(_candidate)
+                    _candidate = _maybe_broadcast_crossjoin(_candidate, log.log, f"Cell {i}: ")
+                    _candidate = _maybe_config_fallback(_candidate, log.log, f"Cell {i}: ")
 
                     if not _has_databricks_markers(_candidate):
                         # No Databricks markers — try as-is on the cluster.
@@ -9297,6 +10140,8 @@ if _p and 'dbutils' in dir():
                         migrated_code = _apply_dbfs_translations(migrated_code)
                         migrated_code = _rewrite_internal_paths(migrated_code, MIGRATED_BASE, notebook_path, dep_path_map)
                         migrated_code = _fix_path_replace_idempotency(migrated_code)
+                        migrated_code = _maybe_broadcast_crossjoin(migrated_code, log.log, f"Cell {i}: ")
+                        migrated_code = _maybe_config_fallback(migrated_code, log.log, f"Cell {i}: ")
                         migrated_code = _detect_table_to_path_regression(source, migrated_code)
                         migrated_code = _detect_path_returning_to_identifier_regression(source, migrated_code)
                         migrated_code = _add_missing_imports(
@@ -9361,6 +10206,7 @@ if _p and 'dbutils' in dir():
                     if _stripped.startswith("#"):
                         continue
                     if (_stripped.startswith("oidlUtils.notebook.exit(") or
+                            _stripped.startswith("aidputils.notebook.exit(") or
                             _stripped.startswith("dbutils.notebook.exit(")):
                         if len(_ln) - len(_stripped) == 0:  # zero indentation = unconditional
                             _unconditional_exit = True
@@ -9896,9 +10742,13 @@ use explore_path or suggest_oci_path to check if the data exists elsewhere (diff
 Use run_on_cluster to test fixes before recommending them.
 
 AIDP CONTEXT:
+- aidputils is a NATIVE AIDP module (widgets, notebook, secrets), pre-loaded in every PYTHON kernel. Do NOT flag
+  aidputils.widgets.get()/text()/dropdown()/combobox()/multiselect()/getAll()/remove()/removeAll(),
+  aidputils.notebook.run()/exit()/get_parameters() as wrong — they are the correct AIDP-native equivalents of
+  dbutils.widgets.* and dbutils.notebook.* in Python cells. (aidputils is Python-only — it is NOT in the Scala kernel.)
 - oidlUtils is a NATIVE AIDP module, pre-loaded in every kernel. Do NOT flag oidlUtils.notebook.exit(),
-  oidlUtils.notebook.run(), or oidlUtils.parameters.* as wrong — these are the correct AIDP equivalents
-  of dbutils.notebook.exit(), dbutils.notebook.run(), and dbutils.jobs.taskValues.
+  oidlUtils.notebook.run(), or oidlUtils.parameters.* as wrong — these are the correct AIDP equivalents in %scala
+  cells and for cross-task taskValues (oidlUtils.parameters.getParameter/setTaskValue), which stay on oidlUtils.
 
 IMPORTANT - these are NOT issues (reply PASS):
 - Spark warnings like "spark.sql.shuffle.partitions should be int, but was auto"
@@ -10100,7 +10950,13 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 # Opus on the second sighting is the historical behavior and
                 # correctly handles the "package name changed" migration case.
                 _mnf_match = re.search(r"No module named ['\"]?(\w+)['\"]?", output or "")
-                if _mnf_match and len(_auto_installed_modules) < MAX_AUTO_INSTALLS:
+                if _mnf_match and _mnf_match.group(1) in _AWS_SDK_MODULES:
+                    # D (2026-08-05): AWS SDK — never auto-install (can't run on
+                    # OCI, no internet). Skip and fall through to the Opus fix
+                    # loop, which converts to OCI-native APIs. See _AWS_SDK_MODULES.
+                    log.log(f"  [auto-install] '{_mnf_match.group(1)}' is an AWS SDK — skipping install "
+                            f"(cannot run on OCI); routing to Opus for OCI-native conversion.")
+                elif _mnf_match and len(_auto_installed_modules) < MAX_AUTO_INSTALLS:
                     _missing_mod = _mnf_match.group(1)
                     if _missing_mod not in _auto_installed_modules:
                         _auto_installed_modules.add(_missing_mod)
@@ -10137,6 +10993,30 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         if line.strip():
                             log.log(f"  OUTPUT: {line[:200]}")
 
+                # ── Fix A: large-DBFS-single-file spark.read → oci:// (reactive) ──
+                # Same reactive shape as the pyspark-autoimport self-heal below: a
+                # FAILED cell that contains an un-wrapped spark.read gets its read
+                # path(s) wrapped with dbfs_oci._aidp_read_dbfs(...) + retried BEFORE
+                # Opus. The helper is a SAFE PASS-THROUGH — it redirects ONLY a large
+                # single DBFS file (>1 GiB) to the oci:// volume backing (splittable
+                # native connector, resolved per-instance via DESCRIBE VOLUME); small
+                # files, directories (parquet/hudi part-dirs), table reads, and
+                # non-DBFS paths are returned unchanged (normal /Volumes). So this is
+                # a no-op for everything except the one case the /Volumes FUSE mount
+                # cannot do (a >2 GB single file → non-splittable → 2 GB partition
+                # cap). Clean/passing cells are NEVER touched (AS-IS preserved). The
+                # marker check makes it fire at most once → falls through to Opus if
+                # the wrap did not resolve the failure. Deterministic (not Opus).
+                if ("spark.read" in current_code and dbfs_oci.HELPER_MARKER not in current_code
+                        and _cell_is_python(current_code)):
+                    _dbfs_wrapped = dbfs_oci.wrap_spark_reads(current_code)
+                    if _dbfs_wrapped != current_code:
+                        current_code = dbfs_oci.DBFS_READ_HELPER_SRC + "\n" + _dbfs_wrapped
+                        log.log(f"  [dbfs-read-oci] Cell {i}/{total_cells}: wrapped spark.read "
+                                f"with _aidp_read_dbfs (large DBFS single-file → oci:// backing; "
+                                f"pass-through otherwise) — retrying")
+                        continue
+
                 # ─── BEGIN: skip-cells-on-connection-died (opt-in) ────────────────
                 # Introduced 2026-07-20 for Navi long-cell tolerance.
                 #
@@ -10161,12 +11041,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 #   2. Remove SKIP_ON_CONNECTION_DIED constant near line ~186.
                 #   3. Remove --skip-cells-on-connection-died from
                 #      scripts/job_migrate_from_workflow.py (search matching markers).
-                _is_connection_died = (
-                    "ConnectionDied" in (output or "")
-                    or "WebSocket connection died" in issue_summary
-                    or "ConnectionDied" in issue_summary
-                )
+                _is_connection_died = _detect_connection_died(output, issue_summary, raw_outputs)
                 if SKIP_ON_CONNECTION_DIED and _is_connection_died:
+                    _connection_died_skipped = True  # Fix C: defer to skip-cells, don't whole-task-retry
                     log.log(f"Cell {i}/{total_cells}: CONNECTION_DIED_SKIP — WS died mid-execution; "
                             f"marking cell MIGRATED_NOT_VALIDATED, task switching to code-only mode")
                     cell_results.append({
@@ -10280,6 +11157,25 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 _ne_scope = _resolve_symbol_scope(notebook_path, cells)
                 _ne_verdict = _check_name_error_can_recover(output or "", _ne_scope)
                 if _ne_verdict is not None:
+                    # ── pyspark auto-import self-heal (reactive, deterministic) ──
+                    # Before halting, check whether the missing symbol is a real
+                    # pyspark.sql.functions/types export (Databricks-implicit
+                    # symbol used bare). If so, inject the specific import into
+                    # THIS cell and retry — the saved notebook keeps the import so
+                    # it runs standalone. Only touches an already-failing cell;
+                    # builtins are excluded; genuinely-missing symbols fall through
+                    # to the PARAMETER_MISSING halt below. Idempotent: once the
+                    # import is in current_code we don't re-inject (prevents a loop
+                    # if the import somehow doesn't resolve the symbol).
+                    _autoimp = await _resolve_pyspark_import(_ne_verdict["symbol"], session)
+                    if _autoimp and _autoimp.split("#")[0].strip() not in current_code:
+                        current_code = _autoimp + "\n" + current_code
+                        log.log(
+                            f"  [pyspark-autoimport] Cell {i}/{total_cells}: injected "
+                            f"'{_ne_verdict['symbol']}' ({_autoimp.split('#')[0].strip()}) "
+                            f"— retrying"
+                        )
+                        continue
                     log.log(
                         f"Cell {i}/{total_cells}: {_ne_verdict['kind']}: "
                         f"{_ne_verdict['diagnostic']} — skipping Opus retries. "
@@ -10375,10 +11271,12 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         eval_fix = locals().get('eval_fix_suggestion', '')
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
+                        _pre_neuter_code = current_code
                         current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
                         current_code = _fix_path_replace_idempotency(current_code)
                         current_code = _detect_table_to_path_regression(source, current_code)
                         current_code = _detect_path_returning_to_identifier_regression(source, current_code)
+                        current_code = _reject_neutered_fix(source, _pre_neuter_code, current_code, log.log, f"Cell {i}: ")
                         # OCI namespace authoritative from source/mapping — never let
                         # Opus change it (e.g. bm5q8tugc2bl -> bmhoofc0wv5e).
                         current_code = _apply_namespace_from_mapping(current_code)
@@ -10522,7 +11420,18 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
         # distinct from the existing PASS/PARTIAL/FAIL so downstream tooling
         # can tell "code-validated end-to-end" from "validated with date
         # substitution" from "validated up to a data-availability cliff."
-        if cells_ok == 0 and cells_data_substituted == 0:
+        # Fix C (recovery half): if the kernel was WIPED mid-task by a ConnectionDied
+        # (ClusterSession created a fresh session → _state_loss_count incremented →
+        # _state_loss_delta > 0), every cell run after the loss is untrustworthy — Opus
+        # may have "fixed" cells around missing globals. Signal the caller to re-run the
+        # WHOLE task ONCE on a clean kernel (natural-order state rebuild, NOT a fixup_cell
+        # replay); if it recurs the caller FAILs the migration so the submitter restarts.
+        # Highest precedence. Execution mode only (code-only deps never execute → delta 0).
+        # A same-kernel WS reconnect does NOT increment _state_loss_count, so the
+        # long-shuffle skip-cell path (delta == 0) is completely unaffected — no regression.
+        if _kernel_state_lost(run_all, _state_loss_delta, _connection_died_skipped):
+            overall = "CONNECTION_DIED_KERNEL_LOST"
+        elif cells_ok == 0 and cells_data_substituted == 0:
             overall = "FAIL"
         elif cells_failed > 0:
             overall = "PARTIAL"
@@ -10534,6 +11443,8 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
             overall = "PASS"
 
         # State-loss demotes PASS-family outcomes to PARTIAL — user must rerun.
+        # (Superseded by the CONNECTION_DIED_KERNEL_LOST branch above for run_all;
+        # retained as a safety net for any non-execution path where delta could be >0.)
         if _state_loss_warning and overall in ("PASS", "PASS_DATA_SUBSTITUTED"):
             overall = "PARTIAL_STATE_LOST"
 
@@ -10697,6 +11608,25 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 test_report += f"**Match:** {cr['output_match']}\n"
             if cr.get("monitor"):
                 test_report += f"\n**Monitor:** {cr['monitor']}\n"
+
+        # Fix C: a CONNECTION_DIED_KERNEL_LOST outcome is an ABORT the caller retries
+        # (whole task, clean kernel). Do NOT save-back / upload the untrusted post-wipe
+        # artifact or write the registry — otherwise a double-loss would leave an
+        # uploaded notebook + a registry status that diverge from the caller's FAIL
+        # (and a --skip-migrated resume could reuse it). The retry (or a clean rerun)
+        # produces the real artifact/registry. The caller (_run_task_with_kernel_retry)
+        # only reads "status" from this dict, then re-runs — so a minimal dict is safe.
+        # (_kernel_state_lost already requires run_all to ever set this status, so
+        # no redundant run_all re-check here.)
+        if overall == "CONNECTION_DIED_KERNEL_LOST":
+            log.log(f"DONE: {overall} (save-back + registry skipped — task will be retried)")
+            return {
+                "path": notebook_path, "task": task_key, "job": job_name,
+                "status": overall, "ok": cells_ok, "failed": cells_failed,
+                "skipped": cells_skipped, "fixed": cells_fixed,
+                "total_cells": total_cells, "code_cells": code_cells,
+                "tokens": total_tokens, "job_should_stop": job_should_stop,
+            }
 
         # Save and upload artifacts
         try:
@@ -11940,6 +12870,61 @@ def _resolve_symbol_scope(
     }
 
 
+async def _resolve_pyspark_import(symbol: str, session) -> Optional[str]:
+    """Reactive self-heal for a Databricks-implicit pyspark symbol.
+
+    Databricks notebooks routinely use bare `get_json_object(...)`, `col(...)`,
+    `explode(...)`, `FloatType()`, `StructType()`, … without importing them. On
+    AIDP those raise NameError, and the PARAMETER_MISSING gate would then treat
+    the symbol as an unresolvable upstream-dep symbol and SKIP the fix loop,
+    halting the task. When that happens, this checks — on the LIVE kernel, so it
+    always matches the cluster's pyspark version — whether `symbol` is a real
+    export of pyspark.sql.functions or pyspark.sql.types. If so, it returns the
+    specific import line to inject into (and persist in) the failing cell, so the
+    saved notebook runs standalone. Returns None otherwise (→ genuine
+    PARAMETER_MISSING halt, unchanged).
+
+    SAFETY: only ever consulted for a cell that ALREADY NameErrored, so it cannot
+    affect a passing cell. Python builtins are explicitly excluded (`hasattr(
+    builtins, sym)` → None), so sum/max/min/abs/round/filter are never injected
+    and no builtin shadowing can occur (they also never NameError, so this is
+    belt-and-suspenders). Only a single specific symbol is imported — never a
+    star-import — so nothing else in the cell's namespace changes.
+    """
+    if not symbol or not symbol.isidentifier():
+        return None
+    probe = (
+        "import json as _json, builtins as _bi\n"
+        f"_sym = {symbol!r}\n"
+        "_mod = None\n"
+        "if not hasattr(_bi, _sym):\n"
+        "    try:\n"
+        "        import pyspark.sql.functions as _F\n"
+        "        if hasattr(_F, _sym): _mod = 'pyspark.sql.functions'\n"
+        "    except Exception: pass\n"
+        "    if _mod is None:\n"
+        "        try:\n"
+        "            import pyspark.sql.types as _T\n"
+        "            if hasattr(_T, _sym): _mod = 'pyspark.sql.types'\n"
+        "        except Exception: pass\n"
+        "print('PYSPARK_IMPORT_MOD=' + _json.dumps(_mod))\n"
+    )
+    try:
+        result = await session.execute(probe, timeout=30)
+        raw = format_outputs(result.get("outputs", [])) or ""
+    except Exception:
+        return None
+    m = re.search(r'PYSPARK_IMPORT_MOD=("pyspark\.sql\.(?:functions|types)"|null)', raw)
+    if not m or m.group(1) == "null":
+        return None
+    mod = m.group(1).strip('"')
+    return (
+        f"from {mod} import {symbol}"
+        f"  # Oracle tool modification: Databricks-implicit pyspark symbol used "
+        f"bare; import added so the migrated notebook runs standalone on AIDP"
+    )
+
+
 def _check_name_error_can_recover(
     output: str,
     scope: Dict[str, Any],
@@ -12702,6 +13687,82 @@ def _collect_missing_run_deps(deps_list: list) -> list:
     return result
 
 
+def _kernel_state_lost(run_all: bool, state_loss_delta: int, connection_died_skipped: bool) -> bool:
+    """Fix C: decide whether a task's kernel was WIPED mid-run (→ whole-task retry).
+
+    True only when ALL hold:
+      - run_all (execution mode; code-only deps never execute → can't lose state),
+      - state_loss_delta > 0 (ClusterSession._do_fresh_session ran during THIS task —
+        the only path that increments _state_loss_count; a same-kernel WS reconnect
+        does not), AND
+      - the --skip-cells-on-connection-died handler did NOT fire this task. A long
+        single-cell shuffle can make the recycle loop escalate reconnect→fresh-session
+        (kernel judged execution-hung), bumping the counter even though skip-cells
+        already handled the drop as MIGRATED_NOT_VALIDATED. Deferring to skip-cells
+        there prevents regressing the long-shuffle feature into a wasted retry+FAIL.
+
+    Known bounded edge: the flag is task-wide, so if a task suffers BOTH a genuine
+    early wipe AND a later long-shuffle skip, the retry is suppressed for the early
+    wipe. Impact is bounded — the task still ends PARTIAL_DATA_UNAVAILABLE (user is
+    warned to rerun) — and the co-occurrence is contrived, so we accept it."""
+    return bool(run_all and state_loss_delta > 0 and not connection_died_skipped)
+
+
+async def _run_task_with_kernel_retry(run_once, task_key: str, nb_path: str) -> dict:
+    """Fix C (recovery half): run a task, retrying the WHOLE task ONCE if a
+    ConnectionDied wiped the kernel mid-run.
+
+    `run_once` is a zero-arg coroutine factory that performs one full
+    ``process_notebook`` execution and returns its result dict. When the kernel
+    state was destroyed mid-task, ``process_notebook`` returns
+    status ``CONNECTION_DIED_KERNEL_LOST`` (driven by ``ClusterSession
+    ._state_loss_count``). We then re-run the entire task ONCE from cell 0 on the
+    (now fresh) kernel — a natural-order rebuild, NOT a ``fixup_cell`` replay from an
+    arbitrary index. CAVEAT: this is a whole-task RE-RUN, so any non-idempotent
+    side effect in the already-passed cells (e.g. ``CREATE TABLE`` without ``IF NOT
+    EXISTS``, appends, counter/file writes) re-executes — the same exposure the
+    manual ``--start-task`` rerun path has always had. It avoids the fixup_cell
+    replay hazard, not general non-idempotency. If the retry ALSO loses the kernel,
+    we FAIL the migration so the submitter restarts the run.
+
+    A same-kernel WS reconnect never yields this status (the long-shuffle
+    skip-cell path returns MIGRATED_NOT_VALIDATED and delta==0), so that feature is
+    unaffected. Any non-kernel-lost status is returned unchanged on the first try."""
+    _hist_mark = len(_cell_history)
+    result = await run_once()
+    if (result or {}).get("status") != "CONNECTION_DIED_KERNEL_LOST":
+        return result
+    # Fix C: reset the per-kernel state trackers so the retry is a genuine clean
+    # rebuild on the fresh kernel.
+    #   (a) _cell_history — drop this task's failed-attempt entries (status='error'
+    #       post-wipe workaround code). The last 100 entries are prepended to every
+    #       Opus call, so leaving them would bias the retry toward re-emitting
+    #       workarounds the clean kernel no longer needs. Prior-task entries (valid
+    #       records) are kept.
+    #   (b) _inlined_nb_run_children — the kernel wipe destroyed EVERY inlined
+    #       notebook.run child's globals, but this job-scoped dedup set still marks
+    #       them "inlined", so the retry would `continue`-skip re-inlining them and
+    #       leave their globals undefined (NameError). Clear it wholesale: after a
+    #       fresh session nothing is inlined on the kernel, so the retry (and any
+    #       later task) must re-inline the children it references.
+    # Both are mutated (not rebound) shared objects; per-job clears live elsewhere.
+    _pruned = len(_cell_history) - _hist_mark if len(_cell_history) > _hist_mark else 0
+    del _cell_history[_hist_mark:]
+    _inlined_nb_run_children.clear()
+    tprint(f"  [{task_key}] CONNECTION_DIED_KERNEL_LOST — kernel state wiped mid-task; "
+           f"pruned {_pruned} failed-attempt history entrie(s) + reset notebook.run inline "
+           f"cache; retrying the WHOLE task ONCE on a clean kernel")
+    result = await run_once()
+    if (result or {}).get("status") == "CONNECTION_DIED_KERNEL_LOST":
+        tprint(f"  [{task_key}] kernel state lost AGAIN on the retry — failing migration "
+               f"(submitter should restart the run)")
+        return {"path": nb_path, "task": task_key, "status": "FAIL",
+                "error": "ConnectionDied wiped kernel state on both the original run and "
+                         "the one retry — kernel unrecoverable; restart the migration"}
+    tprint(f"  [{task_key}] whole-task retry recovered (status={(result or {}).get('status')})")
+    return result
+
+
 def _flatten_manifest_run_deps(deps_list: list) -> list:
     """Recursively flatten manifest run_deps into a list of paths (depth-first).
     Includes nested deps so the full dependency tree is migrated."""
@@ -13099,10 +14160,14 @@ else:
             # falling back to job-level. Absent = no-op (back-compat).
             _ac_dict = task.get("acceptance_contract") or job.get("acceptance_contract")
             try:
-                result = await process_notebook(
-                    nb_path, session, job_name, numbered_key, merged_params,
-                    run_all=True, session_pool=None, dep_path_map=dep_path_map,
-                    acceptance_contract_dict=_ac_dict,
+                # Fix C: whole-task retry-once-then-fail on mid-task kernel loss.
+                result = await _run_task_with_kernel_retry(
+                    lambda: process_notebook(
+                        nb_path, session, job_name, numbered_key, merged_params,
+                        run_all=True, session_pool=None, dep_path_map=dep_path_map,
+                        acceptance_contract_dict=_ac_dict,
+                    ),
+                    task_key, nb_path,
                 )
             except Exception as e:
                 tprint(f"  [{task_key}] ERROR: {e}")
@@ -13322,12 +14387,27 @@ async def main():
                         help="Comma-separated task names to run (substring match on task_key). "
                              "Only matching tasks are executed, all others are skipped. "
                              "Example: --only-tasks '02_BaseData_UPI,05_UPI_Feature'")
+    # ── skip-migrated: DEFAULT FLIPPED TO DISABLED (2026-08-05) ───────────────
+    # REVIEWER NOTE: the default is now --no-skip-migrated (skip OFF). Why the
+    # flip: --skip-migrated reuses previously-migrated notebooks to save time,
+    # but it is unsafe for jobs with nested %run util deps. A dep such as
+    # SaveTableUtils that gets child-inlined can be served from its execute-first
+    # (UN-converted) copy rather than its Opus-dep-migrated version — so
+    # Databricks-only APIs inside it (boto3/Glue, dbutils, etc.) are never
+    # converted and every downstream task that %runs it fails. Forcing fresh
+    # migration guarantees every dep, including nested %run children, is
+    # Opus-converted. --skip-migrated is still available as a resume
+    # optimization, but only when a prior run FULLY migrated every dep; to scope
+    # a resume, prefer --start-task / --only-tasks (which keep migration fresh).
+    # default=False set on BOTH actions so the shared dest resolves
+    # unambiguously to False regardless of argparse action-ordering.
     _skip_grp = parser.add_mutually_exclusive_group()
-    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=True,
-                           help="Skip notebooks already migrated (default: enabled). "
-                                "Works across jobs — if a notebook was migrated by any job, it is skipped.")
-    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated",
-                           help="Force re-migration of all notebooks, even if already migrated.")
+    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=False,
+                           help="Reuse notebooks already migrated (default: DISABLED). Only safe as a "
+                                "resume optimization when a prior run FULLY migrated every dep, including "
+                                "nested %%run children — otherwise use --start-task / --only-tasks instead.")
+    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated", default=False,
+                           help="Force re-migration of all notebooks, even if already migrated (DEFAULT).")
     parser.add_argument("--direct-execute", action="store_true",
                         help="Skip AI analysis/migration and execute notebook cells as-is. "
                              "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")

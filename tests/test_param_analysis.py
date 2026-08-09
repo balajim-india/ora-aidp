@@ -24,7 +24,12 @@ def _settings(tasks, parameters=None):
 
 # ── Q1: widget hoist ────────────────────────────────────────────────────────
 
-def test_read_but_undeclared_widget_hoisted_to_job_level():
+def test_read_but_undeclared_widget_not_hoisted():
+    # Q1 hoist REMOVED (2026-08-05): a read-but-undeclared widget is NOT hoisted
+    # to job level. Hoisting it created a job-level param value that OVERRIDES the
+    # widget default (job params beat widget defaults), silently changing behaviour
+    # (e.g. forcing SCORING_MODE='dl_only'). Undeclared reads now raise on AIDP
+    # like Databricks and the notebook handles them; job_level_params stays empty.
     s = _settings([
         {"task_key": "a", "notebook_task": {"notebook_path": "/a"}},
         {"task_key": "b", "notebook_task": {"notebook_path": "/b"},
@@ -33,7 +38,7 @@ def test_read_but_undeclared_widget_hoisted_to_job_level():
     nbs = {"a": _nb('x = dbutils.widgets.get("model_name")'),
            "b": _nb('y = dbutils.widgets.get("model_name")')}
     plan = analyze_task_params(s, nbs)
-    assert "model_name" in plan.job_level_params
+    assert "model_name" not in plan.job_level_params
 
 
 def test_declared_widget_not_hoisted():
@@ -46,9 +51,11 @@ def test_declared_widget_not_hoisted():
     assert "decision_path" not in plan.job_level_params
 
 
-def test_widgets_text_declaration_not_hoisted_and_default_carried():
-    # task A declares with a default; task B reads it undeclared → hoisted with
-    # A's default (so A isn't clobbered with an empty string).
+def test_widgets_text_declaration_not_hoisted():
+    # Q1 hoist REMOVED (2026-08-05): task A declares env via widgets.text("env","prod")
+    # (self-sufficient in A); task B reads env undeclared. Previously B's read hoisted
+    # env to job level with A's default — now nothing is hoisted (B's undeclared read
+    # raises on AIDP like Databricks). job_level_params stays empty for env.
     s = _settings([
         {"task_key": "a", "notebook_task": {"notebook_path": "/a"}},
         {"task_key": "b", "notebook_task": {"notebook_path": "/b"}},
@@ -56,7 +63,7 @@ def test_widgets_text_declaration_not_hoisted_and_default_carried():
     nbs = {"a": _nb('dbutils.widgets.text("env", "prod")\ne = dbutils.widgets.get("env")'),
            "b": _nb('e = dbutils.widgets.get("env")')}
     plan = analyze_task_params(s, nbs)
-    assert plan.job_level_params.get("env") == "prod"
+    assert "env" not in plan.job_level_params
 
 
 def test_existing_job_param_not_rehoisted():
@@ -178,7 +185,7 @@ def test_convert_dbx_job_applies_plan():
     payload = convert_dbx_job(job_data, "/Workspace/ai", "ai_tool", {},
                               aidp_default_cluster_key="ck", param_plan=plan)
     jp = {p["name"]: p["value"] for p in payload["parameters"]}
-    assert jp == {"model_name": "", "unique_identifier": ""}   # hoisted; decision_path not
+    assert jp == {}   # Q1 removed 2026-08-05: undeclared reads (model_name, unique_identifier) no longer hoisted
     tasks = {t["taskKey"]: t for t in payload["tasks"]}
     assert {"name": "fl_score_table", "value": ""} in tasks["FL_table_scoring"]["parameters"]
     assert {"name": "fl_score_table",
@@ -187,10 +194,12 @@ def test_convert_dbx_job_applies_plan():
     assert {"name": "decision_path", "value": ""} in tasks["serve_cache"]["parameters"]
 
 
-def test_hoisted_empty_task_param_stripped_from_task_level():
-    # serve_cache declares model_name (empty) in base_parameters; a downstream
-    # task reads it undeclared → hoisted to job level → serve_cache's empty
-    # duplicate is stripped (would otherwise shadow the job value).
+def test_undeclared_read_does_not_hoist_or_strip_task_param():
+    # Q1 hoist REMOVED (2026-08-05): serve_cache declares model_name (empty) in
+    # base_parameters; a downstream task reads it undeclared. Previously the read
+    # hoisted model_name to job level and serve_cache's empty duplicate was
+    # stripped. Now nothing is hoisted, so model_name stays OUT of job-level and
+    # serve_cache KEEPS its own base_parameters entry (nothing shadows it).
     s = _settings([
         {"task_key": "serve_cache",
          "notebook_task": {"notebook_path": "/sc", "base_parameters": {"model_name": ""}}},
@@ -202,9 +211,9 @@ def test_hoisted_empty_task_param_stripped_from_task_level():
     plan = analyze_task_params(s, nbs)
     payload = convert_dbx_job({"job_id": "1", "settings": s}, "/Workspace/ai", "ai_tool", {},
                               aidp_default_cluster_key="ck", param_plan=plan)
-    assert {"name": "model_name", "value": ""} in payload["parameters"]     # hoisted
+    assert all(p["name"] != "model_name" for p in payload["parameters"])    # NOT hoisted
     sc = [t for t in payload["tasks"] if t["taskKey"] == "serve_cache"][0]
-    assert all(p["name"] != "model_name" for p in sc["parameters"])         # stripped
+    assert {"name": "model_name", "value": ""} in sc["parameters"]          # kept (not stripped)
 
 
 def test_nonempty_task_override_kept_even_if_hoisted():

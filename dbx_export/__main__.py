@@ -430,7 +430,93 @@ def _parse_pip_install_line(args_text: str) -> List[str]:
     return specs
 
 
-def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str) -> Optional[str]:
+# ── pip spec conflict resolution ──────────────────────────────────────────
+# Databricks %pip is notebook-scoped, so two notebooks can pin different
+# versions of the same package. Aggregated into ONE AIDP cluster-library
+# requirements file they must be mutually consistent — two hard pins of the same
+# package (xgboost==1.7.6 + xgboost==2.0.3) make pip's resolver fail
+# ("ResolutionImpossible"). Policy (confirmed with operator, 2026-08-05): keep
+# the HIGHEST pinned version, drop the rest, and report every collapse so the
+# choice is never silent. Edit the source notebooks if a lower version is truly
+# required.
+_PIP_NAME_RE = re.compile(r'^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$')
+_PIP_EXACT_RE = re.compile(r'^==\s*([A-Za-z0-9][A-Za-z0-9._!+-]*)')
+
+
+def _pip_spec_name_version(spec: str):
+    """Return (canonical_name, exact_version) for a pip spec.
+
+    canonical_name is PEP 503-normalized (lowercase, runs of ._- -> -) for
+    GROUPING only — the original spec text is preserved in output. exact_version
+    is set only for '==' pins. Returns (None, None) for specs we won't touch
+    (flags, URLs, git+, 'pkg @ url', editable installs) so they pass through
+    verbatim."""
+    s = (spec or "").strip()
+    if (not s or s.startswith("-") or "://" in s
+            or s.startswith("git+") or " @ " in s):
+        return None, None
+    m = _PIP_NAME_RE.match(s)
+    if not m:
+        return None, None
+    name = re.sub(r"[._-]+", "-", m.group(1).lower())
+    em = _PIP_EXACT_RE.match(m.group(2).strip())
+    return name, (em.group(1) if em else None)
+
+
+def _pip_version_key(v: str):
+    """Sortable version key. Uses packaging.Version when available; falls back to
+    an (int, str)-per-part tuple so mixed numeric/alpha parts never TypeError."""
+    try:
+        from packaging.version import Version
+        return Version(v)
+    except Exception:
+        return tuple((int(p), "") if p.isdigit() else (0, p)
+                     for p in re.split(r"[._-]+", v))
+
+
+def _resolve_pip_spec_conflicts(specs):
+    """Collapse the spec set to one entry per package so a single cluster-level
+    requirements file installs cleanly.
+
+    Returns (resolved_sorted, conflicts, dedups):
+      resolved_sorted : list[str]  — one spec per package + untouched passthrough
+                                     (sorted → byte-identical across re-runs)
+      conflicts       : list[dict] — {name, versions:[...], chosen} for >=2 distinct == pins
+      dedups          : list[dict] — {name, specs:[...], chosen} for bare+pin / duplicate collapses
+    """
+    from collections import defaultdict
+    grouped = defaultdict(list)      # canonical name -> [original specs]
+    passthrough = []                 # specs with no parseable name (urls, flags…)
+    for spec in specs:
+        name, _ = _pip_spec_name_version(spec)
+        if name is None:
+            passthrough.append(spec)
+        else:
+            grouped[name].append(spec)
+
+    resolved, conflicts, dedups = [], [], []
+    for name, group in grouped.items():
+        uniq = sorted(set(group))
+        if len(uniq) == 1:
+            resolved.append(uniq[0])
+            continue
+        pinned = [(s, _pip_spec_name_version(s)[1]) for s in uniq]
+        pinned = [(s, v) for s, v in pinned if v]
+        chosen = (max(pinned, key=lambda sv: _pip_version_key(sv[1]))[0]
+                  if pinned else uniq[-1])
+        resolved.append(chosen)
+        distinct = sorted({v for _, v in pinned})
+        if len(distinct) >= 2:
+            conflicts.append({"name": name, "versions": distinct, "chosen": chosen})
+        else:
+            dedups.append({"name": name, "specs": uniq, "chosen": chosen})
+    conflicts.sort(key=lambda c: c["name"])
+    dedups.sort(key=lambda d: d["name"])
+    return sorted(resolved + passthrough), conflicts, dedups
+
+
+def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str,
+                               report=None) -> Optional[str]:
     """Scan notebooks for `%pip install` / `!pip install` and emit a
     synthetic requirements FileNode. Returns the synthetic URI if created,
     None if no pip installs were found.
@@ -482,13 +568,21 @@ def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str)
     # The `/dbx_export_generated/` prefix disambiguates from workspace refs.
     _safe_job = re.sub(r'[^A-Za-z0-9_.-]', '_', str(root_job_id))
     synthetic_uri = f"/dbx_export_generated/pip_deps_{_safe_job}.txt"
+    # Collapse to one spec per package so the aggregated cluster-library
+    # requirements file installs cleanly (see _resolve_pip_spec_conflicts).
+    resolved_specs, conflicts, dedups = _resolve_pip_spec_conflicts(seen_specs)
+
     # Sorted so re-runs produce byte-identical content (deterministic upload).
-    lines = [
+    header = [
         "# Auto-generated by dbx_export Fix 7c (2026-07-25).",
         f"# Aggregated %pip install specs from workflow {root_job_id}.",
         "# Regenerated on every export — edit the source notebooks, not this file.",
-        "",
-    ] + sorted(seen_specs)
+    ]
+    for c in conflicts:
+        header.append(
+            f"# CONFLICT: {c['name']} pinned to {', '.join(c['versions'])} across "
+            f"notebooks — kept highest ({c['chosen']}).")
+    lines = header + [""] + resolved_specs
     content = ("\n".join(lines) + "\n").encode("utf-8")
 
     graph.files[synthetic_uri] = FileNode(
@@ -499,11 +593,21 @@ def discover_notebook_pip_deps(graph: Graph, target_base: str, root_job_id: str)
         fetch_error=None,
     )
     tprint(f"[Fix 7c] extracted {len(seen_specs)} unique %pip install spec(s) "
-           f"across {len(referenced_by)} notebook cell reference(s)")
-    for _s in sorted(seen_specs)[:10]:
+           f"across {len(referenced_by)} notebook cell reference(s); resolved to "
+           f"{len(resolved_specs)} package line(s)")
+    for c in conflicts:
+        msg = (f"pip version conflict: {c['name']} pinned to "
+               f"{', '.join(c['versions'])} — kept highest ({c['chosen']}), dropped "
+               f"the rest. Edit source notebooks if a different version is required.")
+        tprint(f"  [Fix 7c][conflict][WARN] {msg}")
+        if report is not None:
+            report.errors.append(f"WARN pip-conflict: {msg}")
+    for d in dedups:
+        tprint(f"  [Fix 7c][dedup] {d['name']}: {', '.join(d['specs'])} -> {d['chosen']}")
+    for _s in resolved_specs[:10]:
         tprint(f"           - {_s}")
-    if len(seen_specs) > 10:
-        tprint(f"           ... and {len(seen_specs) - 10} more")
+    if len(resolved_specs) > 10:
+        tprint(f"           ... and {len(resolved_specs) - 10} more")
     return synthetic_uri
 
 
@@ -789,7 +893,16 @@ def phase2_upload_files(
             continue
 
         aidp_path = planned.get(uri) or _path_for_file(uri, node.kind, target_base)
-        if aidp.object_exists(aidp_path) and not overwrite:
+        # Auto-generated files (synthetic pip_deps, URI prefix /dbx_export_generated/)
+        # are regenerated from the current source on every run — their content changes
+        # (e.g. the pip conflict resolver dropping a pin). They must ALWAYS overwrite,
+        # never be shadowed by a stale copy from a prior run, independent of the
+        # --overwrite flag (which governs user-authored notebooks/jars we won't clobber).
+        # Without this, a broken earlier run's pip_deps kept its conflicting pins and
+        # got installed despite the resolver fixing them.
+        is_generated = uri.startswith("/dbx_export_generated/")
+        _exists = aidp.object_exists(aidp_path)
+        if _exists and not overwrite and not is_generated:
             tprint(f"  SKIP file (exists): {aidp_path}")
             uri_to_aidp[uri] = aidp_path
             report.files.append(FileResult(
@@ -798,6 +911,8 @@ def phase2_upload_files(
                 size_bytes=len(node.content) if node.content else 0,
             ))
             continue
+        if _exists and is_generated:
+            tprint(f"  [regenerated] overwriting stale generated file: {aidp_path}")
 
         # For init scripts: rewrite content using the planned URI→AIDP map.
         # The rewriter comments out lines that reference DBX runtime paths
@@ -1806,7 +1921,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # time instead of racing against %pip execution mid-migration. See the
     # docstring on `discover_notebook_pip_deps` for the failure mode this
     # prevents (Navi AutoFL brotli / matplotlib runtime-install churn).
-    discover_notebook_pip_deps(graph, target_base, str(args.job_id))
+    discover_notebook_pip_deps(graph, target_base, str(args.job_id), report=report)
 
     # ─── Pre-flight ────────────────────────────────────────────────
     plan_text = pre_flight(graph, target_base, args.prefix, str(args.job_id))

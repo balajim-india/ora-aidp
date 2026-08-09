@@ -145,11 +145,21 @@ async def main():
     # Execution control
     parser.add_argument("--validate-only", action="store_true",
                         help="Only validate notebooks exist and print task graph")
+    # ── skip-migrated: DEFAULT FLIPPED TO DISABLED (2026-08-05) ───────────────
+    # REVIEWER NOTE: default is now --no-skip-migrated (skip OFF). Reusing
+    # already-migrated notebooks is unsafe for jobs with nested %run util deps:
+    # a child-inlined dep (e.g. SaveTableUtils) can be served from its
+    # execute-first UN-converted copy instead of its Opus-dep-migrated version,
+    # leaving Databricks-only APIs (boto3/Glue, dbutils) unconverted and failing
+    # every downstream task that %runs it. Fresh migration guarantees every dep
+    # (incl. nested %run children) is Opus-converted. --skip-migrated stays
+    # available for confident resumes; prefer --start-task to scope instead.
+    # default=False on BOTH actions so the shared dest is unambiguous.
     _skip_grp = parser.add_mutually_exclusive_group()
-    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=True,
-                           help="Skip already-migrated notebooks (default: enabled).")
-    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated",
-                           help="Force re-migration of all notebooks.")
+    _skip_grp.add_argument("--skip-migrated", action="store_true", dest="skip_migrated", default=False,
+                           help="Reuse already-migrated notebooks (default: DISABLED — resume optimization only).")
+    _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated", default=False,
+                           help="Force re-migration of all notebooks (DEFAULT).")
     parser.add_argument("--start-task", default="",
                         help="Resume from this task_key (substring match)")
     parser.add_argument("--direct-execute", action="store_true",

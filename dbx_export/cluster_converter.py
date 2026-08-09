@@ -118,6 +118,50 @@ def aggressive_autoscale_disabled() -> bool:
     """True if the operator opted out of aggressive-autoscale defaults via env."""
     return bool(os.environ.get(AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV))
 
+
+# Cluster-level environment variables forced onto every NEWLY created AIDP
+# cluster's sparkEnvVariables.
+#   MLFLOW_TRACKING_URI — set at the cluster level so MLflow resolves the OCI
+#   tracking server even if a migrated notebook forgets mlflow.set_tracking_uri()
+#   (the in-code prompt injection remains as a second, independent guard).
+# Resolution order per var (see recommended_env_vars): the operator's environment
+# wins; if unset, MLFLOW_TRACKING_URI falls back to the shared default in
+# scripts/constants.py so EVERY new cluster gets it with no per-operator setup —
+# operators can't be relied on to export it, and the original env-only design
+# silently skipped it whenever they forgot. A var with neither an env value nor a
+# constants.py default is simply not injected (no regression).
+_RECOMMENDED_ENV_VAR_SOURCES = ("MLFLOW_TRACKING_URI",)
+
+
+def recommended_env_vars() -> Dict[str, str]:
+    """Env vars to force onto a new cluster's sparkEnvVariables.
+
+    Operator environment wins. For MLFLOW_TRACKING_URI, if the operator did not
+    export it we fall back to the shared default in scripts/constants.py so every
+    new cluster gets it without per-operator setup. Guarded import — dbx_export
+    must NOT hard-depend on scripts/ (the heavy migration runtime), so we add
+    scripts/ to sys.path only here and fail open to the original env-only no-op if
+    the constant is unavailable (zero regression when constants.py is absent)."""
+    out: Dict[str, str] = {}
+    for _name in _RECOMMENDED_ENV_VAR_SOURCES:
+        _val = os.environ.get(_name)
+        if _val:
+            out[_name] = _val
+    if "MLFLOW_TRACKING_URI" not in out:
+        try:
+            import sys as _sys
+            _scripts = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+            if _scripts not in _sys.path:
+                _sys.path.insert(0, _scripts)
+            from constants import MLFLOW_TRACKING_URI as _mlflow
+            if _mlflow:
+                out["MLFLOW_TRACKING_URI"] = _mlflow
+        except Exception:
+            pass  # constants.py unavailable → behave exactly as the old env-only path
+    return out
+
+
 # DBX runtime paths that don't exist on AIDP. Init script lines that reference
 # these get commented out — the JAR/file install becomes the AIDP libraries
 # API's job; /dbfs/* operations have no AIDP equivalent and must be reviewed
@@ -984,6 +1028,21 @@ def convert_dbx_cluster(
         ))
         spark_conf[_k] = _rec_v
     # ─── END: recommended-spark-config merge + auto-heal ──────────────────
+
+    # ─── Recommended cluster env vars (e.g. MLFLOW_TRACKING_URI) ───────────
+    # Force operator-provided env vars onto the new cluster's sparkEnvVariables,
+    # OVERRIDING any inherited DBX value (e.g. point MLflow at the OCI tracking
+    # server). No-op when none are set in the environment (no regression). This
+    # is a second, independent guard alongside the in-code mlflow.set_tracking_uri().
+    # The VALUE is intentionally not logged (it may carry a credential).
+    for _ek, _ev in recommended_env_vars().items():
+        _prev = spark_env.get(_ek)
+        if _prev != _ev:
+            shape_log_lines.append(
+                f"  [cluster-env] {_ek} set from operator environment"
+                + (" (overriding DBX value)" if _prev is not None else ""))
+        spark_env[_ek] = _ev
+    # ─── END: recommended cluster env vars ─────────────────────────────────
 
     # Worker counts vs AIDP's live-verified bound (maxWorkerCount <= 2000,
     # per the API's own 400 message). Same test as per-node OCPU/memory —

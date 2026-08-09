@@ -143,7 +143,8 @@ def test_7r_composable_with_notebook_exit():
     src = "from aidp_dbutils import _DBUtils\ndbutils = _DBUtils(oidlUtils)\ndbutils.notebook.exit('x')\n"
     out = M._rewrite_dbutils_api_renames(src)
     assert "from aidp_compat import dbutils" in out
-    assert "oidlUtils.notebook.exit('x')" in out
+    # notebook.exit → aidputils.notebook.exit (native; exists live-verified 0ab4ef44)
+    assert "aidputils.notebook.exit('x')" in out
 
 
 def test_7r_defect1_trailing_comment_on_import():
