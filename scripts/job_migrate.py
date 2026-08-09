@@ -9435,6 +9435,14 @@ else:
         # after the loss point should not be trusted. We annotate the task
         # report at the end so the user can rerun the affected task manually.
         _task_start_state_loss_count = 0
+        # Fix C: set True if the --skip-cells-on-connection-died handler fired for a
+        # ConnectionDied this task. A long single-cell shuffle (the case that feature
+        # exists for) can make the recycle loop escalate reconnect→_do_fresh_session
+        # (kernel judged execution-hung), which ALSO bumps _state_loss_count even
+        # though skip-cells already handled the drop. Without this flag the
+        # kernel-lost branch below would override skip-cells into a wasted whole-task
+        # retry + false FAIL — a regression of the long-shuffle feature.
+        _connection_died_skipped = False
         try:
             from cluster_session import cluster as _cluster_singleton
             _task_start_state_loss_count = _cluster_singleton._state_loss_count
@@ -11035,6 +11043,7 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 #      scripts/job_migrate_from_workflow.py (search matching markers).
                 _is_connection_died = _detect_connection_died(output, issue_summary, raw_outputs)
                 if SKIP_ON_CONNECTION_DIED and _is_connection_died:
+                    _connection_died_skipped = True  # Fix C: defer to skip-cells, don't whole-task-retry
                     log.log(f"Cell {i}/{total_cells}: CONNECTION_DIED_SKIP — WS died mid-execution; "
                             f"marking cell MIGRATED_NOT_VALIDATED, task switching to code-only mode")
                     cell_results.append({
@@ -11411,7 +11420,18 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
         # distinct from the existing PASS/PARTIAL/FAIL so downstream tooling
         # can tell "code-validated end-to-end" from "validated with date
         # substitution" from "validated up to a data-availability cliff."
-        if cells_ok == 0 and cells_data_substituted == 0:
+        # Fix C (recovery half): if the kernel was WIPED mid-task by a ConnectionDied
+        # (ClusterSession created a fresh session → _state_loss_count incremented →
+        # _state_loss_delta > 0), every cell run after the loss is untrustworthy — Opus
+        # may have "fixed" cells around missing globals. Signal the caller to re-run the
+        # WHOLE task ONCE on a clean kernel (natural-order state rebuild, NOT a fixup_cell
+        # replay); if it recurs the caller FAILs the migration so the submitter restarts.
+        # Highest precedence. Execution mode only (code-only deps never execute → delta 0).
+        # A same-kernel WS reconnect does NOT increment _state_loss_count, so the
+        # long-shuffle skip-cell path (delta == 0) is completely unaffected — no regression.
+        if _kernel_state_lost(run_all, _state_loss_delta, _connection_died_skipped):
+            overall = "CONNECTION_DIED_KERNEL_LOST"
+        elif cells_ok == 0 and cells_data_substituted == 0:
             overall = "FAIL"
         elif cells_failed > 0:
             overall = "PARTIAL"
@@ -11423,6 +11443,8 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
             overall = "PASS"
 
         # State-loss demotes PASS-family outcomes to PARTIAL — user must rerun.
+        # (Superseded by the CONNECTION_DIED_KERNEL_LOST branch above for run_all;
+        # retained as a safety net for any non-execution path where delta could be >0.)
         if _state_loss_warning and overall in ("PASS", "PASS_DATA_SUBSTITUTED"):
             overall = "PARTIAL_STATE_LOST"
 
@@ -11586,6 +11608,25 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 test_report += f"**Match:** {cr['output_match']}\n"
             if cr.get("monitor"):
                 test_report += f"\n**Monitor:** {cr['monitor']}\n"
+
+        # Fix C: a CONNECTION_DIED_KERNEL_LOST outcome is an ABORT the caller retries
+        # (whole task, clean kernel). Do NOT save-back / upload the untrusted post-wipe
+        # artifact or write the registry — otherwise a double-loss would leave an
+        # uploaded notebook + a registry status that diverge from the caller's FAIL
+        # (and a --skip-migrated resume could reuse it). The retry (or a clean rerun)
+        # produces the real artifact/registry. The caller (_run_task_with_kernel_retry)
+        # only reads "status" from this dict, then re-runs — so a minimal dict is safe.
+        # (_kernel_state_lost already requires run_all to ever set this status, so
+        # no redundant run_all re-check here.)
+        if overall == "CONNECTION_DIED_KERNEL_LOST":
+            log.log(f"DONE: {overall} (save-back + registry skipped — task will be retried)")
+            return {
+                "path": notebook_path, "task": task_key, "job": job_name,
+                "status": overall, "ok": cells_ok, "failed": cells_failed,
+                "skipped": cells_skipped, "fixed": cells_fixed,
+                "total_cells": total_cells, "code_cells": code_cells,
+                "tokens": total_tokens, "job_should_stop": job_should_stop,
+            }
 
         # Save and upload artifacts
         try:
@@ -13646,6 +13687,82 @@ def _collect_missing_run_deps(deps_list: list) -> list:
     return result
 
 
+def _kernel_state_lost(run_all: bool, state_loss_delta: int, connection_died_skipped: bool) -> bool:
+    """Fix C: decide whether a task's kernel was WIPED mid-run (→ whole-task retry).
+
+    True only when ALL hold:
+      - run_all (execution mode; code-only deps never execute → can't lose state),
+      - state_loss_delta > 0 (ClusterSession._do_fresh_session ran during THIS task —
+        the only path that increments _state_loss_count; a same-kernel WS reconnect
+        does not), AND
+      - the --skip-cells-on-connection-died handler did NOT fire this task. A long
+        single-cell shuffle can make the recycle loop escalate reconnect→fresh-session
+        (kernel judged execution-hung), bumping the counter even though skip-cells
+        already handled the drop as MIGRATED_NOT_VALIDATED. Deferring to skip-cells
+        there prevents regressing the long-shuffle feature into a wasted retry+FAIL.
+
+    Known bounded edge: the flag is task-wide, so if a task suffers BOTH a genuine
+    early wipe AND a later long-shuffle skip, the retry is suppressed for the early
+    wipe. Impact is bounded — the task still ends PARTIAL_DATA_UNAVAILABLE (user is
+    warned to rerun) — and the co-occurrence is contrived, so we accept it."""
+    return bool(run_all and state_loss_delta > 0 and not connection_died_skipped)
+
+
+async def _run_task_with_kernel_retry(run_once, task_key: str, nb_path: str) -> dict:
+    """Fix C (recovery half): run a task, retrying the WHOLE task ONCE if a
+    ConnectionDied wiped the kernel mid-run.
+
+    `run_once` is a zero-arg coroutine factory that performs one full
+    ``process_notebook`` execution and returns its result dict. When the kernel
+    state was destroyed mid-task, ``process_notebook`` returns
+    status ``CONNECTION_DIED_KERNEL_LOST`` (driven by ``ClusterSession
+    ._state_loss_count``). We then re-run the entire task ONCE from cell 0 on the
+    (now fresh) kernel — a natural-order rebuild, NOT a ``fixup_cell`` replay from an
+    arbitrary index. CAVEAT: this is a whole-task RE-RUN, so any non-idempotent
+    side effect in the already-passed cells (e.g. ``CREATE TABLE`` without ``IF NOT
+    EXISTS``, appends, counter/file writes) re-executes — the same exposure the
+    manual ``--start-task`` rerun path has always had. It avoids the fixup_cell
+    replay hazard, not general non-idempotency. If the retry ALSO loses the kernel,
+    we FAIL the migration so the submitter restarts the run.
+
+    A same-kernel WS reconnect never yields this status (the long-shuffle
+    skip-cell path returns MIGRATED_NOT_VALIDATED and delta==0), so that feature is
+    unaffected. Any non-kernel-lost status is returned unchanged on the first try."""
+    _hist_mark = len(_cell_history)
+    result = await run_once()
+    if (result or {}).get("status") != "CONNECTION_DIED_KERNEL_LOST":
+        return result
+    # Fix C: reset the per-kernel state trackers so the retry is a genuine clean
+    # rebuild on the fresh kernel.
+    #   (a) _cell_history — drop this task's failed-attempt entries (status='error'
+    #       post-wipe workaround code). The last 100 entries are prepended to every
+    #       Opus call, so leaving them would bias the retry toward re-emitting
+    #       workarounds the clean kernel no longer needs. Prior-task entries (valid
+    #       records) are kept.
+    #   (b) _inlined_nb_run_children — the kernel wipe destroyed EVERY inlined
+    #       notebook.run child's globals, but this job-scoped dedup set still marks
+    #       them "inlined", so the retry would `continue`-skip re-inlining them and
+    #       leave their globals undefined (NameError). Clear it wholesale: after a
+    #       fresh session nothing is inlined on the kernel, so the retry (and any
+    #       later task) must re-inline the children it references.
+    # Both are mutated (not rebound) shared objects; per-job clears live elsewhere.
+    _pruned = len(_cell_history) - _hist_mark if len(_cell_history) > _hist_mark else 0
+    del _cell_history[_hist_mark:]
+    _inlined_nb_run_children.clear()
+    tprint(f"  [{task_key}] CONNECTION_DIED_KERNEL_LOST — kernel state wiped mid-task; "
+           f"pruned {_pruned} failed-attempt history entrie(s) + reset notebook.run inline "
+           f"cache; retrying the WHOLE task ONCE on a clean kernel")
+    result = await run_once()
+    if (result or {}).get("status") == "CONNECTION_DIED_KERNEL_LOST":
+        tprint(f"  [{task_key}] kernel state lost AGAIN on the retry — failing migration "
+               f"(submitter should restart the run)")
+        return {"path": nb_path, "task": task_key, "status": "FAIL",
+                "error": "ConnectionDied wiped kernel state on both the original run and "
+                         "the one retry — kernel unrecoverable; restart the migration"}
+    tprint(f"  [{task_key}] whole-task retry recovered (status={(result or {}).get('status')})")
+    return result
+
+
 def _flatten_manifest_run_deps(deps_list: list) -> list:
     """Recursively flatten manifest run_deps into a list of paths (depth-first).
     Includes nested deps so the full dependency tree is migrated."""
@@ -14043,10 +14160,14 @@ else:
             # falling back to job-level. Absent = no-op (back-compat).
             _ac_dict = task.get("acceptance_contract") or job.get("acceptance_contract")
             try:
-                result = await process_notebook(
-                    nb_path, session, job_name, numbered_key, merged_params,
-                    run_all=True, session_pool=None, dep_path_map=dep_path_map,
-                    acceptance_contract_dict=_ac_dict,
+                # Fix C: whole-task retry-once-then-fail on mid-task kernel loss.
+                result = await _run_task_with_kernel_retry(
+                    lambda: process_notebook(
+                        nb_path, session, job_name, numbered_key, merged_params,
+                        run_all=True, session_pool=None, dep_path_map=dep_path_map,
+                        acceptance_contract_dict=_ac_dict,
+                    ),
+                    task_key, nb_path,
                 )
             except Exception as e:
                 tprint(f"  [{task_key}] ERROR: {e}")
