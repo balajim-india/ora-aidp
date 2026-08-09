@@ -44,6 +44,7 @@ import requests as http_requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aidp_executor import AIDPSession, format_outputs, get_oci_signer
+import dbfs_oci  # deterministic large-DBFS-single-file spark.read -> oci:// redirect (Fix A)
 from context_tools import (
     load_catalog_snapshot, get_dependent_notebook_context,
     build_cell_context, extract_notebook_dependencies,
@@ -1832,6 +1833,31 @@ _EMPTY_DATA_OUTPUT_PATTERNS = (
 _INDEXED_ACCESS_RE = re.compile(
     r"\.(?:collect\(\)\s*\[\s*\d+\s*\]|first\(\)|head\(\s*\d*\s*\))"
 )
+
+
+def _detect_connection_died(output: str, issue_summary: str, raw_outputs=None) -> bool:
+    """True if a cell failure is a WebSocket ConnectionDied (server closed the WS
+    mid-execution). Fix C (core).
+
+    AIDP surfaces a WS drop EITHER as text in the rendered output/issue_summary OR
+    as a STRUCTURED error field ({'type':'error','ename':'ConnectionDied',
+    'evalue':'WebSocket connection died during execution'}) whose rendered
+    output/issue_summary comes back EMPTY. The original string-grep saw only the
+    text form, so a structured-only drop slipped past, the skip-handler never
+    fired, and Opus/fixup_cell ground for ~27 min rebuilding wiped kernel state
+    (top5_v5_inference rule_engine cell 46). Check both forms."""
+    if ("ConnectionDied" in (output or "")
+            or "WebSocket connection died" in (issue_summary or "")
+            or "ConnectionDied" in (issue_summary or "")):
+        return True
+    for _o in (raw_outputs or []):
+        if isinstance(_o, dict) and (
+            _o.get("ename") == "ConnectionDied"
+            or "ConnectionDied" in str(_o.get("evalue", ""))
+            or "WebSocket connection died" in str(_o.get("evalue", ""))
+        ):
+            return True
+    return False
 
 
 def _is_empty_data_failure(output: str, exec_code: str) -> bool:
@@ -6881,6 +6907,72 @@ def _note_temp_views(source: str) -> None:
         _KNOWN_TEMP_VIEWS.add(m.group(1))
 
 
+# ── Silent %scala/%sql failure detection via declared-side-effect post-condition ──
+# AIDP returns status='ok' even when a %scala/%sql cell THROWS, and the failure
+# text does not always match the "Command ID <uuid> failed with" / "Failing
+# command:" wrappers the output-scan detector greps for. A cell that DECLARES a
+# temp-view registration but whose object is absent afterward therefore looks OK
+# to the scan, and the real error surfaces MISLEADINGLY on a downstream reader
+# (observed: reverse_geocoding cell 26 %scala silently failed at a transient read
+# → cell 27 raised TABLE_OR_VIEW_NOT_FOUND gl_data_1, sending the fix loop after
+# the wrong cell). Verifying the declared side effect actually happened lands the
+# error on the RIGHT cell so the existing retry loop re-runs it (which clears a
+# transient). Reuses the _TEMP_VIEW_* regexes above.
+def _declared_registrations(source: str) -> set:
+    """Names a cell claims to register as a session/global temp view.
+
+    Scans ACTIVE code only: full-line `#` / `//` / `--` comments are dropped
+    first so a commented-out registration (e.g. `// old.createOrReplaceTempView
+    ("legacy")`) is NOT treated as a declared side effect — otherwise the B2
+    post-condition would flag a cell that ran perfectly (the view was never meant
+    to register) and hand working Scala/SQL to Opus. Residual (accepted, rare):
+    a registration guarded by an if-branch not taken at validation time, or one
+    embedded mid-line after code, is still counted — the fail-open catalog probe
+    plus the bounded retry keep that from corrupting a genuinely-passing cell."""
+    if not source:
+        return set()
+    active = "\n".join(
+        ln for ln in source.splitlines()
+        if not ln.lstrip().startswith(("#", "//", "--"))
+    )
+    names = set()
+    for m in _TEMP_VIEW_METHOD_RE.finditer(active):
+        names.add(m.group(1).split(".")[-1])
+    for m in _TEMP_VIEW_SQL_RE.finditer(active):
+        names.add(m.group(1))
+    return names
+
+
+async def _verify_registered(session, names) -> set:
+    """Return the subset of `names` NOT visible in the catalog after execution
+    (checked as session temp view OR global temp view). Catches a SILENT
+    %scala/%sql failure whose declared registration never happened.
+
+    FAIL-OPEN: only a definitive `False` from the probe flags a name as missing.
+    If the probe errors or its marker is absent (AIDP can drop stream output),
+    the name is NOT flagged — we never invent a failure. The probe runs as
+    Python (stdout reliably captured) so a %scala cell's registration is checked
+    from the shared session catalog (temp views are cross-language visible)."""
+    names = [n for n in names if n and re.match(r'^\w+$', n)]
+    if not names:
+        return set()
+    probe = "\n".join(
+        f'print("TVCHK::{n}::" + str(bool(spark.catalog.tableExists({n!r})) '
+        f'or bool(spark.catalog.tableExists("global_temp." + {n!r}))))'
+        for n in names)
+    try:
+        res = await session.execute(probe, timeout=60)
+        txt = format_outputs(res.get("outputs", [])) or ""
+    except Exception:
+        return set()  # fail-open
+    missing = set()
+    for n in names:
+        m = re.search(rf"TVCHK::{re.escape(n)}::(True|False)", txt)
+        if m and m.group(1) == "False":
+            missing.add(n)
+    return missing
+
+
 def _to_three_part(ident: str) -> tuple:
     """Return (normalized_ident, changed). Preserves backticks if present.
     Backtick-quoted idents may contain hyphens / dollar signs (Spark allows
@@ -9665,6 +9757,27 @@ else:
                     # normally returns 'ok' even for command failures).
                     if not has_error and result.get("status") not in (None, "ok"):
                         has_error = True
+                    # B2: silent-failure post-condition. AIDP returns status='ok'
+                    # even when %scala throws, and not every failure matches the
+                    # output-scan wrappers above. If this cell DECLARED a temp-view
+                    # registration but the object isn't present afterward, it failed
+                    # SILENTLY — flag it HERE so the error lands on this cell (retry/
+                    # Opus) instead of cascading to a downstream reader. Fail-open.
+                    if not has_error:
+                        _declared_reg = _declared_registrations(current_code)
+                        if _declared_reg:
+                            _missing_reg = await _verify_registered(session, _declared_reg)
+                            if _missing_reg:
+                                has_error = True
+                                out = (out or "") + (
+                                    f"\n[post-condition] declared temp view(s) not "
+                                    f"registered after execution: {sorted(_missing_reg)} "
+                                    f"— SILENT %scala failure (AIDP returned status='ok'). "
+                                    f"Re-running the cell.")
+                                log.log(
+                                    f"Cell {i}/{total_cells}: SILENT %scala FAILURE — "
+                                    f"declared {sorted(_missing_reg)} not registered; "
+                                    f"treating as error + retry")
                     if has_error:
                         # Log the FULL output so the real exception is visible (the
                         # AIDP wrapper truncates at "Failing command:" in a 200-char
@@ -10872,6 +10985,30 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         if line.strip():
                             log.log(f"  OUTPUT: {line[:200]}")
 
+                # ── Fix A: large-DBFS-single-file spark.read → oci:// (reactive) ──
+                # Same reactive shape as the pyspark-autoimport self-heal below: a
+                # FAILED cell that contains an un-wrapped spark.read gets its read
+                # path(s) wrapped with dbfs_oci._aidp_read_dbfs(...) + retried BEFORE
+                # Opus. The helper is a SAFE PASS-THROUGH — it redirects ONLY a large
+                # single DBFS file (>1 GiB) to the oci:// volume backing (splittable
+                # native connector, resolved per-instance via DESCRIBE VOLUME); small
+                # files, directories (parquet/hudi part-dirs), table reads, and
+                # non-DBFS paths are returned unchanged (normal /Volumes). So this is
+                # a no-op for everything except the one case the /Volumes FUSE mount
+                # cannot do (a >2 GB single file → non-splittable → 2 GB partition
+                # cap). Clean/passing cells are NEVER touched (AS-IS preserved). The
+                # marker check makes it fire at most once → falls through to Opus if
+                # the wrap did not resolve the failure. Deterministic (not Opus).
+                if ("spark.read" in current_code and dbfs_oci.HELPER_MARKER not in current_code
+                        and _cell_is_python(current_code)):
+                    _dbfs_wrapped = dbfs_oci.wrap_spark_reads(current_code)
+                    if _dbfs_wrapped != current_code:
+                        current_code = dbfs_oci.DBFS_READ_HELPER_SRC + "\n" + _dbfs_wrapped
+                        log.log(f"  [dbfs-read-oci] Cell {i}/{total_cells}: wrapped spark.read "
+                                f"with _aidp_read_dbfs (large DBFS single-file → oci:// backing; "
+                                f"pass-through otherwise) — retrying")
+                        continue
+
                 # ─── BEGIN: skip-cells-on-connection-died (opt-in) ────────────────
                 # Introduced 2026-07-20 for Navi long-cell tolerance.
                 #
@@ -10896,11 +11033,7 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 #   2. Remove SKIP_ON_CONNECTION_DIED constant near line ~186.
                 #   3. Remove --skip-cells-on-connection-died from
                 #      scripts/job_migrate_from_workflow.py (search matching markers).
-                _is_connection_died = (
-                    "ConnectionDied" in (output or "")
-                    or "WebSocket connection died" in issue_summary
-                    or "ConnectionDied" in issue_summary
-                )
+                _is_connection_died = _detect_connection_died(output, issue_summary, raw_outputs)
                 if SKIP_ON_CONNECTION_DIED and _is_connection_died:
                     log.log(f"Cell {i}/{total_cells}: CONNECTION_DIED_SKIP — WS died mid-execution; "
                             f"marking cell MIGRATED_NOT_VALIDATED, task switching to code-only mode")
