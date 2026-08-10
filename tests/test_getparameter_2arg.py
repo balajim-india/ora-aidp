@@ -28,20 +28,21 @@ _ONE_ARG = re.compile(r'getParameter\(\s*(["\'][^"\']+["\']|\w+)\s*\)')
 
 
 class TestDeterministicEmitter:
-    def test_widget_rewrite_is_two_arg(self, jm):
+    def test_widget_rewrite_uses_aidputils(self, jm):
+        # Python dbutils.widgets.get → native aidputils.widgets.get (Databricks-
+        # behaviour match). aidputils.widgets.get RAISES on a missing widget
+        # (live-verified 2026-08-07 on cluster 0ab4ef44: IllegalArgumentException
+        # "Widget not found") — so an absent param is a VISIBLE failure, not a silent
+        # "" default. This preserves the #32/#33 safety property (missing → visible
+        # failure) via raise, replacing the old `getParameter(k,"") or None` compound.
         out = jm._preprocess_cell_source('config_url = dbutils.widgets.get("config_url")')
-        assert "get_parameters().get(" in out          # compound read present
-        assert 'getParameter("config_url", "")' in out  # 2-arg form
-        assert not _ONE_ARG.search(out), f"1-arg getParameter leaked: {out!r}"
-        # `or None` wrapper MUST be present: absent param must collapse to None
-        # (visible downstream crash), NOT silently default to "". Guards against a
-        # regression to a bare `getParameter(k, "")` (the PR #33 form).
-        assert '"") or None)' in out, f"missing 'or None' wrapper: {out!r}"
+        assert 'aidputils.widgets.get("config_url")' in out
+        # emitted form takes NO default arg → cannot silently default to ""
+        assert not _ONE_ARG.search(out), f"stale getParameter leaked: {out!r}"
 
     def test_variable_arg_widget(self, jm):
         out = jm._preprocess_cell_source('x = dbutils.widgets.get(key_var)')
-        assert "getParameter(key_var, \"\")" in out
-        assert "or None)" in out          # same: absent -> None, not silent ""
+        assert "aidputils.widgets.get(key_var)" in out   # variable key → native aidputils form
         assert not _ONE_ARG.search(out)
 
 
@@ -75,11 +76,11 @@ class TestTaskValuesGetSentinel:
 
 
 class TestPromptsTwoArg:
-    def test_cell_migrate_prompt_no_one_arg_compound(self, jm):
-        # the compound-read example in the prompt must be 2-arg
-        assert 'getParameter("name", "")' in jm.CELL_MIGRATE_PROMPT
+    def test_cell_migrate_prompt_uses_aidputils(self, jm):
+        # prompt guidance directs Python widgets.get to the native aidputils form
+        assert 'aidputils.widgets.get("name")' in jm.CELL_MIGRATE_PROMPT
 
-    def test_fix_prompt_no_one_arg_compound(self):
+    def test_fix_prompt_uses_aidputils(self):
         import agent_migrate
-        assert 'getParameter("name", "")' in agent_migrate.FIX_PROMPT or \
-               'getParameter("name", "")' in agent_migrate.MIGRATION_PROMPT
+        assert 'aidputils.widgets.get("name")' in agent_migrate.FIX_PROMPT or \
+               'aidputils.widgets.get("name")' in agent_migrate.MIGRATION_PROMPT

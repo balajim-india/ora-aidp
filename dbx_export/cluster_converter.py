@@ -14,11 +14,18 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import sanitizer
-from .node_type_catalog import AIDP_SHAPE_GPU, ShapeResolution, format_mapping_log_line, resolve_shape
+from .node_type_catalog import (
+    AIDP_SHAPE_AMD,
+    AIDP_SHAPE_GPU,
+    AIDP_SHAPE_INTEL,
+    ShapeResolution,
+    format_mapping_log_line,
+    resolve_shape,
+)
 
 from .cluster_shape_mapping import (
     AUTO_TERMINATION_MAX,
@@ -110,6 +117,50 @@ AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV = "AIDP_NO_AGGRESSIVE_AUTOSCALE"
 def aggressive_autoscale_disabled() -> bool:
     """True if the operator opted out of aggressive-autoscale defaults via env."""
     return bool(os.environ.get(AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV))
+
+
+# Cluster-level environment variables forced onto every NEWLY created AIDP
+# cluster's sparkEnvVariables.
+#   MLFLOW_TRACKING_URI — set at the cluster level so MLflow resolves the OCI
+#   tracking server even if a migrated notebook forgets mlflow.set_tracking_uri()
+#   (the in-code prompt injection remains as a second, independent guard).
+# Resolution order per var (see recommended_env_vars): the operator's environment
+# wins; if unset, MLFLOW_TRACKING_URI falls back to the shared default in
+# scripts/constants.py so EVERY new cluster gets it with no per-operator setup —
+# operators can't be relied on to export it, and the original env-only design
+# silently skipped it whenever they forgot. A var with neither an env value nor a
+# constants.py default is simply not injected (no regression).
+_RECOMMENDED_ENV_VAR_SOURCES = ("MLFLOW_TRACKING_URI",)
+
+
+def recommended_env_vars() -> Dict[str, str]:
+    """Env vars to force onto a new cluster's sparkEnvVariables.
+
+    Operator environment wins. For MLFLOW_TRACKING_URI, if the operator did not
+    export it we fall back to the shared default in scripts/constants.py so every
+    new cluster gets it without per-operator setup. Guarded import — dbx_export
+    must NOT hard-depend on scripts/ (the heavy migration runtime), so we add
+    scripts/ to sys.path only here and fail open to the original env-only no-op if
+    the constant is unavailable (zero regression when constants.py is absent)."""
+    out: Dict[str, str] = {}
+    for _name in _RECOMMENDED_ENV_VAR_SOURCES:
+        _val = os.environ.get(_name)
+        if _val:
+            out[_name] = _val
+    if "MLFLOW_TRACKING_URI" not in out:
+        try:
+            import sys as _sys
+            _scripts = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+            if _scripts not in _sys.path:
+                _sys.path.insert(0, _scripts)
+            from constants import MLFLOW_TRACKING_URI as _mlflow
+            if _mlflow:
+                out["MLFLOW_TRACKING_URI"] = _mlflow
+        except Exception:
+            pass  # constants.py unavailable → behave exactly as the old env-only path
+    return out
+
 
 # DBX runtime paths that don't exist on AIDP. Init script lines that reference
 # these get commented out — the JAR/file install becomes the AIDP libraries
@@ -662,6 +713,75 @@ def _shape_config(res: ShapeResolution, log_lines: List[str], role: str,
     }
 
 
+# x86 shape families. AIDP hosts amd.generic and intel.generic on the same
+# instruction set; amd.generic is the strict superset (64 OCPU max vs
+# intel.generic's 32) and the only x86 shape live-verified against a real
+# workspace — so it is the harmonization target whenever the two roles land
+# on different x86 shapes.
+_X86_SHAPES = frozenset({AIDP_SHAPE_AMD, AIDP_SHAPE_INTEL})
+
+
+def harmonize_shape_family(
+    driver_res: ShapeResolution,
+    worker_res: ShapeResolution,
+) -> Tuple[ShapeResolution, ShapeResolution, List[str]]:
+    """Force driver and worker onto ONE common AIDP shape name.
+
+    AIDP rejects a cluster whose driver and worker use different shapes:
+        "Invalid driver shape amd.generic and executor Shape intel.generic.
+         Both need to have a same shape name"
+    (live-hit 2026-08-03). This happens whenever the two roles resolve to
+    different shapes — most commonly when one x86 role is big enough to be
+    overridden to amd.generic (e.g. c6i.24xlarge driver, 48 OCPU > intel's
+    32-OCPU ceiling) while its smaller x86 counterpart stays intel.generic.
+
+    resolve_shape() maps each role independently, so this harmonization is a
+    SECOND pass over the pair. Both roles are x86 in every realistic mismatch
+    (the override only ever targets amd.generic), so we snap both to
+    amd.generic — the x86 superset — and let _shape_config re-normalize each
+    role's OCPU/memory against the new shape (never downsizing capacity).
+
+    Returns ``(driver_res, worker_res, log_lines)`` with the shape name(s)
+    updated on whichever role(s) changed and a WARN line per change. A
+    cross-family mismatch (x86↔ARM, or GPU↔CPU) cannot be reconciled without
+    silently changing the instruction set or dropping GPUs, so it raises
+    ShapeCapacityError for the operator to resolve deliberately.
+    """
+    if driver_res.aidp_shape == worker_res.aidp_shape:
+        return driver_res, worker_res, []
+
+    dshape, wshape = driver_res.aidp_shape, worker_res.aidp_shape
+    if not (dshape in _X86_SHAPES and wshape in _X86_SHAPES):
+        raise ShapeCapacityError(
+            f"driver shape {dshape!r} and worker shape {wshape!r} are in "
+            f"different families — AIDP requires both roles to share one shape "
+            f"name, and reconciling these would change the instruction set or "
+            f"drop GPUs. Align the DBX driver/worker node types (or pick one "
+            f"AIDP shape) and re-export."
+        )
+
+    target = AIDP_SHAPE_AMD
+    lines: List[str] = []
+
+    def _retarget(res: ShapeResolution, role: str) -> ShapeResolution:
+        if res.aidp_shape == target:
+            return res
+        lines.append(
+            f"  [shape-harmonize][WARN] {role}: {res.aidp_shape} -> {target} "
+            f"to match the other role (AIDP requires driver and worker to "
+            f"share one shape name; amd.generic is the x86 superset)")
+        return dataclass_replace(
+            res,
+            aidp_shape=target,
+            note=f"{res.note} | harmonized to {target} so driver and worker "
+                 f"share one shape name",
+        )
+
+    driver_res = _retarget(driver_res, "driver")
+    worker_res = _retarget(worker_res, "worker")
+    return driver_res, worker_res, lines
+
+
 def learn_limits_and_renormalize(payload: Dict[str, Any],
                                  error_text: str) -> List[str]:
     """Self-heal a create payload after a shape-validation 400.
@@ -812,9 +932,17 @@ def convert_dbx_cluster(
     # the operator to review before running the migrated workflow.
     driver_res = resolve_shape(driver_type)
     worker_res = resolve_shape(worker_type)
+    # AIDP requires driver and worker to share ONE shape name. resolve_shape
+    # maps each role independently, so a capacity override on one role (e.g.
+    # a big Intel driver forced to amd.generic while a small Intel worker
+    # stays intel.generic) yields a mismatched pair AIDP rejects at create.
+    # Snap both onto a common shape before building the payload.
+    driver_res, worker_res, harmonize_lines = harmonize_shape_family(
+        driver_res, worker_res)
     shape_log_lines = [
         format_mapping_log_line("driver", driver_res),
         format_mapping_log_line("worker", worker_res),
+        *harmonize_lines,
         f"[worker-count] DBX num_workers={new_cluster.get('num_workers')}, "
         f"autoscale={new_cluster.get('autoscale')} -> AIDP autoscale "
         f"[min={min_workers}, max={max_workers}]",
@@ -900,6 +1028,21 @@ def convert_dbx_cluster(
         ))
         spark_conf[_k] = _rec_v
     # ─── END: recommended-spark-config merge + auto-heal ──────────────────
+
+    # ─── Recommended cluster env vars (e.g. MLFLOW_TRACKING_URI) ───────────
+    # Force operator-provided env vars onto the new cluster's sparkEnvVariables,
+    # OVERRIDING any inherited DBX value (e.g. point MLflow at the OCI tracking
+    # server). No-op when none are set in the environment (no regression). This
+    # is a second, independent guard alongside the in-code mlflow.set_tracking_uri().
+    # The VALUE is intentionally not logged (it may carry a credential).
+    for _ek, _ev in recommended_env_vars().items():
+        _prev = spark_env.get(_ek)
+        if _prev != _ev:
+            shape_log_lines.append(
+                f"  [cluster-env] {_ek} set from operator environment"
+                + (" (overriding DBX value)" if _prev is not None else ""))
+        spark_env[_ek] = _ev
+    # ─── END: recommended cluster env vars ─────────────────────────────────
 
     # Worker counts vs AIDP's live-verified bound (maxWorkerCount <= 2000,
     # per the API's own 400 message). Same test as per-node OCPU/memory —

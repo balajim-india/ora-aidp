@@ -375,7 +375,8 @@ class AIDPSession:
                  workspace_id: str = None,
                  cluster_id: str = None,
                  oci_profile: str = None,
-                 session_name: str = "aidp_executor_session"):
+                 session_name: str = "aidp_executor_session",
+                 session_dir: str = "Workspace/aidp_tool_session"):
         # Resolve from the live module globals at CALL time (not import time) so
         # a runtime override of DEFAULT_* takes effect. lake/workspace/cluster
         # have no hardcoded default and must be provided; only profile defaults.
@@ -384,6 +385,10 @@ class AIDPSession:
         self.cluster_id = cluster_id if cluster_id is not None else DEFAULT_CLUSTER_ID
         self.oci_profile = oci_profile if oci_profile is not None else DEFAULT_OCI_PROFILE
         self._session_name = session_name
+        # Session scratch notebooks live under this folder (kept out of the Workspace
+        # root). Nested path is auto-created by the sessions API. Leading/trailing
+        # slashes stripped — a leading slash yields a malformed //Workspace path.
+        self._session_dir = (session_dir or "Workspace").strip("/")
 
         _missing = [n for n, v in (("lake_ocid", self.lake_ocid),
                                    ("workspace_id", self.workspace_id),
@@ -410,6 +415,11 @@ class AIDPSession:
         self._ws_alive = False
         self._last_recv_time = 0
         self._listener_generation = 0
+        # opc-request-id of the current WS handshake (OCI stamps it on the 101
+        # upgrade response). Captured on every connect/reconnect and logged with
+        # the [WS-OPC] tag so engineering can correlate a WS drop to a server-side
+        # request when debugging. Empty until the first connect.
+        self.ws_opc_request_id = ""
         # Fix 5c v2 (2026-07-25): remember when AIDP's REST kernel-interrupt
         # endpoint has already returned 404 for this session — subsequent
         # timeouts will skip the interrupt HTTP call entirely, reducing log
@@ -431,13 +441,14 @@ class AIDPSession:
 
         # Step 1: Find or create a notebook session via REST
         notebook_name = f"{self._session_name}.ipynb"
+        session_path = f"{self._session_dir}/{notebook_name}"
         session_url = (
             f"{self.aidp_endpoint}/20240831/dataLakes/{self.lake_ocid}"
             f"/workspaces/{self.workspace_id}/notebook/api/sessions"
         )
 
-        # List existing sessions and reuse one matching our notebook name
-        list_url = f"{session_url}?path=Workspace/{notebook_name}"
+        # List existing sessions and reuse one matching our notebook path
+        list_url = f"{session_url}?path={session_path}"
         print(f"[AIDP] GET {list_url}")
         try:
             list_resp = requests.get(list_url, auth=self.signer,
@@ -458,9 +469,11 @@ class AIDPSession:
             sessions = list_resp.json()
             if isinstance(sessions, list):
                 for s in sessions:
-                    if s.get("name") == notebook_name or s.get("path") == f"Workspace/{notebook_name}":
+                    if s.get("path") == session_path or s.get("name") == notebook_name:
                         session_data = s
                         print(f"[AIDP] Reusing existing session {s['id']} for {notebook_name}")
+                        self._log_ws_opc("session_reuse", self._opc_from_headers(list_resp.headers),
+                                         session=s.get("id"))
                         break
         else:
             print(f"[AIDP] List sessions failed {list_resp.status_code}: {list_resp.text[:500]} — will create new session")
@@ -470,7 +483,7 @@ class AIDPSession:
                 "type": "notebook",
                 "name": notebook_name,
                 "kernel": {"name": "notebook"},
-                "path": f"Workspace/{notebook_name}",
+                "path": session_path,
                 "cluster_id": self.cluster_id,
             })
             print(f"[AIDP] POST {session_url}", flush=True)
@@ -505,6 +518,8 @@ class AIDPSession:
                 # All retries exhausted
                 resp.raise_for_status()
             session_data = resp.json()
+            self._log_ws_opc("session_create", self._opc_from_headers(resp.headers),
+                             session=session_data.get("id"), http=resp.status_code)
 
         self.session_id = session_data["id"]
 
@@ -558,6 +573,14 @@ class AIDPSession:
 
         print("[AIDP] WebSocket connected!")
 
+        # Capture the opc-request-id from the 101 upgrade response for WS-drop debugging.
+        try:
+            self.ws_opc_request_id = self._opc_from_headers(self.ws.getheaders())
+        except Exception:
+            self.ws_opc_request_id = ""
+        self._log_ws_opc("connect", self.ws_opc_request_id,
+                         ws_host=self.ws_host, session=self.session_id, kernel=self.kernel_id)
+
         # Start message listener thread
         import threading
         self._running = True
@@ -598,6 +621,35 @@ class AIDPSession:
                 del signed[h]
         return signed
 
+    @staticmethod
+    def _opc_from_headers(headers) -> str:
+        """Case-insensitive lookup of opc-request-id from a header mapping.
+
+        Accepts a dict (requests.Response.headers, websocket getheaders()) or a
+        list of (key, value) tuples. Returns "" if absent.
+        """
+        if not headers:
+            return ""
+        try:
+            items = list(headers.items())
+        except AttributeError:
+            items = list(headers)
+        for k, v in items:
+            if str(k).lower() == "opc-request-id":
+                return str(v)
+        return ""
+
+    def _log_ws_opc(self, event: str, opc_id, **kv):
+        """Emit one greppable line per WS/session lifecycle event.
+
+        Tagged [WS-OPC] so engineering can `grep WS-OPC <run>.log` to get the full
+        connection history (incl. the opc-request-id in effect at a drop) to share
+        for debugging AIDP WebSocket connection drops.
+        """
+        parts = [f"event={event}", f"opc-request-id={opc_id or 'MISSING'}"]
+        parts += [f"{k}={v}" for k, v in kv.items()]
+        print("[WS-OPC] " + " ".join(parts), flush=True)
+
     def _listen_sync(self, generation: int):
         """Background thread to listen for WebSocket messages.
 
@@ -612,6 +664,10 @@ class AIDPSession:
 
         def mark_dead():
             if self._listener_generation == generation:
+                if self._ws_alive:  # log the live→dead transition once
+                    self._log_ws_opc("ws_dead", self.ws_opc_request_id,
+                                     ws_host=self.ws_host, session=self.session_id,
+                                     unanswered_pings=unanswered_pings)
                 self._ws_alive = False
 
         unanswered_pings = 0
@@ -1066,6 +1122,15 @@ class AIDPSession:
         )
         self.ws = new_ws
         print(f"[AIDP] WebSocket reconnected (session {self.session_id})")
+
+        # New handshake → new opc-request-id; capture it (recycle reconnects are a
+        # common point for drops, so each reconnect's id must be on record).
+        try:
+            self.ws_opc_request_id = self._opc_from_headers(self.ws.getheaders())
+        except Exception:
+            self.ws_opc_request_id = ""
+        self._log_ws_opc("reconnect", self.ws_opc_request_id,
+                         ws_host=self.ws_host, session=self.session_id, kernel=self.kernel_id)
 
         # Restart listener thread
         self._running = True
