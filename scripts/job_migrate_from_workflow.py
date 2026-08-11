@@ -162,8 +162,12 @@ async def main():
                            help="Force re-migration of all notebooks (DEFAULT).")
     parser.add_argument("--start-task", default="",
                         help="Resume from this task_key (substring match)")
-    parser.add_argument("--direct-execute", action="store_true",
+    _mode_grp = parser.add_mutually_exclusive_group()
+    _mode_grp.add_argument("--direct-execute", action="store_true",
                         help="Skip AI migration, execute cells as-is")
+    _mode_grp.add_argument("--code-only", action="store_true",
+                        help="Convert all root and dependency notebooks without executing cells. "
+                             "Marks outputs CONVERTED_NOT_VALIDATED and does not promote the workflow.")
     # ─── BEGIN: skip-cells-on-connection-died (opt-out flag) ───────────────
     # Introduced 2026-07-20; default flipped True 2026-07-20 (see
     # scripts/job_migrate.py "SKIP_ON_CONNECTION_DIED" rationale). When True
@@ -189,9 +193,22 @@ async def main():
                              "default. This flag is a no-op alias kept for "
                              "back-compat; will be removed in a future release.")
     # ─── END: skip-cells-on-connection-died ────────────────────────────────
+    parser.add_argument("--no-dependency-backfill", action="store_false",
+                        dest="dependency_backfill", default=True,
+                        help="Do not scan notebooks outside the selected task(s) for missing dependencies.")
     parser.add_argument("--only-tasks", default="",
                         help="Comma-separated task_key substrings — run ONLY matching tasks. "
                              "Example: --only-tasks '11_2_hyperopt_GPU,11_3_gs'")
+
+    parser.add_argument(
+        "--no-strict-preflight",
+        action="store_true",
+        help=(
+            "Do not fail the migration solely because the live bootstrap PASS "
+            "marker is delayed or absent. Bootstrap still runs with an extended "
+            "timeout and any failure is logged as a warning."
+        ),
+    )
 
     # AIDP environment
     parser.add_argument("--aidp-base", default=None,
@@ -332,6 +349,7 @@ async def main():
             ensure_cluster_running,
             ensure_aidp_compat_installed,
             ensure_baseline_jars_installed,
+            ensure_pinned_requirements_installed,
         )
         import cluster_lifecycle as _cl
         _cl.AIDP_BASE = args.aidp_base
@@ -357,6 +375,7 @@ async def main():
 
         # Stage baseline JARs BEFORE starting so they load on JVM boot.
         await ensure_baseline_jars_installed(_val_cluster)
+        await ensure_pinned_requirements_installed(_val_cluster)
         await ensure_cluster_running(_val_cluster)
 
         tprint(f"\nConnecting to cluster {_val_cluster[:12]}... for validation...")
@@ -440,7 +459,6 @@ async def main():
     jm.OCI_PROFILE = args.oci_profile
     jm.OCI_CONFIG_PATH = args.oci_config_path
     jm.OUTPUT_BASE = args.output_base
-
     # Load source-catalog → default name remap from the catalog manifest so
     # string-literal catalog refs (e.g. SCHEMA = "main.ceal_fde_team") are
     # deterministically rewritten in the saved notebooks (not left to the LLM).
@@ -468,7 +486,9 @@ async def main():
     jm.START_TASK = args.start_task.strip()
     jm.ONLY_TASKS = [t.strip() for t in args.only_tasks.split(",") if t.strip()] if args.only_tasks else []
     jm.SKIP_MIGRATED = args.skip_migrated
+    jm.DEPENDENCY_BACKFILL = args.dependency_backfill
     jm.DIRECT_EXECUTE = args.direct_execute
+    jm.CODE_ONLY = args.code_only
     # ─── BEGIN: skip-cells-on-connection-died (feature-flag wiring) ────────
     # Introduced 2026-07-20. To revert: delete this single line + the
     # matching --skip-cells-on-connection-died argparse block above.
@@ -512,6 +532,19 @@ async def main():
             return mapping
     mapping = load_bucket_mapping(args.bucket_mapping)
     tprint(f"Bucket mapping: {len(mapping)} entries loaded")
+    if not mapping:
+        raise jm.StrictPreflightError(
+            "STRICT_PREFLIGHT: bucket mapping is missing or empty; refusing notebook conversion"
+        )
+    jm.normalize_job_parameter_strings(job)
+    _strict_selected_tasks = jm.validate_requested_task_scope(
+        job, jm.START_TASK, jm.ONLY_TASKS
+    )
+    tprint(
+        "STRICT_PREFLIGHT task scope PASS: "
+        + ", ".join(_strict_selected_tasks)
+    )
+    _runtime_bucket_bootstrap = jm._aidp_compat_bucket_bootstrap_code(mapping)
 
     # ── Step 7: Connect cluster & bootstrap ──
     # Propagate AIDP config into cluster_lifecycle module
@@ -586,6 +619,8 @@ async def main():
         f"import os; os.makedirs('{args.output_base}', exist_ok=True)",
         jm.build_oidlutils_bridge_snippet(args.output_base, job_name),
     ]
+    if not args.code_only:
+        _bootstrap_snippets.append(_runtime_bucket_bootstrap)
 
     # ─── BEGIN: recommended-spark-config pre-flight (relocated 2026-07-20) ──
     # Runs once per unique cluster_id in _connect_and_bootstrap so it fires
@@ -660,16 +695,31 @@ async def main():
             ensure_cluster_running,
             ensure_aidp_compat_installed,
             ensure_baseline_jars_installed,
+            ensure_pinned_requirements_installed,
         )
         tprint(f"Connecting to cluster {cluster_id[:12]}...")
         await _check_recommended_spark_config(cluster_id)
         # Stage baseline JARs BEFORE starting so they load on JVM boot.
         await ensure_baseline_jars_installed(cluster_id)
+        await ensure_pinned_requirements_installed(cluster_id)
         await ensure_cluster_running(cluster_id)
         await ensure_aidp_compat_installed(cluster_id)
         await cluster.connect(cluster_id=cluster_id, session_name=f"aidp_mig_{job_name}")
         for snippet in _bootstrap_snippets:
-            await cluster.execute(snippet, timeout=30)
+            _bootstrap_timeout = 180 if args.no_strict_preflight else 30
+            _bootstrap_result = await cluster.execute(
+                snippet, timeout=_bootstrap_timeout
+            )
+            if snippet is _runtime_bucket_bootstrap and not args.no_strict_preflight:
+                jm.assert_strict_preflight_result(_bootstrap_result)
+            elif (
+                snippet is _runtime_bucket_bootstrap
+                and (_bootstrap_result or {}).get("status") != "ok"
+            ):
+                tprint(
+                    "WARNING: runtime bucket bootstrap did not return an OK "
+                    "result; continuing because --no-strict-preflight was set"
+                )
             cluster.register_bootstrap(snippet)
         await asyncio.sleep(2)
         tprint(f"Cluster {cluster_id[:12]}... ready.")

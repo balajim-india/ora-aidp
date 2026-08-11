@@ -336,6 +336,14 @@ class AidpClient:
             raise AidpApiError("create_cluster", r.status_code, r.text)
         return r.json()
 
+    def get_cluster_libraries(self, cluster_key: str) -> List[Dict[str, Any]]:
+        """Return the current AIDP library attachments for one cluster."""
+        url = f"{self.config.ws}/clusters/{cluster_key}/libraries"
+        r = requests.get(url, auth=self.signer)
+        if r.status_code != 200:
+            raise AidpApiError("get_cluster_libraries", r.status_code, r.text)
+        return r.json().get("items", []) or []
+
     def install_cluster_libraries(self, cluster_key: str, items: List[Dict[str, Any]]) -> None:
         """PATCH /clusters/{key}/libraries with INSTALL items.
 

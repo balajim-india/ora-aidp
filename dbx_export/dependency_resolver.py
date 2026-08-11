@@ -108,6 +108,14 @@ _NOTEBOOK_RUN_CALL_RE = re.compile(
     r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*(.)'
 )
 
+# Loose path-literal discovery is valid only when the notebook actually uses
+# a dynamic notebook.run target.  Without this gate, ordinary workspace data
+# paths (for example a model-artifact directory) are exported as phantom
+# notebook dependencies.
+_DYNAMIC_NOTEBOOK_RUN_RE = re.compile(
+    r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*(?!["\'])'
+)
+
 # Line-comment prefixes across the notebook languages we export:
 # Python/R use '#', Scala/Java use '//', SQL uses '--'.
 _COMMENT_PREFIXES = ("#", "//", "--")
@@ -213,6 +221,17 @@ def extract_run_targets(
     # enqueue every path-like candidate. Only path-like literals (containing
     # '/') are propagated so ordinary string vars aren't mistaken for paths.
     var_literals: Dict[str, List[str]] = {}
+
+    # Notebook-level rather than cell-level: real dispatch tables and the
+    # notebook.run(path_var, ...) call are frequently defined in separate
+    # cells.  Commented calls do not enable the heuristic.
+    has_dynamic_notebook_run = any(
+        _DYNAMIC_NOTEBOOK_RUN_RE.search(
+            _active_source("".join(cell.get("source", [])))
+        )
+        for cell in nb_dict.get("cells", [])
+        if cell.get("cell_type") == "code"
+    )
     for cell in nb_dict.get("cells", []):
         if cell.get("cell_type") != "code":
             continue
@@ -326,7 +345,7 @@ def extract_run_targets(
         #   - length > 3 (skip incidental short strings)
         #
         # To disable: comment out this block (search matching END marker).
-        for _node in ast.walk(tree):
+        for _node in ast.walk(tree) if has_dynamic_notebook_run else ():
             if not (isinstance(_node, ast.Constant) and isinstance(_node.value, str)):
                 continue
             _v = _node.value.strip()

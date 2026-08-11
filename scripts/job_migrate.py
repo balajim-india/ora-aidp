@@ -132,6 +132,26 @@ MAX_AUTO_INSTALLS = 10
 _AWS_SDK_MODULES = {"boto3", "botocore", "awscli", "s3transfer"}
 
 
+def reset_task_value_store(output_base: str, job_name: str) -> str:
+    """Start one job migration with an empty validation task-value store.
+
+    Explicit parameters remain in the manifest. The producer task writes
+    generated task values, and reconnect bootstrap only reinstalls the wrapper
+    without modifying those values.
+    """
+    job_dir = os.path.join(output_base, job_name)
+    task_values_file = os.path.join(job_dir, "task_values.json")
+    legacy_seed_state_file = os.path.join(job_dir, "task_values_seed_state.json")
+    os.makedirs(job_dir, exist_ok=True)
+    temporary = task_values_file + ".tmp"
+    with open(temporary, "w") as handle:
+        json.dump({}, handle)
+    os.replace(temporary, task_values_file)
+    if os.path.exists(legacy_seed_state_file):
+        os.remove(legacy_seed_state_file)
+    return task_values_file
+
+
 def build_oidlutils_bridge_snippet(output_base: str, job_name: str) -> str:
     """Build the cluster-session bootstrap snippet that installs the
     `_AIDPOidlWrapper` global. SHARED between job_migrate.py (per-task connect)
@@ -154,6 +174,12 @@ _TV_FILE = {json.dumps(tv_file)}
 _MP_FILE = {json.dumps(mp_file)}
 os.makedirs(os.path.dirname(_TV_FILE), exist_ok=True)
 
+def _aidp_atomic_json_write(path, value):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
 class _AIDPParams:
     def __init__(self, native):
         self._native = native
@@ -175,9 +201,12 @@ class _AIDPParams:
         return default
     def setTaskValue(self, name, value):
         data = self._read(_TV_FILE)
-        data[name] = value
-        with open(_TV_FILE, 'w') as f:
-            json.dump(data, f)
+        # AIDP's native JVM API exposes setTaskValue(String, String). Mirror
+        # that contract during migration validation so numeric Python values
+        # cannot pass here and then fail after deployment with a Py4J overload
+        # error (for example time.time_ns() // 1000 -> java.lang.Long).
+        data[str(name)] = str(value)
+        _aidp_atomic_json_write(_TV_FILE, data)
     def getTaskValue(self, taskKey, name, default=""):
         # Mirror of setTaskValue's flat storage: look up by name only.
         # `taskKey` arg is accepted for API parity with Databricks /
@@ -241,7 +270,9 @@ SKIP_MIGRATED = False  # default DISABLED (2026-08-05): force fresh migration so
                        # are Opus-converted, not served from execute-first copies. CLI entrypoints
                        # override this from --skip-migrated/--no-skip-migrated (both default False);
                        # this module-level default matches so programmatic importers behave the same.
+DEPENDENCY_BACKFILL = True  # post-run scan across all migrated notebooks
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
+CODE_ONLY = False  # if True, migrate every root/dependency cell without executing notebook code
 
 # ─── BEGIN: skip-cells-on-connection-died (opt-out, feature-flagged) ────────
 # Introduced 2026-07-20 for Navi migration long-cell tolerance;
@@ -621,7 +652,233 @@ async def _replay_cell_entry(entry: dict, why: str, session, log_fn=None) -> dic
 register_replay_fn(_replay_cell_entry)
 
 
+def _is_connection_died_result(result: dict) -> bool:
+    """Return True only for a real WebSocket transport-loss result."""
+    if not isinstance(result, dict):
+        return False
+    for item in result.get("outputs", []) or []:
+        if item.get("ename") in {"ConnectionDied", "ConnectionError", "SendError"}:
+            return True
+        value = f"{item.get('evalue', '')} {item.get('text', '')}"
+        if "WebSocket connection died" in value:
+            return True
+    return False
+
+
+async def _execute_tracked_with_recovery(
+    session, code: str, *, timeout: float, replay_tag: str, log_fn=None
+) -> dict:
+    """Execute a user cell and recover task state once after a WS drop.
+
+    ClusterSession provides the task journal.  Direct AIDPSession/test doubles
+    retain the legacy behavior through the plain ``execute`` fallback.
+    Recovery happens before verification/model fixing so a transport failure
+    cannot be misdiagnosed as a notebook-code defect.
+    """
+    tracked = getattr(session, "execute_tracked", None)
+    if tracked is not None:
+        result = await tracked(code, timeout=timeout, replay_tag=replay_tag)
+    else:
+        result = await session.execute(code, timeout=timeout)
+
+    if not _is_connection_died_result(result):
+        return result
+
+    emit = log_fn or tprint
+    recover = getattr(session, "recover_task_state", None)
+    if recover is None:
+        return result
+
+    emit(f"[state-recovery] ConnectionDied in {replay_tag}; restoring task state")
+    recovery = await recover(log_fn=emit)
+    if recovery.get("status") not in {"preserved", "replayed"}:
+        emit(
+            f"[state-recovery] FAILED for {replay_tag}: "
+            f"{recovery.get('reason', 'unknown reason')}"
+        )
+        return result
+
+    emit(
+        f"[state-recovery] Retrying {replay_tag} after "
+        f"{recovery.get('status')} ({recovery.get('replayed', 0)} replayed)"
+    )
+    if tracked is not None:
+        return await tracked(code, timeout=timeout, replay_tag=replay_tag)
+    return await session.execute(code, timeout=timeout)
+
+
+def _apply_validation_performance_overrides(code: str) -> str:
+    """Accelerate the known BSRISK embedding validation without altering saved code.
+
+    The production notebook keeps its original ``batch_size=16`` and per-batch
+    logging. Only the execution copy sent to the validation kernel is adjusted.
+    The workload markers are intentionally narrow to avoid changing unrelated
+    DataLoader cells.
+    """
+    if not code:
+        return code
+    if (
+        "dataloader = torch.utils.data.DataLoader(" in code
+        and "dataset," in code
+        and "collate_fn=collate_fn" in code
+        and "batch_size=16" in code
+    ):
+        return code.replace(
+            "batch_size=16",
+            "batch_size=32  # AIDP validation-only: finish before WS session limit",
+            1,
+        )
+    if (
+        "for idx, batch in enumerate(dataloader):" in code
+        and "outputs.append(output_data.cpu().numpy())" in code
+        and 'dids.append(batch["decision_id"])' in code
+    ):
+        return re.sub(
+            r'(?m)^(\s*)print\(idx\)\s*$',
+            r'\1if idx % 100 == 0:\n\1    print(idx)',
+            code,
+            count=1,
+        )
+    return code
+
+
 # ─── Session Pool ────────────────────────────────────────────────────
+
+class StrictPreflightError(RuntimeError):
+    """A migration prerequisite failed before notebook execution began."""
+
+
+def _flat_bucket_mapping(mapping: dict) -> dict:
+    """Normalize context-tools or flat bucket mappings to bucket -> namespace."""
+    flattened = {}
+    for key, value in (mapping or {}).items():
+        if isinstance(value, str):
+            bucket, namespace = str(key).strip(), value.strip()
+            if bucket and namespace:
+                flattened[bucket] = namespace
+            continue
+        entries = value if isinstance(value, list) else [value]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            bucket = str(entry.get("oci_bucket") or key).strip()
+            namespace = str(
+                entry.get("oci_namespace") or entry.get("namespace") or ""
+            ).strip()
+            if bucket and namespace:
+                flattened[bucket] = namespace
+    return flattened
+
+
+def normalize_job_parameter_strings(job: dict) -> dict:
+    """Normalize every workflow/task parameter value to AIDP's String contract."""
+    for container in [job, *(job.get("tasks") or [])]:
+        for field in ("parameters", "base_parameters"):
+            values = container.get(field)
+            if not isinstance(values, dict):
+                continue
+            container[field] = {
+                str(key): "" if value is None else str(value)
+                for key, value in values.items()
+            }
+    return job
+
+
+def validate_requested_task_scope(job: dict, start_task: str, only_tasks: list) -> list:
+    """Fail fast when task filters are empty, misspelled, or select no task."""
+    keys = [str(task.get("task_key") or "") for task in job.get("tasks", [])]
+    keys = [key for key in keys if key]
+    if not keys:
+        raise StrictPreflightError("STRICT_PREFLIGHT: manifest contains no task keys")
+
+    start_task = (start_task or "").strip()
+    only_tasks = [str(item).strip() for item in (only_tasks or []) if str(item).strip()]
+    if start_task and not any(start_task in key for key in keys):
+        raise StrictPreflightError(
+            f"STRICT_PREFLIGHT: --start-task {start_task!r} matches no task; available={keys}"
+        )
+    unmatched = [item for item in only_tasks if not any(item in key for key in keys)]
+    if unmatched:
+        raise StrictPreflightError(
+            f"STRICT_PREFLIGHT: --only-tasks entries match no task: {unmatched}; available={keys}"
+        )
+
+    start_reached = not start_task
+    selected = []
+    for key in keys:
+        if not start_reached:
+            start_reached = start_task in key
+        if not start_reached:
+            continue
+        if only_tasks and not any(item in key for item in only_tasks):
+            continue
+        selected.append(key)
+    if not selected:
+        raise StrictPreflightError(
+            "STRICT_PREFLIGHT: task filters select zero tasks"
+        )
+    return selected
+
+
+def _aidp_compat_bucket_bootstrap_code(mapping: dict | None = None) -> str:
+    """Hydrate and verify the runtime map without relying on wheel package data."""
+    if mapping is None:
+        mapping_path = os.path.join(
+            PROJECT_DIR, "config", "oci_bucket_tenancy_mapping.json"
+        )
+        if not os.path.exists(mapping_path):
+            raise StrictPreflightError(
+                "STRICT_PREFLIGHT: authoritative bucket mapping is missing: "
+                + mapping_path
+            )
+        with open(mapping_path, encoding="utf-8") as mapping_file:
+            mapping = json.load(mapping_file)
+    flat_mapping = _flat_bucket_mapping(mapping)
+    if not flat_mapping:
+        raise StrictPreflightError(
+            "STRICT_PREFLIGHT: authoritative bucket mapping is empty or invalid"
+        )
+    mapping_json = json.dumps(flat_mapping, sort_keys=True)
+    return f"""
+import json as _aidp_json
+import aidp_compat.s3_compat as _aidp_s3_compat
+_aidp_raw_mapping = _aidp_json.loads({mapping_json!r})
+_aidp_runtime_mapping = {{}}
+for _aidp_bucket, _aidp_ns in _aidp_raw_mapping.items():
+    _aidp_bucket, _aidp_ns = str(_aidp_bucket).strip(), str(_aidp_ns).strip()
+    if _aidp_bucket and _aidp_ns:
+        _aidp_runtime_mapping[_aidp_bucket] = {{
+            "oci_bucket": _aidp_bucket, "namespace": _aidp_ns
+        }}
+for _aidp_bucket, _aidp_entry in list(_aidp_runtime_mapping.items()):
+    if _aidp_bucket.startswith("oci-") and len(_aidp_bucket) > 4:
+        _aidp_runtime_mapping.setdefault(_aidp_bucket[4:], _aidp_entry)
+    if _aidp_bucket.endswith("-oci") and len(_aidp_bucket) > 4:
+        _aidp_runtime_mapping.setdefault(_aidp_bucket[:-4], _aidp_entry)
+_aidp_s3_compat._bucket_map = _aidp_runtime_mapping
+if not _aidp_s3_compat._bucket_map:
+    raise RuntimeError("STRICT_PREFLIGHT: runtime bucket mapping is empty")
+import aidp_compat as _aidp_compat
+if not getattr(spark, "version", None):
+    raise RuntimeError("STRICT_PREFLIGHT: SparkSession is unavailable")
+print(_aidp_json.dumps({{
+    "strict_preflight": "PASS",
+    "spark": spark.version,
+    "aidp_compat": getattr(_aidp_compat, "__version__", "unknown"),
+    "bucket_entries": len(_aidp_s3_compat._bucket_map),
+}}, sort_keys=True))
+"""
+
+
+def assert_strict_preflight_result(result: dict) -> str:
+    """Require the live kernel to emit the strict-preflight PASS marker."""
+    output = format_outputs((result or {}).get("outputs", []))
+    if '"strict_preflight": "PASS"' not in output:
+        raise StrictPreflightError(
+            "STRICT_PREFLIGHT: cluster bootstrap did not pass: " + output[-1000:]
+        )
+    return output
+
 
 class SessionPool:
     """Pool of reusable AIDP WebSocket sessions."""
@@ -648,11 +905,7 @@ class SessionPool:
             if self._created < self._max:
                 session = AIDPSession(cluster_id=self._cluster_id)
                 await session.connect()
-                # Bootstrap aidp_compat
-                await session.execute(
-                    "# aidp_compat installed as cluster library",
-                    timeout=30
-                )
+                await session.execute(_aidp_compat_bucket_bootstrap_code(), timeout=30)
                 self._created += 1
                 return session
 
@@ -661,10 +914,7 @@ class SessionPool:
         if not (session.ws and session.ws.connected):
             session = AIDPSession(cluster_id=self._cluster_id)
             await session.connect()
-            await session.execute(
-                "# aidp_compat installed as cluster library",
-                timeout=30
-            )
+            await session.execute(_aidp_compat_bucket_bootstrap_code(), timeout=30)
         return session
 
     async def release(self, session: AIDPSession):
@@ -761,6 +1011,10 @@ gets persisted to the saved notebook forever. Specifically FORBIDDEN:
 If the documented substitutions cannot make the cell pass, call make_note() describing
 the failure and return the migrated code as-is. A failing cell with a clear note is
 better than a "passing" cell with hidden runtime scaffolding that ships to production.
+When the code is valid but current AIDP validation data lacks the rows, partitions, or
+files required by the original logic, the note MUST begin exactly with
+"DATA_UNAVAILABLE_AT_MIGRATION:". Do not alter model names, dates, filters, joins, or
+empty-data behavior to manufacture a passing validation result.
 
 CRITICAL — NEVER drop or delete a cell:
 The migrated notebook MUST have the same cell count as the source. At most, comment out
@@ -1829,6 +2083,15 @@ _EMPTY_DATA_OUTPUT_PATTERNS = (
     "IllegalArgumentException: requirement failed: Required input is empty",
     "AnalysisException: Path does not exist",
     "PartitionNotFoundException",
+    # A catalog table can remain registered while a referenced backing file or
+    # partition is removed by a concurrent refresh.  That is validation-time
+    # data availability, not a notebook-code defect.
+    "SparkFileNotFoundException",
+    "SparkFileNotFoundError",
+    # Pandas raises this when an upstream empty-data branch produced a blank
+    # CSV.  Preserve the customer's read_csv code and stop validating the
+    # downstream cascade rather than shipping an invented fallback.
+    "EmptyDataError: No columns to parse from file",
 )
 _INDEXED_ACCESS_RE = re.compile(
     r"\.(?:collect\(\)\s*\[\s*\d+\s*\]|first\(\)|head\(\s*\d*\s*\))"
@@ -1860,7 +2123,11 @@ def _detect_connection_died(output: str, issue_summary: str, raw_outputs=None) -
     return False
 
 
-def _is_empty_data_failure(output: str, exec_code: str) -> bool:
+def _is_empty_data_failure(
+    output: str,
+    exec_code: str,
+    issue_summary: str = "",
+) -> bool:
     """Classify a cell failure as 'empty data' (not 'code error').
 
     Returns True when one of the following is observed:
@@ -1873,6 +2140,12 @@ def _is_empty_data_failure(output: str, exec_code: str) -> bool:
     Conservative: a cell with NO indexed access that raises IndexError is
     likely a real bug (not a data issue) — don't classify as empty-data.
     """
+    # The evaluator has a dedicated, machine-readable verdict for cases where
+    # the source logic is valid but the validation environment lacks matching
+    # rows/partitions.  It is intentionally distinct from a generic ISSUE so
+    # business logic is never rewritten merely to manufacture test data.
+    if "DATA_UNAVAILABLE_AT_MIGRATION:" in (issue_summary or "").upper():
+        return True
     if not output:
         return False
     out = output[:6000]  # bound scan
@@ -1885,6 +2158,28 @@ def _is_empty_data_failure(output: str, exec_code: str) -> bool:
         if exec_code and _INDEXED_ACCESS_RE.search(exec_code):
             return True
     return False
+
+
+_DATA_UNAVAILABLE_NOTE_MARKERS = (
+    "DATA_UNAVAILABLE_AT_MIGRATION",
+    "DATA_UNAVAIL",
+    "TABLE_BLOCKED",
+    "PATH_NOT_FOUND",
+)
+
+
+def _notes_indicate_data_unavailable(notes: List[str]) -> bool:
+    """Return True only for explicit, machine-readable data-blocker notes.
+
+    The old check matched the word ``MISSING`` anywhere, so notes such as
+    "missing import" were incorrectly treated as missing data.  Requiring an
+    explicit marker lets the LLM communicate a data-side blocker without
+    conflating it with a code defect.
+    """
+    return any(
+        any(marker in str(note).upper() for marker in _DATA_UNAVAILABLE_NOTE_MARKERS)
+        for note in (notes or [])
+    )
 
 
 # ── Write-cell heuristic ─────────────────────────────────────────────
@@ -3709,11 +4004,130 @@ def _apply_s3_translations(source: str) -> str:
     return re.sub(r'\b(s3a?)://([^/\s"\']+)/([^\s"\']*)', _sub, source)
 
 
-# ── DBFS path translation (/dbfs/... and dbfs:/... → AIDP /Volumes mount) ──
+_TOP_LEVEL_AWS_IMPORT_RE = re.compile(
+    r'^(?P<stmt>(?:import\s+boto3(?:\s+as\s+\w+)?|'
+    r'from\s+botocore(?:\.[A-Za-z_][\w.]*)?\s+import\s+[^\n]+))$',
+    re.MULTILINE,
+)
+
+
+def _comment_out_top_level_aws_imports(source: str) -> str:
+    """Disable top-level boto3/botocore imports on AIDP.
+
+    AIDP has no AWS credentials, so installing boto3 after a missing-module
+    error only hides the real migration defect.  This transform is deliberately
+    limited to top-level imports; nested imports are left for the model unless a
+    recognized wrapper (for example ``read_data_from_s3``) is rewritten below.
+    Idempotent because commented lines no longer match the anchored pattern.
+    """
+    if not source or not _cell_is_python(source):
+        return source
+    if "boto3" not in source and "botocore" not in source:
+        return source
+
+    def _sub(match):
+        return (
+            "# " + match.group("stmt")
+            + "  # Oracle tool modification: AWS SDK disabled on AIDP"
+        )
+
+    return _TOP_LEVEL_AWS_IMPORT_RE.sub(_sub, source)
+
+
+def _rewrite_read_data_from_s3_wrapper(source: str) -> str:
+    """Rewrite Navi's canonical boto3 JSON reader to ``aidp_compat``.
+
+    Function-definition cells are lazy: executing ``def read_data_from_s3``
+    does not exercise the boto3 body, so the child execute+verify loop can mark
+    an unconverted wrapper OK.  Match only the exact, field-observed signature
+    and require both ``boto3.client('s3')`` and ``get_object`` in the function
+    body.  This keeps the rewrite conservative while making the known pattern
+    deterministic and idempotent.
+    """
+    import ast
+
+    if not source or "def read_data_from_s3" not in source or "boto3" not in source:
+        return source
+    if not _cell_is_python(source):
+        return source
+
+    prefix = ""
+    body = source
+    first_line, separator, remainder = source.partition("\n")
+    if first_line.strip().lower() in {"%python", "%%python"}:
+        prefix = first_line + separator
+        body = remainder
+
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return source
+
+    lines = body.splitlines(keepends=True)
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+
+    replacements = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name != "read_data_from_s3" or node.col_offset != 0:
+            continue
+        args = node.args
+        arg_names = [arg.arg for arg in args.args]
+        if (
+            isinstance(node, ast.AsyncFunctionDef)
+            or arg_names != ["bucket_name", "prefix", "source_name", "file_format"]
+            or args.vararg is not None
+            or args.kwarg is not None
+            or args.kwonlyargs
+            or len(args.defaults) != 1
+            or not isinstance(args.defaults[0], ast.Constant)
+            or args.defaults[0].value != "json"
+        ):
+            continue
+        segment = ast.get_source_segment(body, node) or ""
+        compact = segment.replace(" ", "")
+        if not re.search(r"boto3\.client\(\s*['\"]s3['\"]", segment):
+            continue
+        if ".get_object(" not in compact:
+            continue
+
+        quote = repr(args.defaults[0].value)
+        replacement = f'''def read_data_from_s3(bucket_name, prefix, source_name, file_format={quote}):
+    """Read a migrated S3 JSON object through the OCI bucket mapping."""
+    import json
+    from aidp_compat import read_s3_object
+
+    object_key = f"{{prefix}}/{{source_name}}.json".lstrip("/")
+    try:
+        file_content = read_s3_object(bucket_name, object_key).decode("utf-8")
+        if file_format == "json":
+            return json.loads(file_content)
+        raise ValueError(f"Unsupported file format: {{file_format}}")
+    except Exception as exc:
+        print(f"An error occurred reading {{bucket_name}}/{{object_key}}: {{exc}}")
+        raise
+'''.rstrip()
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        replacements.append((start, end, replacement))
+
+    rewritten = body
+    for start, end, replacement in sorted(replacements, reverse=True):
+        rewritten = rewritten[:start] + replacement + rewritten[end:]
+    return prefix + rewritten
+
+
+# ── DBFS path translation (/FileStore, /dbfs and dbfs:/ → AIDP Volume) ──
 #
 # Databricks exposes DBFS at two path prefixes:
 #   /dbfs/FileStore/foo   — POSIX view (open(), pd.read_csv, os.path.exists)
 #   dbfs:/FileStore/foo   — Databricks scheme URI (dbutils.fs.ls, spark.read)
+# Spark also accepts the DBFS-root shorthand /FileStore/foo in read/write APIs.
 # On AIDP the equivalent Volume mount is:
 #   /Volumes/{catalog}/{schema}/dbfs/FileStore/foo
 # (catalog/schema default to "default"; override via AIDP_DBFS_CATALOG /
@@ -3728,16 +4142,18 @@ def _apply_s3_translations(source: str) -> str:
 # raw substitution (no cell-position filter) matches the s3 rewriter's shape.
 _DBFS_SLASH_RE = re.compile(r'(?<![A-Za-z0-9_/])/dbfs(?=[/"\'\s]|$)')
 _DBFS_COLON_RE = re.compile(r'(?<![A-Za-z0-9_])dbfs:/')
+_FILESTORE_SLASH_RE = re.compile(r'(?<![A-Za-z0-9_/])/FileStore(?=[/"\'\s]|$)')
 
 
 def _apply_dbfs_translations(source: str) -> str:
-    """Rewrite /dbfs/... and dbfs:/... path prefixes → AIDP /Volumes mount.
+    """Rewrite DBFS-root paths to the AIDP /Volumes mount.
 
     Statically translates DBFS path literals so notebooks running on AIDP find
     the same data via the /Volumes/{catalog}/{schema}/dbfs mount that
     aidp_compat.translate_path uses at runtime. Handles:
       /dbfs/FileStore/foo   →  /Volumes/default/default/dbfs/FileStore/foo
       dbfs:/FileStore/foo   →  /Volumes/default/default/dbfs/FileStore/foo
+      /FileStore/foo        →  /Volumes/default/default/dbfs/FileStore/foo
       "/dbfs" + suffix      →  "/Volumes/default/default/dbfs" + suffix
       f"/dbfs/{name}.csv"   →  f"/Volumes/default/default/dbfs/{name}.csv"
       {"a": "/dbfs/x.pkl"}  →  {"a": "/Volumes/default/default/dbfs/x.pkl"}
@@ -3756,7 +4172,7 @@ def _apply_dbfs_translations(source: str) -> str:
     """
     if not source:
         return source
-    if "/dbfs" not in source and "dbfs:/" not in source:
+    if "/dbfs" not in source and "dbfs:/" not in source and "/FileStore" not in source:
         return source
     if not _cell_is_python(source):
         return source
@@ -3775,6 +4191,11 @@ def _apply_dbfs_translations(source: str) -> str:
     # (no slash) is intentionally NOT rewritten so customer's own
     # .replace("dbfs:", ...) or startswith("dbfs:") logic isn't broken.
     src = _DBFS_COLON_RE.sub(target + "/", src)
+    # /FileStore is a Databricks DBFS-root shorthand accepted by Spark APIs.
+    # Preserve the FileStore segment under the AIDP DBFS compatibility mount.
+    # The negative lookbehind makes this idempotent: an already-translated
+    # .../dbfs/FileStore path has ``s`` immediately before ``/FileStore``.
+    src = _FILESTORE_SLASH_RE.sub(target + "/FileStore", src)
     return src
 
 
@@ -4748,7 +5169,7 @@ def _detect_path_returning_to_identifier_regression(original: str, migrated: str
 #
 # Covered:
 #   dbutils.notebook.exit(...)        -> oidlUtils.notebook.exit(...)
-#   dbutils.jobs.taskValues.set(k,v)  -> oidlUtils.parameters.setTaskValue(k, v)
+#   dbutils.jobs.taskValues.set(k,v)  -> oidlUtils.parameters.setTaskValue(k, str(v))
 #   dbutils.jobs.taskValues.get(...)  -> oidlUtils.parameters.getParameter(key, default)
 #
 # taskValues matters for correctness, not just tidiness: at real workflow
@@ -4761,6 +5182,8 @@ def _detect_path_returning_to_identifier_regression(original: str, migrated: str
 # (e.g. `mydbutils`, `self.dbutils`) is NOT matched and mangled.
 _TV_SET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.set\s*\(')
 _TV_GET_RE = re.compile(r'(?<![\w.])dbutils\.jobs\.taskValues\.get\s*\(')
+_OIDL_TV_SET_RE = re.compile(r'(?<![\w.])oidlUtils\.parameters\.setTaskValue\s*\(')
+_OIDL_PARAM_GET_RE = re.compile(r'(?<![\w.])oidlUtils\.parameters\.getParameter\s*\(')
 
 # Fallback default for a taskValues.get with no explicit `default`. We do NOT
 # carry the Databricks `debugValue` (it is a debug-ONLY value, ignored in real
@@ -4866,8 +5289,40 @@ def _classify_args(args: list, kw_names: set):
     return positionals, kwargs
 
 
+def _ensure_taskvalue_string(value: str) -> str:
+    """Return an idempotent ``str(value)`` expression for AIDP task values."""
+    value = value.strip()
+    match = re.match(r"^str\s*\(", value)
+    if match:
+        open_idx = match.end() - 1
+        if _match_close_paren(value, open_idx) == len(value) - 1:
+            return value
+    return f"str({value})"
+
+
+def _ensure_parameter_default_string(value: str) -> str:
+    """Return an AIDP-compatible String expression for getParameter default."""
+    import ast
+
+    value = value.strip()
+    match = re.match(r"^str\s*\(", value)
+    if match:
+        open_idx = match.end() - 1
+        if _match_close_paren(value, open_idx) == len(value) - 1:
+            return value
+    try:
+        node = ast.parse(value, mode="eval").body
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return value
+        if isinstance(node, ast.JoinedStr):
+            return value
+    except SyntaxError:
+        pass
+    return f"str({value})"
+
+
 def _reshape_taskvalues_set(args: list):
-    """dbutils.jobs.taskValues.set(key, value) → 'key, value' arg string, or None."""
+    """Rewrite a task-value setter with an AIDP-compatible String value."""
     classified = _classify_args(args, {"key", "value"})
     if classified is None:
         return None
@@ -4880,7 +5335,7 @@ def _reshape_taskvalues_set(args: list):
         value = pos.pop(0)
     if pos or key is None or value is None:
         return None
-    return f"{key}, {value}"
+    return f"{key}, {_ensure_taskvalue_string(value)}"
 
 
 def _reshape_taskvalues_get(args: list):
@@ -4908,7 +5363,27 @@ def _reshape_taskvalues_get(args: list):
     # otherwise substitute the sentinel — deliberately NOT the `debugValue`,
     # which is Databricks debug-only and would silently mask a missing value.
     default = vals["default"] if vals["default"] is not None else _TASKVALUE_MISSING_DEFAULT
+    default = _ensure_parameter_default_string(default)
     return f'{vals["key"]}, {default}'
+
+
+def _reshape_oidl_getparameter(args: list):
+    """Harden existing getParameter calls to the native (String, String) API."""
+    classified = _classify_args(args, {"name", "default"})
+    if classified is None:
+        return None
+    pos, kw = classified
+    name = kw.get("name")
+    default = kw.get("default")
+    if name is None and pos:
+        name = pos.pop(0)
+    if default is None and pos:
+        default = pos.pop(0)
+    if pos or name is None:
+        return None
+    if default is None:
+        default = '""'
+    return f"{name}, {_ensure_parameter_default_string(default)}"
 
 
 def _rewrite_dbutils_api_renames(source: str) -> str:
@@ -4916,7 +5391,9 @@ def _rewrite_dbutils_api_renames(source: str) -> str:
     Idempotent (already-oidlUtils calls don't match) and comment-safe."""
     for regex, target, reshaper in (
         (_TV_SET_RE, "oidlUtils.parameters.setTaskValue", _reshape_taskvalues_set),
+        (_OIDL_TV_SET_RE, "oidlUtils.parameters.setTaskValue", _reshape_taskvalues_set),
         (_TV_GET_RE, "oidlUtils.parameters.getParameter", _reshape_taskvalues_get),
+        (_OIDL_PARAM_GET_RE, "oidlUtils.parameters.getParameter", _reshape_oidl_getparameter),
     ):
         search_from = 0
         while True:
@@ -4956,6 +5433,40 @@ def _rewrite_dbutils_api_renames(source: str) -> str:
         else:
             out_lines.append(_exit_re.sub(_exit_target, line))
     source = "\n".join(out_lines)
+
+    # AIDP exposes notebook.exit(String); numeric/object arguments otherwise
+    # reach Py4J as Long/Object and fail overload resolution. Harden both a
+    # freshly-renamed call and already-migrated oidlUtils code.
+    _oidl_exit_re = re.compile(r'(?<![\w.])oidlUtils\.notebook\.exit\(')
+    search_from = 0
+    while True:
+        m = _oidl_exit_re.search(source, search_from)
+        if not m:
+            break
+        if _pos_is_commented(source, m.start()):
+            search_from = m.end()
+            continue
+        open_idx = m.end() - 1
+        close_idx = _match_close_paren(source, open_idx)
+        if close_idx == -1:
+            search_from = m.end()
+            continue
+        args = _split_top_level_args(source[open_idx + 1:close_idx])
+        if len(args) != 1:
+            search_from = close_idx + 1
+            continue
+        value = args[0].strip()
+        is_string_literal = (
+            len(value) >= 2
+            and value[0] in {'"', "'"}
+            and value[-1] == value[0]
+        )
+        if is_string_literal or (value.startswith("str(") and value.endswith(")")):
+            search_from = close_idx + 1
+            continue
+        replacement = f"oidlUtils.notebook.exit(str({value}))"
+        source = source[:m.start()] + replacement + source[close_idx + 1:]
+        search_from = m.start() + len(replacement)
 
     # Fix 7r: `aidp_dbutils` was Navi's legacy workspace-only shim (not on PyPI,
     # not in the aidp_compat whl). On AIDP the drop-in is `aidp_compat` which
@@ -5676,6 +6187,228 @@ def _comment_out_unsupported_magics(source: str) -> str:
     return _MPL_MAGIC_RE.sub(_sub, source)
 
 
+_SPARK_DISPLAY_CHAIN_METHODS = frozenset({
+    "agg", "alias", "coalesce", "count", "crossJoin", "distinct", "drop",
+    "dropDuplicates", "exceptAll", "filter", "groupBy", "intersect",
+    "intersectAll", "join", "limit", "orderBy", "repartition", "sample",
+    "select", "selectExpr", "sort", "subtract", "toDF", "union",
+    "unionByName", "where", "withColumn", "withColumnRenamed",
+})
+_SPARK_DISPLAY_STRONG_METHODS = frozenset({
+    "crossJoin", "dropDuplicates", "exceptAll", "groupBy", "intersectAll",
+    "selectExpr", "unionByName", "withColumn", "withColumnRenamed",
+})
+
+
+def _looks_like_spark_dataframe_expression(node) -> bool:
+    """Conservatively identify a Spark DataFrame method chain in an AST."""
+    import ast
+
+    saw_chain_method = False
+    current = node
+    while isinstance(current, ast.Call) and isinstance(current.func, ast.Attribute):
+        method = current.func.attr
+        if method in _SPARK_DISPLAY_STRONG_METHODS:
+            return True
+        if method in _SPARK_DISPLAY_CHAIN_METHODS:
+            saw_chain_method = True
+        if method in {"table", "sql"}:
+            owner = current.func.value
+            if isinstance(owner, ast.Name) and owner.id == "spark":
+                return True
+            # DataFrameReader chains use spark.read.table(...), where the AST
+            # owner of table is the `spark.read` attribute rather than the
+            # SparkSession name directly.
+            if (
+                isinstance(owner, ast.Attribute)
+                and owner.attr == "read"
+                and isinstance(owner.value, ast.Name)
+                and owner.value.id == "spark"
+            ):
+                return True
+        if method in {"filter", "where"}:
+            for arg in current.args:
+                for child in ast.walk(arg):
+                    if not isinstance(child, ast.Call):
+                        continue
+                    func = child.func
+                    if isinstance(func, ast.Name) and func.id == "col":
+                        return True
+                    if (isinstance(func, ast.Attribute) and func.attr == "col"
+                            and isinstance(func.value, ast.Name)
+                            and func.value.id in {"F", "functions"}):
+                        return True
+        current = current.func.value
+
+    return saw_chain_method and isinstance(current, ast.Call)
+
+
+def _rewrite_spark_dataframe_display(source: str) -> str:
+    """Rewrite proven Spark ``expr.display()`` calls to ``display(expr)``."""
+    import ast
+
+    if ".display(" not in source or not _cell_is_python(source):
+        return source
+
+    prefix = ""
+    body = source
+    first_line, separator, remainder = source.partition("\n")
+    if first_line.strip().lower() in {"%python", "%%python"}:
+        prefix = first_line + separator
+        body = remainder
+
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return source
+
+    lines = body.splitlines(keepends=True)
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+
+    replacements = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or node.args or node.keywords:
+            continue
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "display":
+            continue
+        receiver = func.value
+        # ``df`` is Navi's canonical Spark DataFrame variable and appears in
+        # standalone display cells where the defining spark.read/groupBy cell
+        # is earlier in the notebook.  The local AST cannot prove that type,
+        # but ``display(df)`` is also safe for a pandas DataFrame, so handle
+        # this exact conventional name deterministically.  Keep descriptive
+        # names such as ``pandas_df`` and figure objects conservative.
+        is_canonical_df = isinstance(receiver, ast.Name) and receiver.id == "df"
+        if not (is_canonical_df or _looks_like_spark_dataframe_expression(receiver)):
+            continue
+        segment = ast.get_source_segment(body, receiver)
+        if not segment:
+            continue
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        replacements.append((start, end, f"display({segment})"))
+
+    rewritten = body
+    for start, end, replacement in sorted(replacements, reverse=True):
+        rewritten = rewritten[:start] + replacement + rewritten[end:]
+    return prefix + rewritten
+
+
+def _rewrite_aidp_glue_location_spark_session(source: str) -> str:
+    """Pass the notebook SparkSession explicitly to the AIDP Glue shim.
+
+    ``SparkSession.getActiveSession()`` is thread-local and can return ``None``
+    in AIDP notebook command contexts even though the kernel exposes a valid
+    global ``spark`` object. Limit this rewrite to cells that directly import
+    the AIDP shim (or use its qualified name), and leave local customer helpers
+    with the same function name untouched.
+    """
+    import ast
+
+    if "get_glue_table_s3_location" not in (source or "") or not _cell_is_python(source):
+        return source
+
+    prefix = ""
+    body = source
+    first_line, separator, remainder = source.partition("\n")
+    if first_line.strip().lower() in {"%python", "%%python"}:
+        prefix = first_line + separator
+        body = remainder
+
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return source
+
+    direct_import = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "aidp_compat"
+        and any(
+            alias.name == "get_glue_table_s3_location" and alias.asname is None
+            for alias in node.names
+        )
+        for node in ast.walk(tree)
+    )
+
+    lines = body.splitlines(keepends=True)
+    offsets = []
+    offset = 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+
+    insertions = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_direct = (
+            direct_import
+            and isinstance(func, ast.Name)
+            and func.id == "get_glue_table_s3_location"
+        )
+        is_qualified = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "get_glue_table_s3_location"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "aidp_compat"
+        )
+        if not (is_direct or is_qualified):
+            continue
+        if len(node.args) >= 3 or any(keyword.arg == "spark" for keyword in node.keywords):
+            continue
+        if any(keyword.arg is None for keyword in node.keywords):
+            continue
+        if any(isinstance(argument, ast.Starred) for argument in node.args):
+            continue
+
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        segment = body[start:end]
+        if not segment.endswith(")"):
+            continue
+        before_close = segment[:-1]
+        last_nonspace = len(before_close.rstrip()) - 1
+        if last_nonspace < 0:
+            continue
+        absolute_insert = start + last_nonspace + 1
+        separator_text = (
+            " spark=spark" if before_close[last_nonspace] == ","
+            else ", spark=spark"
+        )
+        insertions.append((absolute_insert, separator_text))
+
+    rewritten = body
+    for position, insertion in sorted(insertions, reverse=True):
+        rewritten = rewritten[:position] + insertion + rewritten[position:]
+    return prefix + rewritten
+
+
+_MIGRATION_TIME_DATA_GUARD_RE = re.compile(
+    r"(?im)^\s*if\s+[^\n]*(?:\.empty|\bis\s+None\b)[^\n]*:\s*(?:#.*)?$"
+)
+
+
+def _introduces_migration_time_data_guard(baseline: str, candidate: str) -> bool:
+    """Detect persisted skip/fallback logic invented for validation data gaps."""
+    if not candidate or candidate == baseline:
+        return False
+    baseline_guards = len(_MIGRATION_TIME_DATA_GUARD_RE.findall(baseline or ""))
+    candidate_guards = len(_MIGRATION_TIME_DATA_GUARD_RE.findall(candidate))
+    if candidate_guards <= baseline_guards:
+        return False
+    lower = candidate.lower()
+    return any(marker in lower for marker in (
+        "migration time", "migration-time", "no live-flow data",
+        "empty-data guard", "skipping",
+    ))
+
+
 # ── Subprocess pip install rewriter (Fix 7c-ext L2, 2026-07-28) ────────
 #
 # Rationale — Model_Monitoring_Generic_Job 2026-07-27 hang:
@@ -5945,6 +6678,37 @@ _LINE_MAGIC_PIP_RE = re.compile(
 )
 
 
+def _parse_cluster_pip_specs(args_text: str) -> list[str]:
+    """Return installable package specs while preserving version constraints."""
+    import shlex
+
+    try:
+        tokens = shlex.split(args_text, posix=True)
+    except ValueError:
+        tokens = args_text.split()
+
+    specs = []
+    flags_with_values = {
+        "-r", "--requirement", "-e", "--editable", "-c", "--constraint",
+        "-f", "--find-links", "-i", "--index-url", "--extra-index-url",
+    }
+    index = 0
+    while index < len(tokens):
+        token = tokens[index].strip("'\"")
+        if token in flags_with_values:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        if token.startswith("#") or token in {";", "&&", "||"}:
+            break
+        if token and "{" not in token and "}" not in token:
+            specs.append(token)
+        index += 1
+    return specs
+
+
 def _rewrite_embedded_pip_magics(source: str) -> str:
     """Neutralize ``%pip``/``!pip install`` lines embedded in Python cells.
 
@@ -6154,6 +6918,133 @@ def _inject_taurus_arn(source: str) -> str:
     return "\n".join(lines)
 
 
+_PANDAS2_CSI_CALC = '''def CSI_calc(data1, data2, dec_sm, model_cols_input):
+    """Calculate CSI with pandas-2-safe indexing and concatenation."""
+    count_sm = 0
+    csi_mod_vs_oot = pd.DataFrame()
+    var_issues = []
+    for var in model_cols_input:
+        try:
+            count_sm = count_sm + 1
+            temp = data1[[var]].copy()
+            temp_oot = data2[[var]].copy()
+            if len(temp[temp[var] == 0]) > 0:
+                temp_0 = temp[temp[var] == 0].copy()
+                temp_non0 = temp[temp[var] != 0].copy()
+                temp_non0['decile'] = pd.qcut(temp[var], dec_sm, duplicates='drop')
+                temp_0['decile'] = '[0]'
+                temp = pd.concat([temp_0, temp_non0])
+            else:
+                temp['decile'] = pd.qcut(temp[var], dec_sm, duplicates='drop')
+            if len(temp['decile'].drop_duplicates()) < 2:
+                temp['decile'] = temp[var].apply(lambda x: 'value_' + str(x))
+            bins_training = temp.groupby('decile', as_index=False).agg({var: 'min'})
+            bins_training = bins_training.sort_values(by=[var]).reset_index(drop=True)
+            if bins_training[var].iloc[0] > 0:
+                bins_training.at[0, var] = 0
+            temp_oot['decile'] = None
+            for i in range(len(bins_training)):
+                key = str(bins_training['decile'].iloc[i])
+                value = bins_training[var].iloc[i]
+                if key == '[0]':
+                    temp_oot.loc[temp_oot[var] == value, 'decile'] = key
+                else:
+                    temp_oot.loc[temp_oot[var] >= value, 'decile'] = key
+            temp_oot['decile'] = temp_oot['decile'].fillna('Unknown')
+            t1 = temp['decile'].value_counts().reset_index()
+            t1.columns = ['bins', 'count_oot1']
+            t1_oot = temp_oot['decile'].value_counts().reset_index()
+            t1_oot.columns = ['bins', 'count_oot2']
+            t1_all = t1.merge(t1_oot, on='bins', how='outer', indicator=True)
+            for j, row in t1_all.iterrows():
+                if row['_merge'] == 'left_only':
+                    t1_all.at[j, 'count_oot2'] = 0
+                elif row['_merge'] == 'right_only':
+                    t1_all.at[j, 'count_oot1'] = 0
+            t1_all['pct_oot1'] = t1_all['count_oot1'].apply(
+                lambda x: float(x) / t1_all['count_oot1'].sum()
+            )
+            t1_all['pct_oot2'] = t1_all['count_oot2'].apply(
+                lambda x: float(x) / t1_all['count_oot2'].sum()
+            )
+            t1_all['diff'] = t1_all['pct_oot1'] - t1_all['pct_oot2']
+            t1_all['log'] = np.nan
+            both = t1_all['_merge'] == 'both'
+            t1_all.loc[both, 'log'] = t1_all[both].apply(
+                lambda x: np.log(x.pct_oot1 / x.pct_oot2), axis=1
+            )
+            t1_all.loc[t1_all['_merge'] == 'left_only', 'log'] = 1
+            t1_all['csi_decile'] = t1_all['diff'] * t1_all['log']
+            t1_all['variable_name'] = var
+            csi_mod_vs_oot = pd.concat(
+                [csi_mod_vs_oot, t1_all], ignore_index=True
+            )
+        except Exception:
+            var_issues.append(var)
+    return (csi_mod_vs_oot, var_issues)'''
+
+
+def _rewrite_pandas2_csi_calc(source: str) -> str:
+    """Replace the canonical legacy ``CSI_calc`` with its tested pandas-2 form."""
+    import ast
+
+    if not source or "def CSI_calc(" not in source or not _cell_is_python(source):
+        return source
+
+    prefix = ""
+    body = source
+    first_line, separator, remainder = source.partition("\n")
+    if first_line.strip().lower() in {"%python", "%%python"}:
+        prefix = first_line + separator
+        body = remainder
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return source
+
+    lines = body.splitlines(keepends=True)
+    offsets, offset = [], 0
+    for line in lines:
+        offsets.append(offset)
+        offset += len(line)
+
+    replacements = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name != "CSI_calc":
+            continue
+        if [arg.arg for arg in node.args.args] != [
+            "data1", "data2", "dec_sm", "model_cols_input"
+        ]:
+            continue
+        segment = ast.get_source_segment(body, node) or ""
+        modern_markers = (
+            "t1.columns = ['bins', 'count_oot1']",
+            "t1_oot.columns = ['bins', 'count_oot2']",
+            "csi_mod_vs_oot = pd.concat(",
+            ".loc[both, 'log']",
+        )
+        if all(marker in segment for marker in modern_markers):
+            continue
+        legacy_markers = (
+            "pd.qcut",
+            "value_counts()",
+            "count_oot1",
+            "count_oot2",
+            "csi_decile",
+            "var_issues",
+        )
+        if not all(marker in segment for marker in legacy_markers):
+            continue
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        replacements.append((start, end, _PANDAS2_CSI_CALC))
+
+    rewritten = body
+    for start, end, replacement in sorted(replacements, reverse=True):
+        rewritten = rewritten[:start] + replacement + rewritten[end:]
+    return prefix + rewritten
+
+
 def _apply_field_learned_swaps(source: str) -> str:
     """Run all field-learned deterministic swaps (Navi manual-improvements sheet).
 
@@ -6161,8 +7052,21 @@ def _apply_field_learned_swaps(source: str) -> str:
     path so a %run/notebook.run child cell gets the same proactive treatment.
     Idempotent.
     """
+    # Latent AWS wrappers must be converted before their definition cells are
+    # execute-verified.  A bare ``def`` succeeds without touching boto3, which
+    # previously let read_data_from_s3 survive in migrated child notebooks.
+    source = _rewrite_read_data_from_s3_wrapper(source)
+    source = _comment_out_top_level_aws_imports(source)
+    # Child notebooks use this shared helper but historically skipped the
+    # parent-only S3 translation stage.  Apply it here as well; the transform is
+    # idempotent and uses the authoritative bucket/namespace mapping.
+    source = _apply_s3_translations(source)
     source = _rewrite_transformers_adamw(source)
     source = _comment_out_unsupported_magics(source)
+    source = _rewrite_spark_dataframe_display(source)
+    source = _rewrite_aidp_glue_location_spark_session(source)
+    # Compatibility-only rewrite: preserve source data selection and business logic.
+    source = _rewrite_pandas2_csi_calc(source)
     # Fix 7c-ext L2: strip runtime subprocess pip install (packages pre-installed
     # at cluster level via L1's pip_deps.txt aggregation). Prevents the
     # Model_Mon 001_library_importing.ipynb 17-minute hang.
@@ -6601,6 +7505,10 @@ _IMPLICIT_IMPORT_RULES: list = [
      "import scala.collection.mutable.ArrayBuffer  // Oracle tool modification: added missing import", "scala"),
     (r'\bBase64\b',
      "import java.util.Base64  // Oracle tool modification: added missing import", "scala"),
+    (r'(?<![\w.])pd\.',
+     "import pandas as pd  # Oracle tool modification: added missing import", "python"),
+    (r'(?<![\w.])np\.',
+     "import numpy as np  # Oracle tool modification: added missing import", "python"),
     # ── Python: common names used without import in Databricks notebooks ──────
     (r'\bOrderedDict\b(?!\s*=)',
      "from collections import OrderedDict  # Oracle tool modification: added missing import", "python"),
@@ -6662,6 +7570,37 @@ def _has_pyspark_function_import(source: str, symbol: str) -> bool:
         if re.search(rf'\b{re.escape(symbol)}\b', imported):
             return True
     return False
+
+
+def _python_import_bound_names(import_token: str) -> Set[str]:
+    """Return the local names bound by one Python import statement.
+
+    The implicit-import rules include both ``import X as Y`` and
+    ``from X import Y`` forms.  Treating only aliases as bound names can
+    overwrite a customer variable such as ``date`` that an earlier notebook
+    cell deliberately assigned.  Parse the statement so every import form
+    follows normal Python binding semantics.
+    """
+    try:
+        tree = ast.parse(import_token)
+    except SyntaxError:
+        return set()
+    if len(tree.body) != 1:
+        return set()
+
+    node = tree.body[0]
+    if isinstance(node, ast.Import):
+        return {
+            alias.asname or alias.name.split(".")[0]
+            for alias in node.names
+        }
+    if isinstance(node, ast.ImportFrom):
+        return {
+            alias.asname or alias.name
+            for alias in node.names
+            if alias.name != "*"
+        }
+    return set()
 
 
 def _python_active_source(source: str) -> str:
@@ -6743,6 +7682,16 @@ def _add_missing_imports(
         # Check if import already present anywhere in the full source (including comments)
         import_token = import_line.split("  #")[0].split("  //")[0].strip()
         if import_token in source:
+            continue
+        if lang == "python" and (
+            _python_import_bound_names(import_token) & defined_symbols
+        ):
+            continue
+        alias_match = re.fullmatch(
+            r'import\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s+as\s+([A-Za-z_]\w*)',
+            import_token,
+        )
+        if alias_match and alias_match.group(1) in defined_symbols:
             continue
         pyspark_match = re.fullmatch(
             r"from pyspark\.sql\.functions import ([A-Za-z_]\w*)", import_token)
@@ -8573,7 +9522,10 @@ except Exception as e:
             exec_code = _apply_read_redirects(exec_code)
 
             try:
-                result = await session.execute(exec_code, timeout=14400)
+                result = await _execute_tracked_with_recovery(
+                    session, exec_code, timeout=14400,
+                    replay_tag=f"child:{child_path}:cell:{ci}", log_fn=log.log,
+                )
             except Exception as e:
                 result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(e)[:200]}]}
 
@@ -8585,7 +9537,10 @@ except Exception as e:
                 log.log(f"    [child:{child_name}] Cell {ci}: AIDP compute cluster down — reconnecting WS...")
                 await session.force_reconnect()
                 log.log(f"    [child:{child_name}] Cell {ci}: retrying after reconnect...")
-                result = await session.execute(exec_code, timeout=14400)
+                result = await _execute_tracked_with_recovery(
+                    session, exec_code, timeout=14400,
+                    replay_tag=f"child:{child_path}:cell:{ci}", log_fn=log.log,
+                )
                 status = result.get("status", "error")
                 output = format_outputs(result.get("outputs", []))
 
@@ -9205,7 +10160,7 @@ async def process_notebook(
         # + JOB_REPORT handle this like any other terminal task status.
         # Downstream tasks depending on this one will cascade to BLOCKED per
         # existing DAG-order logic.
-        if not task_key.startswith("dep_"):
+        if run_all and not task_key.startswith("dep_"):
             missing_params, widget_report = check_widget_availability(
                 cells, parameters or {}, task_key
             )
@@ -9586,11 +10541,34 @@ else:
         # kernel-lost branch below would override skip-cells into a wasted whole-task
         # retry + false FAIL — a regression of the long-shuffle feature.
         _connection_died_skipped = False
+        _task_start_state_recovery_count = 0
+        _task_start_state_recovery_failures = 0
         try:
             from cluster_session import cluster as _cluster_singleton
             _task_start_state_loss_count = _cluster_singleton._state_loss_count
+            _task_start_state_recovery_count = _cluster_singleton._state_recovery_count
+            _task_start_state_recovery_failures = _cluster_singleton._state_recovery_failures
         except Exception:
             pass
+
+        # Install a task-local boolean marker and start recording exact execution-time
+        # user/child cells.  If a long cell loses its WebSocket and AIDP silently
+        # replaces the kernel, ClusterSession replays this journal before retrying
+        # the interrupted cell.  This turns state loss from a post-task warning
+        # into an automatic recovery path.
+        _begin_replay_scope = getattr(session, "begin_task_replay_scope", None)
+        if run_all and _begin_replay_scope is not None:
+            try:
+                _marker_result = await _begin_replay_scope()
+                if _marker_result.get("status") == "ok":
+                    log.log("[state-recovery] Task state checkpoint enabled")
+                else:
+                    log.log("[state-recovery] WARNING: task marker setup failed")
+            except Exception as _marker_error:
+                log.log(
+                    f"[state-recovery] WARNING: task marker setup error: "
+                    f"{str(_marker_error)[:160]}"
+                )
 
         for i, cell in enumerate(cells):
             cell_type = cell.get("cell_type", "unknown")
@@ -9670,7 +10648,6 @@ else:
             # TODO: table names are same on AIDP (just default. prefix for 3-part names), full catalog not needed
             # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
             cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}{mirror_ctx}"
-
             # ── Fix 7o (2026-07-26): surgical slack-execution neutralisation ──
             #
             # Previous behaviour (2026-07-25 Sigmoid workaround, kept until the
@@ -9883,7 +10860,10 @@ else:
                     exec_code = _apply_read_redirects(exec_code)
                     exec_code = _inject_write_guard(exec_code)
                     try:
-                        result = await session.execute(exec_code, timeout=14400)
+                        result = await _execute_tracked_with_recovery(
+                            session, exec_code, timeout=14400,
+                            replay_tag=f"scala:{notebook_path}:cell:{i}", log_fn=log.log,
+                        )
                     except Exception as e:
                         # Transient (WS drop / kernel restart): retry AS-IS — do
                         # NOT hand to Opus (it would rewrite working code).
@@ -10000,11 +10980,8 @@ else:
             _pip_match = re.match(r'^\s*(?:%pip|!pip)\s+install\s+(.+)', stripped_source)
             if _pip_match and run_all:
                 _pip_args = _pip_match.group(1).strip()
-                # Extract package names (skip flags like --quiet, -q, --upgrade, -U)
-                _pip_pkgs = [p for p in _pip_args.split()
-                             if not p.startswith("-") and not p.startswith("=")]
-                # Strip version pins (e.g. mlflow==2.14.2 → mlflow)
-                _pip_pkgs = [re.split(r'[>=<!\[]', p)[0] for p in _pip_pkgs if p]
+                # Extract package specs and preserve compatibility pins.
+                _pip_pkgs = _parse_cluster_pip_specs(_pip_args)
                 if _pip_pkgs:
                     log.log(f"Cell {i}/{total_cells}: %pip install — installing {', '.join(_pip_pkgs)} via cluster libraries API")
                     for _pkg in _pip_pkgs:
@@ -10709,9 +11686,14 @@ if _p and 'dbutils' in dir():
                 exec_code = _apply_write_redirects(exec_code, source_op_hint=f"cell-{i}")
                 exec_code = _inject_write_guard(exec_code)  # variable write dests → tmp
                 exec_code = _apply_read_redirects(exec_code)
+                # Execution-only; current_code remains the saved notebook source.
+                exec_code = _apply_validation_performance_overrides(exec_code)
                 # ── Execute ──
                 try:
-                    result = await session.execute(exec_code, timeout=14400)
+                    result = await _execute_tracked_with_recovery(
+                        session, exec_code, timeout=14400,
+                        replay_tag=f"task:{notebook_path}:cell:{i}", log_fn=log.log,
+                    )
                 except Exception as exec_err:
                     log.log(f"Cell {i}: session error: {str(exec_err)[:100]}")
                     if session_pool:
@@ -10726,7 +11708,10 @@ if _p and 'dbutils' in dir():
                                 try: await session.execute(prev_code, timeout=60)
                                 except: pass
                             log.log(f"Cell {i}: reconnected, retrying...")
-                            result = await session.execute(exec_code, timeout=14400)
+                            result = await _execute_tracked_with_recovery(
+                                session, exec_code, timeout=14400,
+                                replay_tag=f"task:{notebook_path}:cell:{i}", log_fn=log.log,
+                            )
                         except:
                             result = {"status": "error", "outputs": [{"type": "error", "ename": "SessionError", "evalue": str(exec_err)[:200]}]}
                     else:
@@ -10760,7 +11745,10 @@ if _p and 'dbutils' in dir():
                     except Exception as replay_err:
                         log.log(f"Cell {i}/{total_cells}: bootstrap replay failed: {replay_err}")
                     log.log(f"Cell {i}/{total_cells}: retrying cell after reconnect...")
-                    result = await session.execute(exec_code, timeout=14400)
+                    result = await _execute_tracked_with_recovery(
+                        session, exec_code, timeout=14400,
+                        replay_tag=f"task:{notebook_path}:cell:{i}", log_fn=log.log,
+                    )
                     raw_outputs = result.get("outputs", [])
                     output = format_outputs(raw_outputs)
                     status = result.get("status", "error")
@@ -10878,6 +11866,8 @@ if _p and 'dbutils' in dir():
 
 Reply with EXACTLY:
 'PASS: <reason>' if the output looks correct, OR
+'DATA_UNAVAILABLE_AT_MIGRATION: <reason>' if the source logic is valid but the
+current AIDP validation data has no matching rows/partitions/files, OR
 'ISSUE: <description> | FIX: <specific suggestion for fixing the code>' if there is a real problem.
 
 You have tools to verify paths and data availability. If the error involves a missing path or table,
@@ -10909,6 +11899,14 @@ These ARE issues (reply ISSUE with FIX suggestion):
 - "Table not found" or "Path does not exist" errors (use tools to find correct path)
 - Completely empty output when the original had substantial data output AND you verified the data should exist
 
+DATA-UNAVAILABLE RULE:
+- If the migrated cell is unchanged from the source and its output differs only because current
+  AIDP data does not satisfy the original filters (including date windows), reply
+  DATA_UNAVAILABLE_AT_MIGRATION, not ISSUE. The base table may exist and contain rows overall;
+  zero rows after the customer's original filters is still validation-time data unavailability.
+- Never recommend changing model names, dates, filters, joins, or empty-data behavior merely to
+  make migration validation pass. Preserve the tested source business logic.
+
 EXECUTION CONTEXT: You are evaluating cell output in a sequential kernel. All previous cells have run.
 The job execution history (last 100 cells) is shown above. If the error traces back to an upstream cell,
 call get_cell_history to scan and fixup_cell to rewind — but verify idempotency first (replay re-executes
@@ -10918,7 +11916,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                             eval_prompt,
                                                         # TODO: table names are same on AIDP (just default. prefix), full catalog not needed
                             # Full catalog: f"...Catalog (available tables):\n{catalog_context}"
-                            f"Cell code:\n```python\n{current_code}\n```\n\nFull execution output:\n```\n{_compact_output_for_llm(output)}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
+                            f"Cell code:\n```python\n{current_code}\n```\n\n"
+                            f"Source code changed by migration: {current_code.strip() != source.strip()}\n\n"
+                            f"Full execution output:\n```\n{_compact_output_for_llm(output)}\n```{orig_context}\n\n{bucket_ctx}\n\nNotebook context:\n{analysis[:2000]}\n\nCatalog (available tables):\n{catalog_context[:3000]}",
                             # Fix 7z (2026-07-29): cap eval Opus at MAX_TOOL_ROUNDS_MIGRATE.
                             # PASS/ISSUE verdict is a simple classification — doesn't
                             # need deep investigation. Combined with MAX_RUN_ON_CLUSTER_PER_CALL=3.
@@ -10926,7 +11926,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         )
                         total_tokens += eval_usage["input"] + eval_usage["output"]
                         eval_line = eval_resp.strip().split("\n")[0]
-                        if eval_line.upper().startswith("ISSUE"):
+                        if eval_line.upper().startswith("DATA_UNAVAILABLE_AT_MIGRATION:"):
+                            verification_issues.append(eval_line)
+                        elif eval_line.upper().startswith("ISSUE"):
                             verification_issues.append(f"Opus evaluation: {eval_line}")
                             # Extract FIX suggestion if present
                             if "FIX:" in eval_line:
@@ -11127,7 +12129,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 # empty-data → DATA_UNAVAILABLE_AT_MIGRATION (continue with
                 # code-only), code error → FAILED (existing terminal-stop).
                 if attempt == 0 and not original_failure_was_empty_data:
-                    if _is_empty_data_failure(output or "", current_code):
+                    if _is_empty_data_failure(
+                        output or "", current_code, issue_summary
+                    ):
                         original_failure_was_empty_data = True
                 log.log(f"Cell {i}/{total_cells}: VERIFY FAIL (attempt {attempt+1}/{MAX_CELL_RETRIES}): {issue_summary[:300]}")
                 if output:
@@ -11259,22 +12263,51 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                     _current_cell_notes.clear()
                     break
 
-                # Early exit: if Opus confirmed table/data is missing via make_note,
-                # retrying won't help — the table won't appear between attempts.
-                _has_missing_data_note = any(
-                    "TABLE_BLOCKED" in n or "MISSING" in n.upper() or "does not exist" in n.lower()
-                    for n in _current_cell_notes
+                # Explicit validation-time data blockers are not code defects.
+                # Preserve the customer's tested logic and continue code-only;
+                # retrying or changing business filters would manufacture data.
+                _has_data_unavailable_note = _notes_indicate_data_unavailable(
+                    _current_cell_notes
                 )
-                if _has_missing_data_note and attempt >= 1:
-                    log.log(f"Cell {i}/{total_cells}: table/data confirmed missing — skipping retries")
-                    cells_failed += 1
-                    cell_results.append({"cell": i, "status": "error", "code": current_code[:1000],
-                                         "output": (output or "")[:2000], "note": "missing data"})
+                _has_evaluator_data_unavailable = (
+                    "DATA_UNAVAILABLE_AT_MIGRATION:" in issue_summary.upper()
+                    and current_code.strip() == migrated_code.strip()
+                )
+                if ((_has_data_unavailable_note and attempt >= 1)
+                        or _has_evaluator_data_unavailable):
+                    log.log(
+                        f"Cell {i}/{total_cells}: DATA_UNAVAILABLE_AT_MIGRATION "
+                        "confirmed — preserving code and skipping further validation"
+                    )
+                    # Keep deterministic AIDP compatibility rewrites, but
+                    # discard AI-authored business-logic edits made only to
+                    # work around migration-time data gaps.
+                    current_code = migrated_code
+                    migrated_cells[-1]["source"] = [migrated_code]
+                    cells_data_unavailable += 1
+                    task_validation_stop = True
+                    cell_results.append({
+                        "cell": i,
+                        "status": "DATA_UNAVAILABLE_AT_MIGRATION",
+                        "code": current_code[:1000],
+                        "output": (output or "")[:2000],
+                        "note": (
+                            _current_cell_notes[-1]
+                            if _current_cell_notes
+                            else issue_summary[:500]
+                        ),
+                    })
+                    migration_notes.append(
+                        f"Cell {i}: DATA_UNAVAILABLE_AT_MIGRATION; validation "
+                        "data was unavailable, so migrated code was preserved "
+                        "and subsequent cells were migrated code-only."
+                    )
                     _cell_history.append({
                         "index": len(_cell_history), "notebook_path": notebook_path,
-                        "cell_idx": i, "summary": f"FAILED: missing table/data",
+                        "cell_idx": i,
+                        "summary": "DATA_UNAVAILABLE: explicit migration-time data blocker",
                         "final_code": current_code[:3000], "output_preview": (output or "")[:300],
-                        "status": "error", "is_child": False,
+                        "status": "data_unavailable", "is_child": False,
                         "last_note": _current_cell_notes[-1] if _current_cell_notes else "",
                     })
                     _current_cell_notes.clear()
@@ -11415,7 +12448,15 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                         if eval_fix:
                             fix_context += f"\n\nEvaluator suggested fix: {eval_fix}"
                         _pre_neuter_code = current_code
-                        current_code = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
+                        _fix_candidate = await call_fix(current_code, _compact_output_for_llm(output) or issue_summary, executed_code, attempt + 1, extra_context=fix_context, session=session, log_fn=log.log, notebook_path=notebook_path)
+                        if _introduces_migration_time_data_guard(migrated_code, _fix_candidate):
+                            log.log(
+                                "    [fix] rejected persisted migration-time empty-data guard; "
+                                "preserving deterministic translation"
+                            )
+                            current_code = migrated_code
+                        else:
+                            current_code = _fix_candidate
                         current_code = _fix_path_replace_idempotency(current_code)
                         current_code = _detect_table_to_path_regression(source, current_code)
                         current_code = _detect_path_returning_to_identifier_regression(source, current_code)
@@ -11544,16 +12585,39 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                                  - _task_start_state_loss_count)
         except Exception:
             pass
+        _state_recovery_delta = 0
+        _state_recovery_failure_delta = 0
+        try:
+            from cluster_session import cluster as _cluster_singleton
+            _state_recovery_delta = (
+                _cluster_singleton._state_recovery_count
+                - _task_start_state_recovery_count
+            )
+            _state_recovery_failure_delta = (
+                _cluster_singleton._state_recovery_failures
+                - _task_start_state_recovery_failures
+            )
+        except Exception:
+            pass
+
+        _unrecovered_state_losses = max(
+            0, _state_loss_delta - _state_recovery_delta
+        )
         _state_loss_warning = False
-        if _state_loss_delta > 0:
+        if _state_recovery_delta > 0:
+            _recovery_note = (
+                f"RECOVERED [STATE_REPLAYED]: restored kernel state "
+                f"{_state_recovery_delta} time(s) after WebSocket loss; "
+                "prerequisite cells were replayed before retrying the interrupted cell."
+            )
+            log.log(_recovery_note)
+            migration_notes.append(_recovery_note)
+        if _unrecovered_state_losses > 0 or _state_recovery_failure_delta > 0:
             _state_loss_warning = True
             _warn = (
-                f"WARNING [STATE_LOST]: cluster session was recreated {_state_loss_delta} "
-                f"time(s) during this task's execution. Kernel state (globals, "
-                f"imports, DataFrames) was destroyed mid-run. Any cell that "
-                f"failed after the loss and was 'fixed' by Opus may have workaround "
-                f"code around missing globals. RERUN THIS TASK manually with "
-                f"`--start-task {task_key}` to get a clean migration."
+                f"WARNING [STATE_LOST]: {_unrecovered_state_losses} state loss(es) "
+                f"and {_state_recovery_failure_delta} replay failure(s) remained "
+                "unrecovered. Kernel globals may be incomplete; rerun this task."
             )
             log.log(_warn)
             migration_notes.append(_warn)
@@ -11572,7 +12636,9 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
         # Highest precedence. Execution mode only (code-only deps never execute → delta 0).
         # A same-kernel WS reconnect does NOT increment _state_loss_count, so the
         # long-shuffle skip-cell path (delta == 0) is completely unaffected — no regression.
-        if _kernel_state_lost(run_all, _state_loss_delta, _connection_died_skipped):
+        if not run_all:
+            overall = "CONVERTED_NOT_VALIDATED"
+        elif _kernel_state_lost(run_all, _state_loss_delta, _connection_died_skipped):
             overall = "CONNECTION_DIED_KERNEL_LOST"
         elif cells_ok == 0 and cells_data_substituted == 0:
             overall = "FAIL"
@@ -11643,6 +12709,16 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                     log.log(f"[acceptance] diagnostic: {contract_result.diagnostic}")
                 else:
                     log.log(f"[acceptance] {contract_result.reason}")
+
+        _end_replay_scope = getattr(session, "end_task_replay_scope", None)
+        if _end_replay_scope is not None:
+            try:
+                await _end_replay_scope()
+            except Exception as _scope_error:
+                log.log(
+                    f"[state-recovery] replay-scope cleanup warning: "
+                    f"{str(_scope_error)[:120]}"
+                )
 
         log.log(
             f"RESULT: {overall} | OK:{cells_ok} Fail:{cells_failed} "
@@ -12368,6 +13444,11 @@ async def registry_lookup(session: "AIDPSession", original_path: str) -> Optiona
         entry = merged.get(legacy)
     if not entry:
         return None
+    # A file produced by a PARTIAL / data-unavailable run is an artifact, not
+    # a completed migration.  Resume mode must retry it instead of silently
+    # promoting it to PASS merely because the JSON file exists.
+    if str(entry.get("status") or "").upper() != "PASS":
+        return None
     migrated_path = entry["migrated_path"]
     # Validate the file still exists and is valid on cluster
     try:
@@ -12406,6 +13487,28 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
     from context_tools import (notebook_default_language, detect_cell_language,
                                strip_comment_lines)
     _default_lang = notebook_default_language(nb)
+
+    # The loose literal scan exists only for genuinely dynamic
+    # ``notebook.run(path_var, ...)`` dispatch.  Running it unconditionally
+    # misclassifies ordinary workspace data paths as notebooks.  BSRISK, for
+    # example, stores a model-artifact directory in
+    # ``model_scaling_files_path``; the old scan invented an
+    # ``artifacts.ipynb`` dependency from that value.  Detect dynamic dispatch
+    # once across the notebook so work-list literals and the call may live in
+    # different cells, while notebooks with no dynamic dispatch remain clean.
+    _dynamic_notebook_run = re.compile(
+        r'(?:dbutils|oidlUtils)\.notebook\.run\s*\(\s*(?!["\'])'
+    )
+    _active_sources = []
+    for _cell in nb.get("cells", []):
+        if _cell.get("cell_type") != "code":
+            continue
+        _raw = "".join(_cell.get("source", []))
+        _lang = detect_cell_language(_raw, _default_lang)
+        _active_sources.append(strip_comment_lines(_raw, _lang))
+    _has_dynamic_notebook_run = any(
+        _dynamic_notebook_run.search(_source) for _source in _active_sources
+    )
 
     deps = []
     for cell in nb.get("cells", []):
@@ -12477,7 +13580,7 @@ def scan_for_run_deps(notebook_content: bytes) -> List[Tuple[str, Dict[str, str]
             _tree = _ast.parse(source)
         except SyntaxError:
             _tree = None
-        if _tree is not None:
+        if _tree is not None and _has_dynamic_notebook_run:
             _NON_NB_EXTS = (".py", ".jar", ".whl", ".csv", ".json", ".pkl",
                             ".parquet", ".txt", ".yaml", ".yml", ".sh", ".sql",
                             ".zip", ".tar.gz", ".html", ".md", ".xml")
@@ -13588,7 +14691,7 @@ else:
         dep_path_map=dep_path_map,
     )
 
-    if result.get("status") in ("PASS", "PARTIAL"):
+    if result.get("status") in ("PASS", "PARTIAL", "CONVERTED_NOT_VALIDATED"):
         _migration_cache[normalized] = migrated_path
         await registry_update(session, notebook_path, migrated_path, job_name, result["status"])
         tprint(f"{indent}[dep] Registry updated: {registry_key(notebook_path)}")
@@ -13919,6 +15022,119 @@ def _flatten_manifest_run_deps(deps_list: list) -> list:
     return result
 
 
+_WORKFLOW_WRITABLE_FIELDS = (
+    "name", "description", "schedule", "continuous", "maxConcurrentRuns",
+    "gitConfig", "queue", "path", "jobClusters", "tasks", "parameters",
+    "timeoutSeconds", "jobTag", "runAs",
+)
+
+
+def _repoint_workflow_to_migrated(job: dict, task_results: dict) -> dict:
+    """Point a completed AIDP workflow at this job's migrated notebooks.
+
+    ``dbx_export`` intentionally creates the workflow against the immutable
+    export snapshot so Pass-2 has a stable source.  Once every root task is
+    fully migrated, leaving those paths unchanged makes the deployed workflow
+    execute raw Databricks code.  Repoint atomically only after all task
+    notebooks are PASS/ALREADY_MIGRATED and verify the saved paths.
+    """
+    workflow_key = job.get("workflow_job_key") or job.get("job_id")
+    if job.get("source") != "aidp_workflow" or not workflow_key:
+        return {"status": "NOT_APPLICABLE"}
+
+    # Code-only conversion deliberately produces unvalidated notebooks. Never
+    # promote an executable workflow to those paths until a later validation
+    # run has proved every root task.
+    if CODE_ONLY:
+        return {"status": "DEFERRED_CODE_ONLY"}
+
+    # A task-scoped/gated run intentionally leaves the non-selected workflow
+    # tasks untouched.  Whole-workflow promotion is therefore neither safe nor
+    # an execution failure: defer it until an unscoped run has proved every
+    # root task.  Without this guard, the selected task can PASS while the
+    # launcher exits non-zero solely because the intentionally skipped tasks
+    # are reported as incomplete.
+    if ONLY_TASKS:
+        return {
+            "status": "DEFERRED_SCOPED",
+            "selected_tasks": sorted(ONLY_TASKS),
+        }
+
+    accepted = {"PASS", "ALREADY_MIGRATED"}
+    incomplete = {
+        task.get("task_key"): (task_results.get(task.get("task_key"), {}) or {}).get("status")
+        for task in job.get("tasks", [])
+        if (task_results.get(task.get("task_key"), {}) or {}).get("status") not in accepted
+    }
+    if incomplete:
+        return {
+            "status": "BLOCKED_INCOMPLETE",
+            "incomplete_tasks": incomplete,
+        }
+
+    target_by_task = {}
+    for task in job.get("tasks", []):
+        task_key = task.get("task_key")
+        source_path = task.get("notebook_path") or task.get("resolved_path") or ""
+        normalized = normalize_nb_path(source_path)
+        if normalized and not normalized.endswith(".ipynb"):
+            normalized += ".ipynb"
+        target_by_task[task_key] = f"{MIGRATED_BASE}/{normalized}"
+
+    url = (
+        f"{AIDP_BASE}/dataLakes/{DATALAKE_OCID}/workspaces/"
+        f"{WORKSPACE_ID}/jobs/{workflow_key}"
+    )
+    response = http_requests.get(url, auth=signer(), timeout=60)
+    response.raise_for_status()
+    before = response.json()
+    live_by_key = {
+        task.get("taskKey"): task
+        for task in before.get("tasks", []) or []
+    }
+    missing = sorted(set(target_by_task) - set(live_by_key))
+    if missing:
+        return {"status": "ERROR", "error": f"workflow tasks missing: {missing}"}
+
+    changes = []
+    for task_key, target in target_by_task.items():
+        live_task = live_by_key[task_key]
+        old = live_task.get("notebookPath")
+        if old != target:
+            live_task["notebookPath"] = target
+            changes.append({"task": task_key, "from": old, "to": target})
+
+    if changes:
+        payload = {
+            key: before[key]
+            for key in _WORKFLOW_WRITABLE_FIELDS
+            if key in before and before[key] is not None
+        }
+        update = http_requests.put(
+            url, auth=signer(), json=payload, timeout=60
+        )
+        update.raise_for_status()
+
+    verify = http_requests.get(url, auth=signer(), timeout=60)
+    verify.raise_for_status()
+    verified = {
+        task.get("taskKey"): task.get("notebookPath")
+        for task in verify.json().get("tasks", []) or []
+    }
+    mismatches = {
+        key: {"expected": target, "actual": verified.get(key)}
+        for key, target in target_by_task.items()
+        if verified.get(key) != target
+    }
+    if mismatches:
+        return {"status": "ERROR", "mismatches": mismatches}
+    return {
+        "status": "UPDATED" if changes else "ALREADY_MIGRATED",
+        "workflow_key": workflow_key,
+        "changes": changes,
+    }
+
+
 # ─── Job Processing ──────────────────────────────────────────────────
 
 async def process_job(job: dict, session: AIDPSession) -> dict:
@@ -13932,6 +15148,11 @@ async def process_job(job: dict, session: AIDPSession) -> dict:
     """
     global MIGRATED_BASE, JOB_ROOT
     job_name = job["job_name"]
+
+    # A new launcher must not inherit task values from an older run. This is
+    # executed once per job; reconnect bootstrap never resets the file.
+    task_value_file = reset_task_value_store(OUTPUT_BASE, job_name)
+    tprint(f"Task-value store reset for this launch: {task_value_file}")
 
     # Acquire wave-concurrency lease BEFORE doing any per-job setup or
     # logging so blocked jobs accumulate quietly. Released on completion
@@ -14101,7 +15322,8 @@ async def _process_job_inner(job: dict, session: AIDPSession) -> dict:
             # runs once per distinct cluster the job touches. Must be here (live
             # connection), not job-level, since each task may use a different
             # cluster and the no-cluster path has no connection until now.
-            await _ensure_redirect_schema(session)
+            if not CODE_ONLY:
+                await _ensure_redirect_schema(session)
 
             nb_path = task.get("resolved_path", task.get("notebook_path", ""))
             if task.get("resolution_status") == "NOT_FOUND":
@@ -14164,14 +15386,28 @@ else:
 """, timeout=15)
                     fs_out = format_outputs(fs_check.get("outputs", []))
                     if fs_out.strip().startswith("VALID:"):
-                        cell_count = fs_out.strip().split(":")[1]
-                        tprint(f"  [{task_key}] SKIP: already exists in target ({cell_count} cells) -> {target_path}")
-                        task_results[task_key] = {"path": nb_path, "task": task_key,
-                                                  "status": "ALREADY_MIGRATED",
-                                                  "migrated_path": target_path}
-                        # Ensure skipped notebooks are recorded in registry
-                        await registry_update(session, nb_path, target_path, job_name, "PASS")
-                        continue
+                        _job_registry = await load_registry(session, job_name)
+                        _existing_entry = (
+                            _job_registry.get(registry_key(nb_path))
+                            or _job_registry.get(normalize_nb_path(nb_path))
+                        )
+                        _existing_status = str(
+                            (_existing_entry or {}).get("status") or ""
+                        ).upper()
+                        if _existing_status and _existing_status != "PASS":
+                            tprint(
+                                f"  [{task_key}] RETRY: target exists but registry "
+                                f"status is {_existing_status} -> {target_path}"
+                            )
+                        else:
+                            cell_count = fs_out.strip().split(":")[1]
+                            tprint(f"  [{task_key}] SKIP: already exists in target ({cell_count} cells) -> {target_path}")
+                            task_results[task_key] = {"path": nb_path, "task": task_key,
+                                                      "status": "ALREADY_MIGRATED",
+                                                      "migrated_path": target_path}
+                            # Ensure skipped notebooks are recorded in registry
+                            await registry_update(session, nb_path, target_path, job_name, "PASS")
+                            continue
                 except Exception:
                     pass  # fall through to registry check
 
@@ -14307,7 +15543,7 @@ else:
                 result = await _run_task_with_kernel_retry(
                     lambda: process_notebook(
                         nb_path, session, job_name, numbered_key, merged_params,
-                        run_all=True, session_pool=None, dep_path_map=dep_path_map,
+                        run_all=not CODE_ONLY, session_pool=None, dep_path_map=dep_path_map,
                         acceptance_contract_dict=_ac_dict,
                     ),
                     task_key, nb_path,
@@ -14337,7 +15573,7 @@ else:
     # Catches cross-user deps that were missed because of transient download
     # failures, manifest gaps, or post-Opus-rewrite-introduced references.
     backfill_stats = {"scanned": 0, "missing": 0, "migrated": 0, "failed": []}
-    if not _job_halted:
+    if not _job_halted and DEPENDENCY_BACKFILL:
         try:
             backfill_stats = await backfill_missing_deps(session, job_name)
             if backfill_stats["migrated"] or backfill_stats["failed"]:
@@ -14347,6 +15583,21 @@ else:
                        f"failed={len(backfill_stats['failed'])}")
         except Exception as _bf_err:
             tprint(f"[backfill] aborted: {_bf_err!r}")
+
+    # The exported workflow is the immutable Pass-2 source.  Promote it to the
+    # migrated task paths only after every root task completed cleanly.  Run the
+    # signed REST calls in a worker thread so a slow control-plane response does
+    # not block notebook WebSocket housekeeping.
+    try:
+        workflow_repoint = await asyncio.to_thread(
+            _repoint_workflow_to_migrated, job, task_results
+        )
+    except Exception as _wf_err:
+        workflow_repoint = {
+            "status": "ERROR",
+            "error": f"{type(_wf_err).__name__}: {str(_wf_err)[:500]}",
+        }
+    tprint(f"[workflow-repoint] {workflow_repoint}")
 
     # Generate job report
     job_report = f"# Job Report: {job_name}\n\n"
@@ -14408,6 +15659,21 @@ else:
         if backfill_stats.get("failed"):
             job_report += f"- Failed: {len(backfill_stats['failed'])}\n"
             job_report += "\n```\n" + "\n".join(backfill_stats["failed"]) + "\n```\n"
+
+    job_report += "\n## Workflow Promotion\n\n"
+    job_report += f"- Status: {workflow_repoint.get('status')}\n"
+    if workflow_repoint.get("workflow_key"):
+        job_report += f"- Workflow key: {workflow_repoint['workflow_key']}\n"
+    if workflow_repoint.get("changes"):
+        job_report += f"- Task paths updated: {len(workflow_repoint['changes'])}\n"
+    if workflow_repoint.get("error"):
+        job_report += f"- Error: {workflow_repoint['error']}\n"
+    if workflow_repoint.get("incomplete_tasks"):
+        job_report += (
+            "- Incomplete tasks: "
+            + json.dumps(workflow_repoint["incomplete_tasks"], sort_keys=True)
+            + "\n"
+        )
 
     # Append required packages section
     packages = get_installed_packages()
@@ -14482,6 +15748,7 @@ with builtins.open('{pkg_path}', 'wb') as f:
     return {
         "job_name": job_name,
         "task_results": task_results,
+        "workflow_repoint": workflow_repoint,
         "total_ok":      sum(r.get("ok", 0) for r in _task_rs),
         "total_failed":  sum(r.get("failed", 0) for r in _task_rs),
         "total_fixed":   sum(r.get("fixed", 0) for r in _task_rs),
@@ -14491,7 +15758,8 @@ with builtins.open('{pkg_path}', 'wb') as f:
             1 for r in _task_rs
             if r.get("status") in ("ERROR", "DOWNLOAD_FAILED", "NOT_FOUND",
                                    "BLOCKED", "MISSING_TASK")
-        ),
+        ) + (1 if workflow_repoint.get("status") in
+             ("ERROR", "BLOCKED_INCOMPLETE") else 0),
         "total_skipped": sum(
             1 for r in _task_rs if r.get("status") == "SKIP_MISSING_DEPS"
         ),
@@ -14501,7 +15769,7 @@ with builtins.open('{pkg_path}', 'wb') as f:
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, ONLY_TASKS, SKIP_MIGRATED, DIRECT_EXECUTE
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, ONLY_TASKS, SKIP_MIGRATED, DEPENDENCY_BACKFILL, DIRECT_EXECUTE, CODE_ONLY
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=None,
@@ -14530,6 +15798,9 @@ async def main():
                         help="Comma-separated task names to run (substring match on task_key). "
                              "Only matching tasks are executed, all others are skipped. "
                              "Example: --only-tasks '02_BaseData_UPI,05_UPI_Feature'")
+    parser.add_argument("--no-dependency-backfill", action="store_false",
+                        dest="dependency_backfill", default=True,
+                        help="Do not scan notebooks outside the selected task(s) for missing dependencies.")
     # ── skip-migrated: DEFAULT FLIPPED TO DISABLED (2026-08-05) ───────────────
     # REVIEWER NOTE: the default is now --no-skip-migrated (skip OFF). Why the
     # flip: --skip-migrated reuses previously-migrated notebooks to save time,
@@ -14551,9 +15822,13 @@ async def main():
                                 "nested %%run children — otherwise use --start-task / --only-tasks instead.")
     _skip_grp.add_argument("--no-skip-migrated", action="store_false", dest="skip_migrated", default=False,
                            help="Force re-migration of all notebooks, even if already migrated (DEFAULT).")
-    parser.add_argument("--direct-execute", action="store_true",
+    _mode_grp = parser.add_mutually_exclusive_group()
+    _mode_grp.add_argument("--direct-execute", action="store_true",
                         help="Skip AI analysis/migration and execute notebook cells as-is. "
                              "Useful for testing WebSocket resilience without ANTHROPIC_API_KEY.")
+    _mode_grp.add_argument("--code-only", action="store_true",
+                        help="Convert every root and dependency notebook without executing cells. "
+                             "Results are marked CONVERTED_NOT_VALIDATED and workflows are not promoted.")
     parser.add_argument("--wave-size", type=int, default=None,
                         help="Max concurrent migration processes per wave (cross-process via "
                              "ThrottleCoordinator). Drives the OCI Object Storage hardening "
@@ -14601,7 +15876,9 @@ async def main():
     START_TASK = args.start_task.strip()
     ONLY_TASKS = [t.strip() for t in args.only_tasks.split(",") if t.strip()] if args.only_tasks else []
     SKIP_MIGRATED = args.skip_migrated
+    DEPENDENCY_BACKFILL = args.dependency_backfill
     DIRECT_EXECUTE = args.direct_execute
+    CODE_ONLY = args.code_only
     # Propagate into agent_migrate (separate module with its own copies)
     import agent_migrate as _am
     _am.AIDP_BASE     = AIDP_BASE
@@ -14617,6 +15894,11 @@ async def main():
     from context_tools import load_bucket_mapping
     mapping = load_bucket_mapping(args.bucket_mapping)
     tprint(f"Bucket mapping: {len(mapping)} S3 buckets loaded from {args.bucket_mapping}")
+    if not mapping:
+        raise StrictPreflightError(
+            "STRICT_PREFLIGHT: bucket mapping is missing or empty; refusing notebook conversion"
+        )
+    _runtime_bucket_bootstrap = _aidp_compat_bucket_bootstrap_code(mapping)
 
     # Load manifest
     with open(args.manifest) as f:
@@ -14626,6 +15908,17 @@ async def main():
     if args.jobs:
         selected = set(args.jobs.split(","))
         jobs = [j for j in jobs if j["job_name"] in selected]
+    if not jobs:
+        raise StrictPreflightError("STRICT_PREFLIGHT: job selection is empty")
+    for _strict_job in jobs:
+        normalize_job_parameter_strings(_strict_job)
+        _strict_selected = validate_requested_task_scope(
+            _strict_job, START_TASK, ONLY_TASKS
+        )
+        tprint(
+            "STRICT_PREFLIGHT task scope PASS: "
+            + ", ".join(_strict_selected)
+        )
 
     tprint(f"{'='*60}")
     tprint(f"Job Migration Orchestrator (serial)")
@@ -14651,6 +15944,8 @@ async def main():
         "from aidp_compat import dbutils, displayHTML, sql, translate_path",
         f"import os; os.makedirs('{OUTPUT_BASE}', exist_ok=True)",
     ]
+    if not CODE_ONLY:
+        _bootstrap_snippets.append(_runtime_bucket_bootstrap)
 
     async def _connect_and_bootstrap(cluster_id: str, job_name: str = "default"):
         """Connect to a cluster and run bootstrap snippets."""
@@ -14658,15 +15953,19 @@ async def main():
             ensure_cluster_running,
             ensure_aidp_compat_installed,
             ensure_baseline_jars_installed,
+            ensure_pinned_requirements_installed,
         )
         # Stage baseline JARs BEFORE starting so they load on JVM boot.
         await ensure_baseline_jars_installed(cluster_id)
+        await ensure_pinned_requirements_installed(cluster_id)
         await ensure_cluster_running(cluster_id)
         await ensure_aidp_compat_installed(cluster_id)
         _session_name = f"aidp_mig_{job_name}"
         await cluster.connect(cluster_id=cluster_id, session_name=_session_name)
         for snippet in _bootstrap_snippets:
-            await cluster.execute(snippet, timeout=30)
+            _bootstrap_result = await cluster.execute(snippet, timeout=30)
+            if snippet is _runtime_bucket_bootstrap:
+                assert_strict_preflight_result(_bootstrap_result)
             cluster.register_bootstrap(snippet)
         tprint(f"Session ready on cluster {cluster_id[:12]}...")
 

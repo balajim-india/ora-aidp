@@ -1,0 +1,4 @@
+interface:
+  display_name: "AIDP Gated Task Migration"
+  short_description: "Migrate and validate one workflow task at a time"
+  default_prompt: "Use $aidp-migrate-task-gated to migrate one workflow task, fix and test it fully, and pause before the next task."

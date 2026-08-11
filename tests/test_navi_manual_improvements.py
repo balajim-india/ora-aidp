@@ -86,6 +86,56 @@ class TestMatplotlibMagic:
         assert jm._comment_out_unsupported_magics(once) == once
 
 
+class TestSparkDataFrameDisplay:
+    def test_canonical_df_variable_is_rewritten(self, jm):
+        assert jm._rewrite_spark_dataframe_display("df.display()") == "display(df)"
+
+    def test_canonical_df_inside_branch_is_rewritten(self, jm):
+        src = "if ready:\n    df.display()\nelse:\n    raise RuntimeError('not ready')"
+        assert jm._rewrite_spark_dataframe_display(src) == (
+            "if ready:\n    display(df)\nelse:\n    raise RuntimeError('not ready')"
+        )
+
+    def test_spark_read_table_limit_chain_is_rewritten(self, jm):
+        src = 'spark.read.table(f"schema.table_{timestamp}").limit(10).display()'
+        assert jm._rewrite_spark_dataframe_display(src) == (
+            'display(spark.read.table(f"schema.table_{timestamp}").limit(10))'
+        )
+
+    def test_groupby_chain_is_rewritten(self, jm):
+        src = 'selected.groupBy("segment").count().display()'
+        assert jm._rewrite_spark_dataframe_display(src) == (
+            'display(selected.groupBy("segment").count())'
+        )
+
+    def test_filter_with_spark_col_is_rewritten(self, jm):
+        src = 'rows.filter(F.col("source") == model_name).display()'
+        assert jm._rewrite_spark_dataframe_display(src) == (
+            'display(rows.filter(F.col("source") == model_name))'
+        )
+
+    def test_python_magic_is_preserved(self, jm):
+        src = '%python\nrows.groupBy("source").count().display()'
+        out = jm._rewrite_spark_dataframe_display(src)
+        assert out == '%python\ndisplay(rows.groupBy("source").count())'
+
+    @pytest.mark.parametrize(
+        "src",
+        [
+            "pandas_df.display()",
+            "plotly_figure.display()",
+            "pandas_df.groupby('segment').count().display()",
+        ],
+    )
+    def test_ambiguous_or_non_spark_display_is_untouched(self, jm, src):
+        assert jm._rewrite_spark_dataframe_display(src) == src
+
+    def test_idempotent(self, jm):
+        src = 'selected.groupBy("segment").count().display()'
+        once = jm._rewrite_spark_dataframe_display(src)
+        assert jm._rewrite_spark_dataframe_display(once) == once
+
+
 class TestSharedSwapHelper:
     def test_helper_runs_both_swaps(self, jm):
         src = "%matplotlib inline\nfrom transformers import AdamW"
@@ -98,6 +148,11 @@ class TestSharedSwapHelper:
         once = jm._apply_field_learned_swaps(src)
         assert jm._apply_field_learned_swaps(once) == once
 
+    def test_helper_runs_spark_display_swap(self, jm):
+        src = 'selected.groupBy("segment").count().display()'
+        assert jm._apply_field_learned_swaps(src) == (
+            'display(selected.groupBy("segment").count())'
+        )
 
 # ─── entity_decrypt / Taurus ensure_arn ──────────────────────────────────────
 

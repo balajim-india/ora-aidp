@@ -41,7 +41,7 @@ import json
 import base64
 from typing import Optional, List
 
-from aidp_executor import AIDPSession
+from aidp_executor import AIDPSession, format_outputs
 
 
 # ─── Stateless Pool ─────────────────────────────────────────────────────
@@ -138,6 +138,17 @@ class ClusterSession:
         # a delta > 0 means state was lost mid-task and the migrated output for
         # this task should not be trusted (rerun the task manually).
         self._state_loss_count = 0
+        # Long-cell recovery journal.  AIDP may reconnect a WebSocket to a
+        # session whose Python kernel was silently replaced, so a successful
+        # transport reconnect alone does not prove that globals survived.  The
+        # task processor establishes a marker and records each successfully
+        # executed user cell here.  If the marker disappears after reconnect,
+        # these exact execution-time cells are replayed in order before the
+        # interrupted cell is retried.
+        self._task_replay_active = False
+        self._task_replay_journal: List[dict] = []
+        self._state_recovery_count = 0
+        self._state_recovery_failures = 0
         self._initialized = True
 
     def register_bootstrap(self, code: str):
@@ -146,6 +157,16 @@ class ClusterSession:
         if not hasattr(self, '_bootstrap_snippets'):
             self._bootstrap_snippets = []
         self._bootstrap_snippets.append(code)
+
+    @staticmethod
+    def _bootstrap_result_passed(code: str, result: dict) -> bool:
+        """Require the PASS marker for strict-preflight bootstrap snippets."""
+        if (result or {}).get("status") != "ok":
+            return False
+        if '"strict_preflight"' not in code:
+            return True
+        rendered = format_outputs((result or {}).get("outputs", []))
+        return '"strict_preflight": "PASS"' in rendered
 
     async def connect(self, cluster_id: str, **kwargs):
         """Initialize the session and pool. Call once at startup."""
@@ -196,6 +217,113 @@ class ClusterSession:
                 return await self._session._execute_locked(code, timeout, first_byte_timeout=None)
             finally:
                 self._lock_acquired_at = 0
+
+    async def begin_task_replay_scope(self) -> dict:
+        """Start a task-scoped state journal and install a boolean marker.
+
+        The marker only distinguishes the current live kernel from a replacement
+        kernel after WebSocket recovery.  It deliberately carries no UUID,
+        timestamp, or workflow run token.
+        """
+        self._task_replay_active = True
+        self._task_replay_journal = []
+        marker_code = "__aidp_migration_task_state_ready__ = True"
+        result = await self.execute(marker_code, timeout=30)
+        if result.get("status") != "ok":
+            print("[cluster] WARNING: task state marker could not be installed")
+        return result
+
+    async def end_task_replay_scope(self) -> None:
+        """Discard the completed task's replay journal."""
+        self._task_replay_active = False
+        self._task_replay_journal = []
+
+    async def execute_tracked(self, code: str, timeout: float = 300,
+                              replay_tag: str = "") -> dict:
+        """Execute a user cell and journal its exact EXEC-only code on success.
+
+        Only explicit user/child-cell call sites use this method.  Health pings,
+        verification probes, model diagnostics, and bootstrap commands continue
+        to use :meth:`execute`, so they are not replayed after state loss.
+        """
+        result = await self.execute(code, timeout=timeout)
+        if result.get("status") == "ok" and self._task_replay_active:
+            self._task_replay_journal.append({
+                "tag": replay_tag or f"cell-{len(self._task_replay_journal)}",
+                "code": code,
+                "timeout": timeout,
+            })
+        return result
+
+    async def _task_state_marker_present(self) -> bool:
+        """Return whether the current kernel still owns this task's marker."""
+        if not self._task_replay_active:
+            return True
+        probe = "print(globals().get('__aidp_migration_task_state_ready__') is True)"
+        result = await self.execute(probe, timeout=30)
+        if result.get("status") != "ok":
+            return False
+        rendered = format_outputs(result.get("outputs", []))
+        return any(line.strip() == "True" for line in rendered.splitlines())
+
+    async def recover_task_state(self, log_fn=None) -> dict:
+        """Recover transport, verify kernel identity, and replay lost state.
+
+        A WebSocket reconnect can preserve the original kernel or land on a
+        replacement kernel under the same session id.  The marker distinguishes
+        those cases.  A missing marker triggers ordered replay of every successful
+        user/child cell recorded in the current task.  Replays use ``execute``
+        directly so they do not duplicate entries in the journal.
+        """
+        emit = log_fn or print
+        loss_count_before = self._state_loss_count
+
+        # The background recycle loop may already have restored the transport.
+        # Reconnect only when it is still dead, avoiding a second needless cycle.
+        if not self._session or not self._session._ws_alive:
+            await self._do_recycle_async(if_dead_only=True)
+
+        if not self._session or not self._session._ws_alive:
+            self._state_recovery_failures += 1
+            return {"status": "failed", "reason": "transport did not recover", "replayed": 0}
+
+        if await self._task_state_marker_present():
+            emit("[state-recovery] WebSocket restored; kernel marker preserved, no replay needed")
+            return {"status": "preserved", "replayed": 0}
+
+        # A same-session reconnect can still hide a server-side kernel restart.
+        # Count that as state loss unless _do_fresh_session already counted it.
+        if self._state_loss_count == loss_count_before:
+            self._state_loss_count += 1
+        emit(
+            f"[state-recovery] Kernel marker missing; replaying "
+            f"{len(self._task_replay_journal)} successful cell(s)"
+        )
+
+        marker_code = "__aidp_migration_task_state_ready__ = True"
+        marker_result = await self.execute(marker_code, timeout=30)
+        if marker_result.get("status") != "ok":
+            self._state_recovery_failures += 1
+            return {"status": "failed", "reason": "marker restore failed", "replayed": 0}
+
+        replayed = 0
+        # Snapshot the journal: successful retries are appended only after this
+        # recovery returns, and replay itself must not mutate the list.
+        for entry in list(self._task_replay_journal):
+            emit(f"[state-recovery] replay {entry['tag']}")
+            result = await self.execute(entry["code"], timeout=entry["timeout"])
+            if result.get("status") != "ok":
+                self._state_recovery_failures += 1
+                return {
+                    "status": "failed",
+                    "reason": f"replay failed at {entry['tag']}",
+                    "replayed": replayed,
+                }
+            replayed += 1
+
+        self._state_recovery_count += 1
+        emit(f"[state-recovery] Restored kernel state from {replayed} cell(s)")
+        return {"status": "replayed", "replayed": replayed}
 
     async def run_stateless(self, code: str, timeout: float = 30) -> dict:
         """Run stateless I/O code on the pool. Concurrent, no lock.
@@ -307,6 +435,7 @@ with builtins.open('{remote_path}', 'r') as f:
             ensure_cluster_running,
             ensure_aidp_compat_installed,
             ensure_baseline_jars_installed,
+            ensure_pinned_requirements_installed,
         )
 
         # Save bootstrap before close() — connect() resets _bootstrap_snippets
@@ -320,6 +449,13 @@ with builtins.open('{remote_path}', 'r') as f:
         # classpath when ensure_cluster_running boots it. Doing this after start
         # would leave the JAR in INSTALL_ON_RESTART indefinitely (needs restart).
         await ensure_baseline_jars_installed(new_cluster_id)
+
+        # Stage the pinned pandas/numpy/pyarrow requirements before the target
+        # cluster starts.  Task-level cluster switching must provide the same
+        # runtime contract as an initial migration connection; otherwise the
+        # switched-to cluster can retain the stock numpy 2.x runtime and fail
+        # the strict runtime-pin guard immediately after bootstrap.
+        await ensure_pinned_requirements_installed(new_cluster_id)
 
         # Ensure target cluster is running (start if needed, poll up to 30 min).
         await ensure_cluster_running(new_cluster_id, timeout=1800)
@@ -339,14 +475,16 @@ with builtins.open('{remote_path}', 'r') as f:
             for i, snippet in enumerate(old_bootstrap):
                 try:
                     result = await self.execute(snippet, timeout=60)
-                    if result.get("status") == "ok":
+                    if self._bootstrap_result_passed(snippet, result):
                         self.register_bootstrap(snippet)
                     else:
-                        print(f"[cluster] Bootstrap snippet {i+1} failed: {result.get('status')}")
-                        self.register_bootstrap(snippet)  # still register for future recycles
+                        raise RuntimeError(
+                            f"strict bootstrap snippet {i+1} did not pass"
+                        )
                 except Exception as e:
-                    print(f"[cluster] Bootstrap snippet {i+1} error: {e}")
-                    self.register_bootstrap(snippet)
+                    raise RuntimeError(
+                        f"STRICT_PREFLIGHT: cluster-switch bootstrap aborted: {e}"
+                    ) from e
             print(f"[cluster] Bootstrap replay complete on {new_cluster_id[:12]}...")
 
     # ─── Async Recycle Loop ───────────────────────────────────────────
@@ -467,7 +605,7 @@ with builtins.open('{remote_path}', 'r') as f:
             if needs_recycle:
                 await self._do_recycle_async()
 
-    async def _do_recycle_async(self):
+    async def _do_recycle_async(self, if_dead_only: bool = False):
         """Reconnect WS to existing session (preserves kernel state), or create fresh session.
 
         After reconnecting, runs a quick execution test to verify the kernel is actually
@@ -476,6 +614,8 @@ with builtins.open('{remote_path}', 'r') as f:
         session and creates a completely new one.
         """
         async with self._lock:
+            if (if_dead_only and self._session and self._session._ws_alive):
+                return
             self._recycle_count += 1
             sid = self._session.session_id if self._session else "none"
             print(f"[cluster] Reconnecting WS #{self._recycle_count} (session {sid})...")
@@ -608,10 +748,11 @@ with builtins.open('{remote_path}', 'r') as f:
                         try:
                             result = await self._session._execute_locked(
                                 snippet, timeout=60, first_byte_timeout=30)
-                            if result.get("status") != "ok":
-                                print(f"[cluster] Bootstrap snippet {i+1} failed: {result.get('status')}")
-                            else:
-                                print(f"[cluster] Bootstrap snippet {i+1} OK")
+                            if not self._bootstrap_result_passed(snippet, result):
+                                raise RuntimeError(
+                                    f"strict bootstrap snippet {i+1} did not pass"
+                                )
+                            print(f"[cluster] Bootstrap snippet {i+1} OK")
                         except Exception as be:
                             print(f"[cluster] Bootstrap snippet {i+1} error: {be}")
                     print(f"[cluster] Bootstrap replay complete")

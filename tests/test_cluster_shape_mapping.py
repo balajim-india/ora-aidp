@@ -1054,6 +1054,137 @@ class _Report:
         self.errors = []
 
 
+class TestTaskLibraryReconciliation:
+    def test_task_file_refs_filter_by_cluster_and_dedupe(self):
+        main_mod, _ = _import_main_module()
+        settings = {
+            "tasks": [
+                {
+                    "job_cluster_key": "scoring",
+                    "libraries": [
+                        {"jar": "dbfs:/libs/spade.jar"},
+                        {"jar": "dbfs:/libs/spade.jar"},
+                        {"pypi": {"package": "openpyxl"}},
+                    ],
+                },
+                {
+                    "job_cluster_key": "other",
+                    "libraries": [{"jar": "dbfs:/libs/other.jar"}],
+                },
+            ]
+        }
+        assert main_mod._task_file_library_refs(
+            settings, job_cluster_key="scoring"
+        ) == [{"jar": "dbfs:/libs/spade.jar"}]
+
+    def test_reconcile_installs_only_missing_attachments(self):
+        main_mod, _ = _import_main_module()
+
+        class FakeAidp:
+            def __init__(self):
+                self.installs = []
+
+            def get_cluster_libraries(self, cluster_key):
+                assert cluster_key == "cluster-1"
+                return [{
+                    "status": "INSTALLED",
+                    "type": "WORKSPACE_FILE",
+                    "path": "/Workspace/libs/already.jar",
+                }]
+
+            def install_cluster_libraries(self, cluster_key, items):
+                self.installs.append((cluster_key, items))
+
+        fake = FakeAidp()
+        desired = [
+            {"operation": "INSTALL", "type": "WORKSPACE_FILE",
+             "path": "/Workspace/libs/already.jar"},
+            {"operation": "INSTALL", "type": "WORKSPACE_FILE",
+             "path": "/Workspace/libs/spade.jar"},
+        ]
+        missing = main_mod._reconcile_cluster_library_items(
+            fake, "cluster-1", desired
+        )
+        assert missing == [desired[1]]
+        assert fake.installs == [("cluster-1", [desired[1]])]
+
+    def test_cluster_override_reconciles_task_jar_before_workflow(self):
+        main_mod, _ = _import_main_module()
+        from dbx_export.dependency_resolver import Graph, JobNode, NotebookNode
+        from dbx_export.report import Report
+
+        source_jar = "dbfs:/libs/spade.jar"
+        target_jar = "/Workspace/libs/spade-fixed.jar"
+        notebook_path = "/Users/example/scoring"
+        settings = {
+            "name": "BSRISK",
+            "job_clusters": [{
+                "job_cluster_key": "scoring",
+                "new_cluster": {"node_type_id": "m5.xlarge", "num_workers": 1},
+            }],
+            "tasks": [{
+                "task_key": "Scoring",
+                "job_cluster_key": "scoring",
+                "notebook_task": {"notebook_path": notebook_path},
+                "libraries": [{"jar": source_jar}],
+            }],
+        }
+        graph = Graph(
+            jobs={"908": JobNode(
+                dbx_job_id="908", depth=0, job_def={"settings": settings}
+            )},
+            notebooks={notebook_path: NotebookNode(
+                dbx_path=notebook_path,
+                role="task",
+                nb_dict={"cells": []},
+            )},
+        )
+
+        class FakeAidp:
+            def __init__(self):
+                self.installs = []
+                self.updated = None
+
+            def get_cluster_libraries(self, cluster_key):
+                return []
+
+            def install_cluster_libraries(self, cluster_key, items):
+                self.installs.append((cluster_key, items))
+
+            def find_workflow_by_name(self, name):
+                return None
+
+            def create_workflow_shell(self, name, description=""):
+                return {"key": "workflow-1"}
+
+            def update_workflow(self, key, payload):
+                self.updated = (key, payload)
+
+        fake = FakeAidp()
+        report = Report(
+            run_id="t", dbx_root_job_id="908",
+            target_base="/Workspace/export", prefix="ai_tool",
+        )
+        main_mod.phase3_create_clusters_and_workflows(
+            aidp=fake,
+            dbx=object(),
+            graph=graph,
+            nb_target_paths={},
+            uri_to_aidp={source_jar: target_jar},
+            target_base="/Workspace/export",
+            prefix="ai_tool",
+            overwrite_workflow=False,
+            cluster_override_key="cluster-override",
+            report=report,
+        )
+        assert fake.installs == [(
+            "cluster-override",
+            [{"operation": "INSTALL", "type": "WORKSPACE_FILE",
+              "path": target_jar}],
+        )]
+        assert fake.updated is not None
+
+
 def _gpu_payload(shape="gpu.a10", ocpus=4, mem=48):
     cfg = {"ocpus": ocpus, "gpus": 1, "memoryInGBs": mem}
     return {"displayName": "ai_tool_x",

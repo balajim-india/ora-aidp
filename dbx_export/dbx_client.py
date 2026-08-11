@@ -247,6 +247,11 @@ class DbxClient:
                 )
             return ExportedFile(content=ipynb_bytes, is_notebook=True, extension=".ipynb")
         except DbxExportError as e:
+            # Empty Python package initializers are valid utility files.
+            # Databricks returns an empty payload for both export formats, so
+            # preserve the object directly instead of treating it as failure.
+            if e.reason == "empty_export" and api_path.lower().endswith("/__init__.py"):
+                return ExportedFile(content=b"", is_notebook=False, extension=".py")
             # Bad format / unsupported → not a notebook, fall through to SOURCE.
             # Also fall through on an unsplit JUPYTER result: the SOURCE path
             # below (with content-based language detection) can split it
@@ -256,7 +261,14 @@ class DbxClient:
                 raise
 
         # Step 2: try SOURCE; treat as utility unless Databricks header is present.
-        source_bytes = self._workspace_export_raw(api_path, "SOURCE")
+        try:
+            source_bytes = self._workspace_export_raw(api_path, "SOURCE")
+        except DbxExportError as e:
+            # Plain empty package initializers first reject JUPYTER as an
+            # unsupported format and then return an empty SOURCE payload.
+            if e.reason == "empty_export" and api_path.lower().endswith("/__init__.py"):
+                return ExportedFile(content=b"", is_notebook=False, extension=".py")
+            raise
         if self._is_dbx_notebook_source(source_bytes):
             # Notebook stored as .py/.scala — we do the conversion, so validate it.
             # Determine language from the SOURCE header, NOT the path: a workspace

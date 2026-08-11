@@ -28,6 +28,23 @@ workspace_root = "/Workspace/Users/user@example.com"
     assert inferred == set()
 
 
+def test_loose_scan_ignores_workspace_data_path_without_dynamic_run():
+    notebook = _notebook(
+        'model_scaling_files_path = '
+        '"/Workspace/Users/u/BSRISK/DL V2/artifacts"'
+    )
+
+    inferred = set()
+    targets = extract_run_targets(
+        notebook,
+        "/Users/u/BSRISK/Scoring_Job/bsrisk_scoring",
+        inferred_out=inferred,
+    )
+
+    assert targets == []
+    assert inferred == set()
+
+
 def test_loose_scan_marks_indirect_candidate_as_inferred():
     notebook = _notebook(
         """

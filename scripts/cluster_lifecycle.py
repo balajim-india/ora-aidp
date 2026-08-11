@@ -550,7 +550,27 @@ _IMPORT_TO_PIP = {
     "attr": "attrs",
     "dateutil": "python-dateutil",
     "google": "google-cloud-storage",
+    # MLflow versions bundled by some AIDP images still import pkg_resources.
+    # Setuptools 82 removed that module, so keep the compatibility dependency
+    # pinned to the final pre-removal release line.
+    "pkg_resources": "setuptools==80.10.2",
 }
+
+_IMPORT_COMPAT_REQUIREMENTS = {
+    "mlflow": ("setuptools==80.10.2",),
+}
+
+
+def _add_import_compat_requirements(pip_packages: list, import_names) -> list:
+    """Add pinned transitive requirements required by known runtime imports."""
+    expanded = list(pip_packages)
+    seen = set(expanded)
+    for import_name in import_names:
+        for requirement in _IMPORT_COMPAT_REQUIREMENTS.get(str(import_name).lower(), ()):
+            if requirement not in seen:
+                expanded.append(requirement)
+                seen.add(requirement)
+    return expanded
 
 # Cache for PyPI lookups within a single run (avoids repeated HTTP calls)
 _pypi_cache: dict = {}
@@ -1139,6 +1159,11 @@ async def ensure_requirements_installed(
             _seen_pkgs.add(pip_name)
             pip_packages.append(pip_name)
 
+    # An import can fail because a transitive module was removed from the
+    # cluster image. AIDP's bundled MLflow is one such case when Setuptools
+    # >=82 no longer supplies pkg_resources.
+    pip_packages = _add_import_compat_requirements(pip_packages, missing_imports)
+
     if not pip_packages:
         return {"installed": [], "local_modules": sorted(local_modules),
                 "src_roots": sorted(src_roots),
@@ -1257,6 +1282,16 @@ async def install_missing_package(
     if output.strip() and output.strip() != "EMPTY":
         existing = {line.strip() for line in output.strip().splitlines()
                     if line.strip() and line.strip() != "EMPTY"}
+
+    # Clean up stale import-module names written by older resolver versions.
+    # Example: pkg_resources is an import supplied by Setuptools, not a
+    # standalone requirement; retain only the resolved pinned package.
+    if pip_name.lower() != module_name.strip().lower():
+        existing = {
+            requirement for requirement in existing
+            if re.split(r"[<>=!~\[]", requirement, maxsplit=1)[0].strip().lower()
+            != module_name.strip().lower()
+        }
 
     if pip_name in existing:
         print(f"[cluster-lifecycle] {pip_name} already in job_requirements.txt — re-installing", flush=True)

@@ -26,7 +26,7 @@ def _extract_symbols_from_job_migrate():
     tree = ast.parse(src)
 
     wanted_funcs = {"_apply_dbfs_translations", "_cell_is_python"}
-    wanted_assigns = {"_DBFS_SLASH_RE", "_DBFS_COLON_RE"}
+    wanted_assigns = {"_DBFS_SLASH_RE", "_DBFS_COLON_RE", "_FILESTORE_SLASH_RE"}
 
     picked = []
     for node in tree.body:
@@ -65,6 +65,21 @@ class TestBasicRewrites(unittest.TestCase):
         self.assertEqual(
             _apply_dbfs_translations(src),
             f'path = "{DEFAULT_TARGET}/FileStore/foo.csv"',
+        )
+
+    def test_filestore_root_shorthand(self):
+        src = (
+            "ledgers_sdf_v41.write.mode('overwrite').format('parquet')"
+            ".save(f'/FileStore/vaibhav_tripathi/bsrisk_scoring/"
+            "parquet_files/embedding_feats_{scoring_timestamp}')"
+        )
+        self.assertEqual(
+            _apply_dbfs_translations(src),
+            (
+                "ledgers_sdf_v41.write.mode('overwrite').format('parquet')"
+                f".save(f'{DEFAULT_TARGET}/FileStore/vaibhav_tripathi/bsrisk_scoring/"
+                "parquet_files/embedding_feats_{scoring_timestamp}')"
+            ),
         )
 
     def test_slash_dbfs_bare_string_end(self):
@@ -141,6 +156,11 @@ class TestIdempotency(unittest.TestCase):
         self.assertEqual(once, twice)
         self.assertEqual(twice, thrice)
 
+    def test_filestore_double_apply_stable(self):
+        src = 'path = "/FileStore/foo.csv"'
+        once = _apply_dbfs_translations(src)
+        self.assertEqual(_apply_dbfs_translations(once), once)
+
 
 class TestFalsePositiveGuards(unittest.TestCase):
 
@@ -176,6 +196,10 @@ class TestFalsePositiveGuards(unittest.TestCase):
     def test_dbfs_followed_by_word_char_not_rewritten(self):
         # /dbfs2 — followed by a digit — not the DBFS mount
         src = 'p = "/dbfs2/foo"'
+        self.assertEqual(_apply_dbfs_translations(src), src)
+
+    def test_filestore_folder_inside_other_path_unchanged(self):
+        src = 'p = "/Workspace/team/FileStore/foo"'
         self.assertEqual(_apply_dbfs_translations(src), src)
 
 

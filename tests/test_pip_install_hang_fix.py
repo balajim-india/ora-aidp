@@ -116,6 +116,11 @@ def test_l1_os_system_pip():
     assert "requests" in specs and "urllib3" in specs
 
 
+def test_l1_magic_pip_strips_shell_quotes_from_version_constraint():
+    assert _DBX._parse_pip_install_line("'urllib3<2'") == ["urllib3<2"]
+    assert _DBX._parse_pip_install_line('"pandas==2.2.3"') == ["pandas==2.2.3"]
+
+
 def test_l1_pip_main():
     src = 'pip.main(["install", "black", "flake8"])'
     specs = _DBX._extract_pip_main_specs(src)
@@ -169,10 +174,18 @@ _JM = _extract(JM_SRC, {
     "_find_matching_paren",
     "_rewrite_subprocess_pip_install",
     "_LINE_MAGIC_PIP_RE",
+    "_parse_cluster_pip_specs",
     "_rewrite_embedded_pip_magics",
     "_RECURSIVE_IMPORT_LIBRARIES_RE",
     "_rewrite_recursive_import_libraries",
 })
+
+
+def test_cluster_pip_specs_preserve_version_constraints():
+    specs = _JM._parse_cluster_pip_specs(
+        "--quiet mlflow==2.14.2 'setuptools<82' -U"
+    )
+    assert specs == ["mlflow==2.14.2", "setuptools<82"]
 
 
 def test_l2_rewrites_subprocess_check_call():

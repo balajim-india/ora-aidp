@@ -176,13 +176,14 @@ class TestGetGlueTableS3Location:
         def __getitem__(self, i):
             return self._data[i]
 
-    def _mock_pyspark(self, mock_spark):
+    def _mock_pyspark(self, mock_spark, default_spark=None):
         """Return a context manager that injects mock pyspark."""
         import unittest.mock as mock
         import sys
         # Create a minimal pyspark.sql mock
         pyspark_mock = mock.MagicMock()
         pyspark_mock.sql.SparkSession.getActiveSession.return_value = mock_spark
+        pyspark_mock.sql.SparkSession.getDefaultSession.return_value = default_spark
         return mock.patch.dict(sys.modules, {
             "pyspark": pyspark_mock,
             "pyspark.sql": pyspark_mock.sql,
@@ -230,6 +231,22 @@ class TestGetGlueTableS3Location:
             from aidp_compat.glue_compat import get_glue_table_s3_location
             with pytest.raises(RuntimeError, match="No active SparkSession"):
                 get_glue_table_s3_location("db", "tbl")  # no spark kwarg → calls getActiveSession()
+
+    def test_falls_back_to_default_session_when_active_is_none(self):
+        from unittest.mock import MagicMock
+        default_spark = MagicMock()
+        default_spark.sql.return_value.collect.return_value = [
+            self.FakeRow("Location", "oci://bucket@namespace/table/"),
+        ]
+
+        with self._mock_pyspark(None, default_spark=default_spark):
+            import importlib
+            import aidp_compat.glue_compat
+            importlib.reload(aidp_compat.glue_compat)
+            from aidp_compat.glue_compat import get_glue_table_s3_location
+            location = get_glue_table_s3_location("db", "tbl")
+
+        assert location == "oci://bucket@namespace/table/"
 
 
 # ─── s3_compat ────────────────────────────────────────────────────────────────

@@ -112,7 +112,7 @@ class _AIDPParams:
         return default
     def setTaskValue(self, name, value):
         data = self._read(_TV_FILE)
-        data[name] = value
+        data[str(name)] = str(value)
         with open(_TV_FILE, 'w') as f:
             json.dump(data, f)
     def __getattr__(self, attr):
@@ -191,6 +191,19 @@ def test_3_setTaskValue_writes_to_file(tmpdir):
         data = json.load(f)
     assert data == {"a_key": "a_value"}
     print("PASS 3: setTaskValue persists to task_values.json")
+
+
+def test_3b_setTaskValue_stringifies_numeric_values(tmpdir):
+    """Mirror native AIDP's setTaskValue(String, String) contract."""
+    tv, mp = _make_paths(tmpdir, "t3b")
+    _write_json(mp, {})
+    oidl = _make_fake_oidl()
+    ns, _ = _install(oidl, tv, mp)
+    ns["oidlUtils"].parameters.setTaskValue("scoring_timestamp", 1785905435798874)
+    with open(tv) as f:
+        data = json.load(f)
+    assert data == {"scoring_timestamp": "1785905435798874"}
+    print("PASS 3b: numeric task value is persisted as a string")
 
 
 def test_4_task_value_overrides_manifest(tmpdir):
@@ -307,6 +320,7 @@ if __name__ == "__main__":
         test_1_initial_install,
         test_2_customer_pattern,
         test_3_setTaskValue_writes_to_file,
+        test_3b_setTaskValue_stringifies_numeric_values,
         test_4_task_value_overrides_manifest,
         test_5_missing_key_default,
         test_6_idempotent_double_install,

@@ -33,6 +33,13 @@ def get_glue_table_s3_location(database: str, table: str, spark=None) -> str:
     if spark is None:
         spark = SparkSession.getActiveSession()
     if spark is None:
+        # AIDP command execution can run on a thread where the session is not
+        # registered as thread-local "active" even though the kernel's default
+        # SparkSession is valid.
+        get_default = getattr(SparkSession, "getDefaultSession", None)
+        if get_default is not None:
+            spark = get_default()
+    if spark is None:
         raise RuntimeError("No active SparkSession — cannot look up table location")
 
     rows = spark.sql(f"DESCRIBE FORMATTED `{database}`.`{table}`").collect()

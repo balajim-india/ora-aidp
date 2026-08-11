@@ -480,6 +480,26 @@ def _detect_kernel_global_shadow(code: str):
     )
 
 
+def _isolate_run_on_cluster_code(code: str) -> str:
+    """Execute a diagnostic against a shallow copy of the kernel namespace.
+
+    ``run_on_cluster`` must be able to read DataFrames and other values created
+    by previously executed notebook cells, so a separate stateless kernel is
+    not suitable.  Executing with a copied globals dictionary preserves that
+    read access while preventing diagnostic assignments/imports/definitions
+    from rebinding names in the customer's live notebook namespace.
+
+    The copy is intentionally shallow: Spark/DataFrame objects remain usable
+    by identity.  Spark and filesystem mutations are handled separately by the
+    read-only mutation guard.
+    """
+    return (
+        "exec(compile("
+        + repr(code)
+        + ", '<aidp-run-on-cluster>', 'exec'), dict(globals()))"
+    )
+
+
 # ─── run_on_cluster read-only guard ─────────────────────────────────────────
 #
 # `run_on_cluster` is a diagnostic tool, but it shares the same live Spark
@@ -2029,11 +2049,13 @@ When a file, table, path, or config is missing OR you don't know where it is:
 1. Do NOT search for it. Recursive scans on FUSE mounts hang for HOURS.
 2. Do NOT try alternative paths hoping to find it.
 3. Do NOT retry the same command with slight variations.
-4. Use `make_note("DATA_UNAVAIL: <resource> not found at <expected_path>")` then:
-   (a) Submit best-effort code based on what you already know, OR
-   (b) Comment the failing lines if the cell depends on missing data, OR
-   (c) Submit the original code unchanged with a make_note explaining why.
-5. Move on. Do not linger. The next cell may work.
+4. Use `make_note("DATA_UNAVAIL: <resource> not found at <expected_path>")`.
+5. Submit the existing deterministically translated code unchanged. Never add
+   `if df.empty`, `is None`, skip/fallback branches, fabricated values, changed
+   filters/model names/dates, or commented-out business logic just to make
+   migration-time validation pass. The outer framework preserves the code and
+   records PARTIAL_DATA_UNAVAILABLE.
+6. Move on. Do not linger. The next cell may work.
 
 The ONLY exploratory tool allowed is `explore_path(specific_path)` with a
 KNOWN one-level directory. All recursive/wildcard traversal via `run_on_cluster`
@@ -2902,7 +2924,12 @@ async def _handle_tool_call(tool_name: str, tool_input: dict, session=None, log_
 
         if session:
             try:
-                result = await session.execute(code, timeout=1200)
+                # Diagnostics need read access to the live notebook state, but
+                # must never write into that state.  A copied globals mapping
+                # keeps objects such as DataFrames visible while containing all
+                # diagnostic assignments (for example ``base = '/path'``).
+                isolated_code = _isolate_run_on_cluster_code(code)
+                result = await session.execute(isolated_code, timeout=1200)
                 output = _extract_output(result)
                 # Detect AIDP compute cluster down — surface clearly so Opus doesn't
                 # try to "fix" the cell code. The main execution loop handles reconnect.
@@ -3765,12 +3792,12 @@ The code field must contain ONLY valid executable Python."""
             if extracted and extracted != resp:
                 if log_fn:
                     log_fn("  [fix] Answer was prose/fenced — extracted code from response")
-                return extracted
+                return _validated_fix_or_original(code, extracted, log_fn)
             # Still prose — return original code unchanged so it doesn't execute garbage
             if log_fn:
                 log_fn(f"  [fix] WARNING: Answer is prose, not code — keeping original code")
             return code  # return the ORIGINAL code, not the prose
-        return resp
+        return _validated_fix_or_original(code, resp, log_fn)
     else:
         loop = asyncio.get_event_loop()
         def _call_streaming():
@@ -3789,7 +3816,54 @@ The code field must contain ONLY valid executable Python."""
         # so an opaque 400 "Invalid request data" / 529 / connection blip on the
         # fix path is retried instead of hard-failing the task.
         resp = await _create_message_with_529_retry(loop, _call_streaming, log_fn=log_fn)
-        return _extract_code_from_response(resp)
+        return _validated_fix_or_original(
+            code, _extract_code_from_response(resp), log_fn
+        )
+
+
+def _validated_fix_or_original(original: str, candidate: str, log_fn=None) -> str:
+    """Reject syntactically invalid Python returned by the fixing model.
+
+    Non-Python magic cells retain their runtime validation path. For ordinary
+    Python, a candidate that fails to parse when the original parses is always
+    a regression (often prose accidentally submitted as code).
+    """
+    import ast
+
+    if not candidate:
+        return original
+
+    def _python_body(value: str):
+        stripped = value.lstrip()
+        if stripped.startswith((
+            "%scala", "%%scala", "%sql", "%%sql", "%r", "%%r", "%sh",
+        )):
+            return None
+        lines = value.splitlines()
+        if lines and lines[0].strip().lower() in {"%python", "%%python"}:
+            return "\n".join(lines[1:])
+        if any(line.lstrip().startswith(("%", "!")) for line in lines):
+            return None
+        return value
+
+    original_body = _python_body(original)
+    candidate_body = _python_body(candidate)
+    if original_body is None or candidate_body is None:
+        return candidate
+    try:
+        ast.parse(original_body)
+    except SyntaxError:
+        return candidate
+    try:
+        ast.parse(candidate_body)
+    except SyntaxError as exc:
+        if log_fn:
+            log_fn(
+                f"  [fix] rejected syntactically invalid Python "
+                f"({exc.msg} at line {exc.lineno}); keeping original code"
+            )
+        return original
+    return candidate
 
 
 # ── Data recovery (test-only date substitution) ──────────────────────

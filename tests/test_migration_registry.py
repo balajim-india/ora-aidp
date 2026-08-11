@@ -179,6 +179,26 @@ class TestRegistryLookup:
         result = asyncio.run(job_migrate.registry_lookup(session, "Users/foo/nb.ipynb"))
         assert result == "/Workspace/output/job_a/notebooks/Users/foo/nb.ipynb"
 
+    @pytest.mark.parametrize("status", ["PARTIAL", "PARTIAL_DATA_UNAVAILABLE", "ERROR"])
+    def test_does_not_skip_non_pass_registry_entries(self, status):
+        """Resume mode must retry artifacts that were not confirmed PASS."""
+        job_migrate.SKIP_MIGRATED = True
+        job_migrate._all_registries_loaded = True
+        job_migrate._all_registries_merged = {
+            "Users/foo/nb.ipynb": {
+                "migrated_path": "/Workspace/output/job_a/notebooks/Users/foo/nb.ipynb",
+                "job_name": "job_a",
+                "status": status,
+                "timestamp": "2026-08-05T00:00:00",
+            }
+        }
+        session = make_mock_session()
+        result = asyncio.run(
+            job_migrate.registry_lookup(session, "Users/foo/nb.ipynb")
+        )
+        assert result is None
+        session.execute.assert_not_called()
+
     def test_returns_none_when_corrupt(self):
         """Should return None when file exists but is corrupt."""
         job_migrate.SKIP_MIGRATED = True

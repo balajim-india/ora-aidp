@@ -1,0 +1,4 @@
+interface:
+  display_name: "Strict Cell-Gated Conversion"
+  short_description: "Verify every migration cell before advancing"
+  default_prompt: "Use $aidp-strict-cell-gated-conversion to run this AIDP conversion with strict per-cell execution and verification."

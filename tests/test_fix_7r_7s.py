@@ -40,8 +40,11 @@ def _load_module():
         "_rewrite_internal_paths",
         "_match_close_paren",
         "_split_top_level_args",
+        "_ensure_taskvalue_string",
+        "_ensure_parameter_default_string",
         "_reshape_taskvalues_set",
         "_reshape_taskvalues_get",
+        "_reshape_oidl_getparameter",
         "_pos_is_commented",
         "normalize_nb_path",
         "_fix_notebook_run_timeout",
@@ -55,6 +58,8 @@ def _load_module():
     }
     wanted_names = {
         "_OLD_NB_BASES", "_DBX_ABS_PREFIXES", "_TV_SET_RE", "_TV_GET_RE",
+        "_OIDL_TV_SET_RE",
+        "_OIDL_PARAM_GET_RE",
         "_SLACK_TIER1_RE", "_SLACK_TIER2_RE", "_SLACK_EVIDENCE_MARKERS",
         "_SLACK_ID_RE", "_SLACK_CLIENT_BINDING_RE", "_SLACK_RECEIVER_HINT_RE",
     }

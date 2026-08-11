@@ -65,6 +65,14 @@ class TestTaskValuesGetSentinel:
         out = jm._rewrite_dbutils_api_renames(src)
         assert out.strip() == 'y = oidlUtils.parameters.getParameter("k", "real")'
 
+    def test_numeric_real_default_is_stringified(self, jm):
+        src = ('y = dbutils.jobs.taskValues.get(taskKey="A", key="k", '
+               'default=1785906709621687)')
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out.strip() == (
+            'y = oidlUtils.parameters.getParameter("k", str(1785906709621687))'
+        )
+
     def test_no_default_gets_sentinel_not_one_arg(self, jm):
         # Regression: previously emitted a bare 1-arg getParameter("only_key"),
         # which raises Py4JException on AIDP. Must be 2-arg with the sentinel.
@@ -73,6 +81,28 @@ class TestTaskValuesGetSentinel:
         assert out.strip() == ('z = oidlUtils.parameters.getParameter('
                                '"only_key", "__PARAM_NOT_SET__")')
         assert not _ONE_ARG.search(out)      # no crashing 1-arg form
+
+
+class TestExistingOidlGetParameter:
+    def test_numeric_default_is_stringified(self, jm):
+        src = ('scoring_timestamp = oidlUtils.parameters.getParameter('
+               '"scoring_timestamp", 1785906709621687)')
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out == (
+            'scoring_timestamp = oidlUtils.parameters.getParameter('
+            '"scoring_timestamp", str(1785906709621687))'
+        )
+
+    def test_string_default_is_idempotent(self, jm):
+        src = 'x = oidlUtils.parameters.getParameter("k", "")'
+        once = jm._rewrite_dbutils_api_renames(src)
+        assert once == src
+        assert jm._rewrite_dbutils_api_renames(once) == src
+
+    def test_one_arg_existing_call_gets_string_default(self, jm):
+        src = 'x = oidlUtils.parameters.getParameter("k")'
+        out = jm._rewrite_dbutils_api_renames(src)
+        assert out == 'x = oidlUtils.parameters.getParameter("k", "")'
 
 
 class TestPromptsTwoArg:

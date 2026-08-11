@@ -67,8 +67,12 @@ RECOMMENDED_SPARK_CONFIG: Dict[str, str] = {
     "spark.sql.execution.arrow.pyspark.enabled":               "true",
     "spark.sql.execution.arrow.pyspark.fallback.enabled":      "true",
     "spark.sql.execution.arrow.maxRecordsPerBatch":            "50000",
-    "spark.executor.memoryOverheadFactor":                     "0.2",
-    "spark.driver.memoryOverheadFactor":                       "0.2",
+    # Spark interprets these as fractions: 0.1 = 10% (not 0.1%).  The prior
+    # 0.2 default reserved about 48 GB on a 240 GB gpu.a10 node and can prevent
+    # AIDP from provisioning the driver/executor containers.  Keep Spark's
+    # conservative 10% default unless the source cluster explicitly overrides it.
+    "spark.executor.memoryOverheadFactor":                     "0.1",
+    "spark.driver.memoryOverheadFactor":                       "0.1",
     "spark.kryoserializer.buffer.max":                         "512m",
     "spark.serializer":                                        "org.apache.spark.serializer.KryoSerializer",
     "spark.sql.shuffle.partitions":                            "2048",
@@ -112,6 +116,15 @@ AGGRESSIVE_AUTOSCALE_KEYS = frozenset(
 # the aggressive-autoscale defaults, leaving AIDP's platform autoscale behavior
 # in place. Consistent with the env-overridable-caps pattern used elsewhere.
 AIDP_NO_AGGRESSIVE_AUTOSCALE_ENV = "AIDP_NO_AGGRESSIVE_AUTOSCALE"
+
+# AI-DP ARM runtime compatibility policy (2026-08-06): Arrow-backed
+# ``toPandas()`` can expose executor-side JVM/Scala UDF deserialization
+# failures that do not reproduce on the equivalent AMD cluster. Keep Arrow
+# enabled as the general recommendation, but force it off when either role is
+# mapped to an ARM AIDP shape. This is applied after the customer/default
+# merge so an explicit DBX ``true`` cannot accidentally re-enable it.
+ARM_ARROW_CONFIG_KEY = "spark.sql.execution.arrow.pyspark.enabled"
+ARM_ARROW_CONFIG_VALUE = "false"
 
 
 def aggressive_autoscale_disabled() -> bool:
@@ -321,7 +334,7 @@ _RESERVED_CONF_KEYS = {
 #   2. AIDP already sizes executor/driver memory from driverShapeConfig /
 #      workerShapeConfig, with overhead as a percentage via
 #      spark.executor.memoryOverheadFactor / spark.driver.memoryOverheadFactor
-#      (both set to 0.2 in RECOMMENDED_SPARK_CONFIG). Those percentages scale
+#      (both set to 0.1 in RECOMMENDED_SPARK_CONFIG). Those percentages scale
 #      correctly to any shape; the absolute values don't.
 #   3. spark.driver.maxResultSize=0 (unlimited) is a DBX default that removes
 #      the runaway-collect() protection. AIDP has a sane default cap.
@@ -546,7 +559,7 @@ def _filter_spark_dict(
         if not is_env and kl in _DROP_ABSOLUTE_MEMORY_KEYS:
             # Absolute memory values are DBX-shape artifacts, not workload tuning.
             # AIDP sizes executor/driver memory from driverShapeConfig/workerShapeConfig,
-            # with overhead as a percentage (memoryOverheadFactor=0.2 in RECOMMENDED).
+            # with overhead as a percentage (memoryOverheadFactor=0.1 in RECOMMENDED).
             # See _DROP_ABSOLUTE_MEMORY_KEYS definition for full rationale.
             dropped.append((k, v, "absolute memory value (AIDP sizes from shape config + memoryOverheadFactor)"))
             continue
@@ -1043,6 +1056,29 @@ def convert_dbx_cluster(
                 + (" (overriding DBX value)" if _prev is not None else ""))
         spark_env[_ek] = _ev
     # ─── END: recommended cluster env vars ─────────────────────────────────
+
+    # ARM-specific override must run after the three-tier merge above. Both
+    # the source DBX value and the general AIDP recommendation may be ``true``;
+    # neither should win for an ARM-created cluster.
+    _arm_roles = [
+        role
+        for role, resolution in (("driver", driver_res), ("worker", worker_res))
+        if (resolution.aidp_shape or "").startswith("arm.")
+    ]
+    if _arm_roles:
+        _previous_arrow = spark_conf.get(ARM_ARROW_CONFIG_KEY)
+        spark_conf[ARM_ARROW_CONFIG_KEY] = ARM_ARROW_CONFIG_VALUE
+        shape_log_lines.append(
+            f"  [spark-config][ARM] {ARM_ARROW_CONFIG_KEY} "
+            f"{_previous_arrow!r} -> {ARM_ARROW_CONFIG_VALUE!r} "
+            f"(ARM roles: {', '.join(_arm_roles)})"
+        )
+        if str(_previous_arrow).lower() != ARM_ARROW_CONFIG_VALUE:
+            translated_conf.append((
+                ARM_ARROW_CONFIG_KEY,
+                _previous_arrow,
+                "forced false for AI-DP ARM runtime compatibility",
+            ))
 
     # Worker counts vs AIDP's live-verified bound (maxWorkerCount <= 2000,
     # per the API's own 400 message). Same test as per-node OCPU/memory —

@@ -147,6 +147,40 @@ def test_taskvalues_transitive_dependency_no_warn():
     assert plan.task_extra_params["C"][0]["value"] == "{{tasks.A.values.k}}"
 
 
+def test_bsrisk_timestamp_is_declared_once_and_wired_to_all_downstream_tasks():
+    task_keys = ["CacheEmbeddings", "LedgerExtraction", "EmbeddingsDataPrep",
+                 "EmbeddingGeneration", "upsert_embeddings", "Scoring"]
+    tasks = []
+    notebooks = {}
+    for index, task_key in enumerate(task_keys):
+        task = {"task_key": task_key,
+                "notebook_task": {"notebook_path": f"/{task_key}"}}
+        if index:
+            task["depends_on"] = [{"task_key": task_keys[index - 1]}]
+        tasks.append(task)
+        if index == 0:
+            notebooks[task_key] = _nb(
+                'dbutils.jobs.taskValues.set(key="scoring_timestamp", '
+                'value=time.time_ns() // 1000)'
+            )
+        else:
+            notebooks[task_key] = _nb(
+                'scoring_timestamp = dbutils.jobs.taskValues.get('
+                'taskKey="CacheEmbeddings", key="scoring_timestamp")'
+            )
+
+    plan = analyze_task_params(_settings(tasks), notebooks)
+
+    assert plan.task_extra_params["CacheEmbeddings"] == [
+        {"name": "scoring_timestamp", "value": ""}
+    ]
+    for task_key in task_keys[1:]:
+        assert plan.task_extra_params[task_key] == [
+            {"name": "scoring_timestamp",
+             "value": "{{tasks.CacheEmbeddings.values.scoring_timestamp}}"}
+        ]
+
+
 # ── _merge_params ───────────────────────────────────────────────────────────
 
 def test_merge_params_reference_overrides_empty_base():

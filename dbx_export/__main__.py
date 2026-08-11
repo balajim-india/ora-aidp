@@ -93,6 +93,18 @@ class ExitCode(IntEnum):
 # of truth so the upload + integrity paths can never disagree.
 RECOVERABLE_FILE_KINDS = frozenset({"jar"})
 
+_AIDP_SPADE_161_FALLBACK = (
+    "/Workspace/Databricks Jars/Production Jar/spade-assembly-1.6.1-fixed.jar"
+)
+
+
+def _known_aidp_file_fallback(uri: str, kind: str) -> Optional[str]:
+    """Return an AIDP substitute for a known unavailable source artifact."""
+    basename = uri.rsplit("/", 1)[-1].lower()
+    if kind == "jar" and re.search(r"^spade.*1\.6\.1.*\.jar$", basename):
+        return os.getenv("AIDP_SPADE_161_FALLBACK_PATH", _AIDP_SPADE_161_FALLBACK)
+    return None
+
 
 # ─── Logging ────────────────────────────────────────────────────────
 
@@ -412,6 +424,11 @@ def _parse_pip_install_line(args_text: str) -> List[str]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        # Notebook magics commonly quote version constraints, e.g.
+        # ``%pip install 'urllib3<2'``.  A requirements file must contain
+        # ``urllib3<2`` without the shell quotes; retaining them makes the
+        # AIDP cluster-library installer reject the entire generated file.
+        tok = tok.strip("'\"")
         if tok.startswith("-"):
             # Flag; skip. `-r file.txt` swallows the next token as its arg.
             if tok in ("-r", "--requirement", "-e", "--editable",
@@ -650,6 +667,142 @@ def phase1_discover_init_script_artifacts(dbx: DbxClient, graph: Graph) -> None:
 # ─── Phase 2 — Upload ──────────────────────────────────────────────
 
 
+_FILE_LIBRARY_KEYS = ("jar", "whl", "egg", "requirements")
+_HEALTHY_LIBRARY_STATES = {
+    "INSTALLED", "RESOLVED", "INSTALL_ON_RESTART", "PENDING", "RESOLVING",
+}
+
+
+def _task_file_library_refs(
+    settings: Dict[str, Any],
+    *,
+    job_cluster_key: Optional[str] = None,
+    existing_cluster_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Collect unique file-backed libraries used by tasks on one cluster.
+
+    Databricks stores notebook-task libraries on ``tasks[].libraries`` rather
+    than inside ``job_clusters[].new_cluster``. Cluster provisioning must merge
+    them explicitly or customer JARs are uploaded but never attached.
+    """
+    refs: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for task in settings.get("tasks", []) or []:
+        if job_cluster_key is not None:
+            if task.get("job_cluster_key") != job_cluster_key:
+                continue
+        elif existing_cluster_id is not None:
+            if task.get("existing_cluster_id") != existing_cluster_id:
+                continue
+        else:
+            continue
+        for lib in task.get("libraries", []) or []:
+            match = next(
+                ((key, lib.get(key)) for key in _FILE_LIBRARY_KEYS if lib.get(key)),
+                None,
+            )
+            if match is None:
+                continue
+            key, value = match
+            marker = (key, str(value))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            refs.append({key: value})
+    return refs
+
+
+def _extend_unique_file_library_refs(
+    destination: List[Dict[str, Any]], refs: List[Dict[str, Any]],
+) -> None:
+    seen = {
+        (key, str(lib.get(key)))
+        for lib in destination
+        for key in _FILE_LIBRARY_KEYS
+        if lib.get(key)
+    }
+    for lib in refs:
+        match = next(
+            ((key, lib.get(key)) for key in _FILE_LIBRARY_KEYS if lib.get(key)),
+            None,
+        )
+        if match is None:
+            continue
+        marker = (match[0], str(match[1]))
+        if marker not in seen:
+            destination.append(lib)
+            seen.add(marker)
+
+
+def _unmapped_file_library_refs(
+    refs: List[Dict[str, Any]], uri_to_aidp: Dict[str, str],
+) -> List[str]:
+    return [
+        str(lib[key])
+        for lib in refs
+        for key in _FILE_LIBRARY_KEYS
+        if lib.get(key) and not uri_to_aidp.get(lib[key])
+    ]
+
+
+def _library_install_identity(item: Dict[str, Any]) -> Tuple[str, str]:
+    lib_type = str(item.get("type") or "").upper()
+    value = item.get("path") or item.get("package") or item.get("coordinates") or ""
+    return lib_type, str(value)
+
+
+def _reconcile_cluster_library_items(
+    aidp: AidpClient,
+    cluster_key: str,
+    desired_items: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Install only desired attachments absent from an exporter-owned cluster."""
+    current = aidp.get_cluster_libraries(cluster_key)
+    present = {
+        _library_install_identity(item)
+        for item in current
+        if str(item.get("status") or "").upper() in _HEALTHY_LIBRARY_STATES
+    }
+    missing = [
+        item for item in desired_items
+        if _library_install_identity(item) not in present
+    ]
+    if missing:
+        aidp.install_cluster_libraries(cluster_key, missing)
+    return missing
+
+
+def _reconcile_task_file_libraries(
+    aidp: AidpClient,
+    cluster_key: str,
+    refs: List[Dict[str, Any]],
+    uri_to_aidp: Dict[str, str],
+    report: Report,
+    label: str,
+) -> List[Dict[str, Any]]:
+    """Attach task-scoped file libraries when an AIDP cluster is reused.
+
+    Databricks task libraries are not part of the cluster spec.  This helper is
+    deliberately called for named-cluster reuse *and* ``--cluster-key``
+    overrides; otherwise an E2E rerun can produce valid notebooks on a cluster
+    that is still missing the customer's JARs.
+    """
+    unmapped = _unmapped_file_library_refs(refs, uri_to_aidp)
+    if unmapped:
+        msg = f"task libraries not exported for {label}: " + ", ".join(unmapped)
+        tprint(f"    [WARN] {msg}")
+        report.errors.append(f"library-artifact-missing: {msg}")
+    desired = build_library_install_items(refs, uri_to_aidp)
+    if not desired:
+        return []
+    missing = _reconcile_cluster_library_items(aidp, cluster_key, desired)
+    tprint(
+        f"    [library-reconcile] {label}: "
+        f"{len(missing)} missing attachment(s) submitted"
+    )
+    return missing
+
+
 def _path_for_notebook(
     dbx_path: str,
     target_base: str,
@@ -707,14 +860,6 @@ def phase2_upload_notebooks(
         nb_target_paths[dbx_path] = aidp_path
 
         # Determine action: upload real, upload placeholder, or skip.
-        existing = None
-        try:
-            existing = aidp.get_notebook(aidp_path)
-        except AidpApiError as e:
-            report.errors.append(f"probe-failed: {aidp_path}: {e}")
-
-        existing_is_placeholder = ph_mod.is_placeholder(existing)
-
         # Defensive: if the BFS somehow skipped fetching this notebook (e.g.
         # discovered late and not re-queued), treat it as an export failure
         # so the rest of the pipeline doesn't crash on nb_dict=None.
@@ -740,9 +885,27 @@ def phase2_upload_notebooks(
             continue
 
         # Case B: real export OK.
+        # Utilities are FILE objects. Never probe them through the notebook
+        # JSON endpoint: plain text and binary .py artifacts are not notebooks.
+        if not node.is_notebook:
+            if aidp.object_exists(aidp_path) and not overwrite:
+                tprint(f"  SKIP utility (exists): {aidp_path}")
+                report.notebooks.append(NotebookResult(
+                    dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
+                    status="SKIPPED_EXISTS",
+                ))
+                continue
+        else:
+            existing = None
+            try:
+                existing = aidp.get_notebook(aidp_path)
+            except AidpApiError as e:
+                report.errors.append(f"probe-failed: {aidp_path}: {e}")
+            existing_is_placeholder = ph_mod.is_placeholder(existing)
+
         # Skip if real exists and not overwriting (but DO overwrite placeholders
         # left by older runs — that's the migration path).
-        if existing is not None and not existing_is_placeholder and not overwrite:
+        if node.is_notebook and existing is not None and not existing_is_placeholder and not overwrite:
             tprint(f"  SKIP notebook (exists): {aidp_path}")
             report.notebooks.append(NotebookResult(
                 dbx_path=dbx_path, aidp_path=aidp_path, role=node.role,
@@ -884,6 +1047,25 @@ def phase2_upload_files(
             ))
             continue
         if node.fetch_error is not None:
+            fallback = _known_aidp_file_fallback(uri, node.kind)
+            if fallback:
+                try:
+                    fallback_bytes = aidp.download_file(fallback)
+                except AidpApiError as e:
+                    tprint(f"  [FAIL] configured fallback unavailable: {fallback}: {e}")
+                else:
+                    uri_to_aidp[uri] = fallback
+                    tprint(f"  [OK] substituted unavailable source: {uri} -> {fallback}")
+                    report.files.append(FileResult(
+                        dbx_source=uri, aidp_path=fallback, kind=node.kind,
+                        status="VALIDATED", sha256=file_sha256(fallback_bytes),
+                        size_bytes=len(fallback_bytes),
+                        failure_reason=(
+                            f"source unavailable ({node.fetch_error}); "
+                            "used verified AIDP fallback"
+                        ),
+                    ))
+                    continue
             cluster_file_failed = True
             tprint(f"  [FAIL] file fetch: {uri}: {node.fetch_error}")
             report.files.append(FileResult(
@@ -1235,6 +1417,9 @@ def phase3_create_clusters_and_workflows(
         for jc in settings.get("job_clusters", []) or []:
             jc_key = jc.get("job_cluster_key")
             new_cluster = jc.get("new_cluster") or {}
+            task_file_refs = _task_file_library_refs(
+                settings, job_cluster_key=jc_key,
+            )
             # Fallback order: explicit cluster_name on the JobCluster, then
             # on the new_cluster, then the job_cluster_key (already a unique
             # identifier inside the DBX spec — usually descriptive enough).
@@ -1248,13 +1433,41 @@ def phase3_create_clusters_and_workflows(
 
             if cluster_override_key:
                 dbx_key_to_aidp_key[jc_key] = cluster_override_key
+                try:
+                    _reconcile_task_file_libraries(
+                        aidp, cluster_override_key, task_file_refs,
+                        uri_to_aidp, report, str(jc_key),
+                    )
+                except AidpApiError as e:
+                    tprint(
+                        f"    [WARN] library reconciliation on "
+                        f"{cluster_override_key} failed: {e}"
+                    )
+                    report.errors.append(
+                        f"library-reconcile: {cluster_override_key}: {e}"
+                    )
                 cluster_status_msgs.append(f"{jc_key} → REUSED override {cluster_override_key}")
                 continue
 
             # Reuse if cluster with that name already exists (do NOT modify it).
             existing = aidp.find_cluster_by_name(target_cluster_name)
             if existing:
-                dbx_key_to_aidp_key[jc_key] = existing.get("key")
+                existing_key = existing.get("key")
+                dbx_key_to_aidp_key[jc_key] = existing_key
+                if existing_key:
+                    try:
+                        _reconcile_task_file_libraries(
+                            aidp, existing_key, task_file_refs,
+                            uri_to_aidp, report, str(jc_key),
+                        )
+                    except AidpApiError as e:
+                        tprint(
+                            f"    [WARN] library reconciliation on "
+                            f"{existing_key} failed: {e}"
+                        )
+                        report.errors.append(
+                            f"library-reconcile: {existing_key}: {e}"
+                        )
                 cluster_status_msgs.append(f"{jc_key} → REUSED {target_cluster_name} ({existing.get('key')})")
                 continue
 
@@ -1264,6 +1477,7 @@ def phase3_create_clusters_and_workflows(
                     new_cluster=new_cluster,
                     cluster_display_name=cluster_display,
                     prefix=prefix,
+                    extra_libraries=task_file_refs,
                 )
             except ShapeCapacityError as e:
                 # The DBX spec asks for more than the AIDP shape can provide.
@@ -1443,8 +1657,25 @@ def phase3_create_clusters_and_workflows(
             if t.get("existing_cluster_id")
         })
         for existing_id in existing_ids:
+            task_file_refs = _task_file_library_refs(
+                settings, existing_cluster_id=existing_id,
+            )
             if cluster_override_key:
                 dbx_existing_to_aidp_key[existing_id] = cluster_override_key
+                try:
+                    _reconcile_task_file_libraries(
+                        aidp, cluster_override_key, task_file_refs,
+                        uri_to_aidp, report,
+                        f"existing_cluster_id {existing_id}",
+                    )
+                except AidpApiError as e:
+                    tprint(
+                        f"    [WARN] library reconciliation on "
+                        f"{cluster_override_key} failed: {e}"
+                    )
+                    report.errors.append(
+                        f"library-reconcile: {cluster_override_key}: {e}"
+                    )
                 cluster_status_msgs.append(f"existing_cluster_id {existing_id} → REUSED override {cluster_override_key}")
                 continue
             try:
@@ -1461,7 +1692,23 @@ def phase3_create_clusters_and_workflows(
             target_cluster_name = sanitize_cluster_name(cluster_display, prefix)
             already_on_aidp = aidp.find_cluster_by_name(target_cluster_name)
             if already_on_aidp:
-                dbx_existing_to_aidp_key[existing_id] = already_on_aidp.get("key")
+                existing_key = already_on_aidp.get("key")
+                dbx_existing_to_aidp_key[existing_id] = existing_key
+                if existing_key:
+                    try:
+                        _reconcile_task_file_libraries(
+                            aidp, existing_key, task_file_refs,
+                            uri_to_aidp, report,
+                            f"existing_cluster_id {existing_id}",
+                        )
+                    except AidpApiError as e:
+                        tprint(
+                            f"    [WARN] library reconciliation on "
+                            f"{existing_key} failed: {e}"
+                        )
+                        report.errors.append(
+                            f"library-reconcile: {existing_key}: {e}"
+                        )
                 cluster_status_msgs.append(
                     f"existing_cluster_id {existing_id} → REUSED {target_cluster_name} "
                     f"({already_on_aidp.get('key')})"
@@ -1474,6 +1721,7 @@ def phase3_create_clusters_and_workflows(
                     new_cluster=dbx_cluster,
                     cluster_display_name=cluster_display,
                     prefix=prefix,
+                    extra_libraries=task_file_refs,
                 )
             except ShapeCapacityError as e:
                 # Same treatment as the job_clusters loop: fail this cluster

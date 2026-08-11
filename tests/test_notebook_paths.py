@@ -117,6 +117,22 @@ class TestScanForRunDeps:
         assert len(deps) == 1
         assert deps[0][0] == "/path/in_code.ipynb"
 
+    def test_workspace_data_path_is_not_a_phantom_notebook_dependency(self):
+        nb = _make_notebook(
+            'model_scaling_files_path = '
+            '"/Workspace/Users/u/BSRISK/DL V2/artifacts"'
+        )
+        assert self._scan(nb) == []
+
+    def test_loose_paths_remain_enabled_for_dynamic_notebook_run(self):
+        nb = _make_notebook(
+            'work_items = [("model", "./prepare", "./score")]\n'
+            'dbutils.notebook.run(path, 0)'
+        )
+        paths = [path for path, _ in self._scan(nb)]
+        assert "./prepare.ipynb" in paths
+        assert "./score.ipynb" in paths
+
     # ── dbutils.notebook.run patterns ──
 
     def test_dbutils_notebook_run_double_quotes(self):
