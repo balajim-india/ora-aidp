@@ -25,6 +25,7 @@ import re
 import copy
 import time
 import base64
+import hashlib
 import tempfile
 import shutil
 import argparse
@@ -273,6 +274,11 @@ SKIP_MIGRATED = False  # default DISABLED (2026-08-05): force fresh migration so
 DEPENDENCY_BACKFILL = True  # post-run scan across all migrated notebooks
 DIRECT_EXECUTE = False  # if True, skip AI analysis/migration and execute cells as-is (useful for WS tests)
 CODE_ONLY = False  # if True, migrate every root/dependency cell without executing notebook code
+# Source-notebook lifecycle.  "output" preserves the historic behaviour: final
+# notebooks are written only under MIGRATED_BASE.  The other modes keep a
+# workspace-visible, valid .ipynb work copy next to the source.  Replacement is
+# deliberately opt-in because it modifies customer-owned source files.
+NOTEBOOK_LIFECYCLE = "output"  # output | staged | replace-source
 
 # ─── BEGIN: skip-cells-on-connection-died (opt-out, feature-flagged) ────────
 # Introduced 2026-07-20 for Navi migration long-cell tolerance;
@@ -487,6 +493,101 @@ async def download_notebook_async(path: str) -> Optional[bytes]:
     """Non-blocking wrapper: runs download_notebook in a thread pool."""
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(None, download_notebook, path)
+
+
+# ─── Source notebook staging / replacement ───────────────────────────
+
+def _workspace_path(path: str) -> str:
+    """Return the FUSE path used by the AIDP execution session."""
+    return path if path.startswith("/") else "/Workspace/" + path.lstrip("/")
+
+
+def _lifecycle_paths(notebook_path: str) -> Tuple[str, str, str]:
+    """Return source path, in-progress path, and numbered-backup stem."""
+    source = _workspace_path(notebook_path)
+    stem = source[:-6] if source.endswith(".ipynb") else source
+    return source, stem + "_inpro.ipynb", stem + "_bkpv{}.ipynb"
+
+
+async def _workspace_write_text_atomic(session: AIDPSession, remote_path: str,
+                                       content: str) -> None:
+    """Write a workspace file through the kernel then atomically promote it.
+
+    The content is uploaded in chunks to a sibling temporary file.  ``os.replace``
+    prevents readers from observing a half-uploaded notebook on AIDP's workspace
+    FUSE mount.  The subsequent read-back verification remains authoritative.
+    """
+    temp_path = remote_path + ".aidp_uploading"
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    chunks = [encoded[i:i + 45000] for i in range(0, len(encoded), 45000)] or [""]
+    setup = (
+        "import base64, builtins, os\n"
+        f"_p={temp_path!r}; os.makedirs(os.path.dirname(_p), exist_ok=True)\n"
+        f"builtins.open(_p, 'wb').write(base64.b64decode({chunks[0]!r}))\n"
+    )
+    result = await session.execute(setup, timeout=60)
+    if result.get("status") != "ok":
+        raise RuntimeError(f"workspace staging write failed for {remote_path}")
+    for chunk in chunks[1:]:
+        result = await session.execute(
+            "import base64, builtins\n"
+            f"builtins.open({temp_path!r}, 'ab').write(base64.b64decode({chunk!r}))\n",
+            timeout=60,
+        )
+        if result.get("status") != "ok":
+            raise RuntimeError(f"workspace staging append failed for {remote_path}")
+    result = await session.execute(f"import os; os.replace({temp_path!r}, {remote_path!r})", timeout=60)
+    if result.get("status") != "ok":
+        raise RuntimeError(f"workspace staging promote failed for {remote_path}")
+
+
+async def _workspace_file_exists(session: AIDPSession, remote_path: str) -> bool:
+    result = await session.execute(f"import os; print(os.path.exists({remote_path!r}))", timeout=30)
+    return "True" in format_outputs(result.get("outputs", []))
+
+
+async def _next_backup_path(session: AIDPSession, backup_stem: str) -> str:
+    for version in range(1, 10001):
+        candidate = backup_stem.format(version)
+        if not await _workspace_file_exists(session, candidate):
+            return candidate
+    raise RuntimeError(f"no free backup version for {backup_stem}")
+
+
+async def _verify_workspace_notebook(session: AIDPSession, remote_path: str,
+                                     expected_sha256: str) -> None:
+    """Read back a staged notebook and verify both bytes and notebook shape."""
+    result = await session.execute(
+        "import base64, builtins, hashlib, json\n"
+        f"_raw=builtins.open({remote_path!r}, 'rb').read()\n"
+        "json.loads(_raw.decode('utf-8'))\n"
+        "print(hashlib.sha256(_raw).hexdigest())\n",
+        timeout=60,
+    )
+    actual = format_outputs(result.get("outputs", [])).strip().splitlines()
+    if result.get("status") != "ok" or expected_sha256 not in actual:
+        raise RuntimeError(f"workspace notebook verification failed for {remote_path}")
+
+
+async def _prepare_notebook_lifecycle(session: AIDPSession, notebook_path: str,
+                                      original_content: bytes, log_fn=None) -> Optional[dict]:
+    """Create an exact backup and a valid _inpro notebook before conversion."""
+    if NOTEBOOK_LIFECYCLE == "output":
+        return None
+    source_path, inpro_path, backup_stem = _lifecycle_paths(notebook_path)
+    original_sha = hashlib.sha256(original_content).hexdigest()
+    backup_path = await _next_backup_path(session, backup_stem)
+    original_text = original_content.decode("utf-8")
+    await _workspace_write_text_atomic(session, backup_path, original_text)
+    await _verify_workspace_notebook(session, backup_path, original_sha)
+    await _workspace_write_text_atomic(session, inpro_path, original_text)
+    await _verify_workspace_notebook(session, inpro_path, original_sha)
+    if log_fn:
+        log_fn(f"Lifecycle staged: backup={backup_path}, in-progress={inpro_path}")
+    return {
+        "source_path": source_path, "inpro_path": inpro_path,
+        "backup_path": backup_path, "source_sha256": original_sha,
+    }
 
 
 # ─── Claude API ───────────────────────────────────────────────────────
@@ -10113,6 +10214,20 @@ async def process_notebook(
             log.log("DOWNLOAD FAILED")
             return {"path": notebook_path, "task": task_key, "status": "DOWNLOAD_FAILED"}
 
+        # Source replacement is intentionally limited to top-level task notebooks.
+        # Dependencies are copied under MIGRATED_BASE for snapshot isolation; replacing
+        # their customer-owned sources as a side effect of a parent task is unsafe.
+        lifecycle = None
+        conversion_groups = []
+        if NOTEBOOK_LIFECYCLE != "output" and not task_key.startswith("dep_"):
+            try:
+                lifecycle = await _prepare_notebook_lifecycle(
+                    session, notebook_path, content, log_fn=log.log)
+            except Exception as lifecycle_error:
+                log.log(f"LIFECYCLE STAGING FAILED: {lifecycle_error}")
+                return {"path": notebook_path, "task": task_key,
+                        "status": "LIFECYCLE_STAGING_FAILED"}
+
         local_nb = os.path.join(tmpdir, "original.ipynb")
         with open(local_nb, 'wb') as f:
             f.write(content)
@@ -10321,6 +10436,35 @@ async def process_notebook(
                 cells, session, cell_context, catalog_context, bucket_mapping_ctx, log_fn=log.log)
             analysis = "\n".join(render_cell_plan(p) for p in cell_plans if p["action"] != "skip_empty")
             log.log(f"Analysis complete: {len(cell_plans)} cell plans")
+
+        # Groups provide shared conversion context, but never merge physical
+        # cells.  The existing executor still runs each cell in original order.
+        from notebook_grouping import attach_group_metadata, build_groups
+        default_language = _native_lang_from_nb(nb) or "python"
+        conversion_groups = build_groups(cells, cell_plans,
+                                         default_language=default_language)
+        group_by_cell = {
+            cell_index: group for group in conversion_groups
+            for cell_index in group["cells"]
+        }
+
+        # Keep the working notebook runnable: groups live only in metadata and
+        # refer to original cell indexes.
+        if lifecycle:
+            try:
+                staged_nb = copy.deepcopy(nb)
+                attach_group_metadata(staged_nb, conversion_groups, lifecycle["source_path"],
+                                      lifecycle["source_sha256"])
+                staged_text = json.dumps(staged_nb, indent=1)
+                await _workspace_write_text_atomic(session, lifecycle["inpro_path"], staged_text)
+                await _verify_workspace_notebook(
+                    session, lifecycle["inpro_path"],
+                    hashlib.sha256(staged_text.encode("utf-8")).hexdigest())
+                log.log(f"Lifecycle working notebook updated: {len(conversion_groups)} conversion group(s)")
+            except Exception as lifecycle_error:
+                log.log(f"LIFECYCLE GROUP STAGING FAILED: {lifecycle_error}")
+                return {"path": notebook_path, "task": task_key,
+                        "status": "LIFECYCLE_STAGING_FAILED"}
 
         # ── Step 1b: Install missing Python packages upfront ──
         local_module_src_roots = []
@@ -10648,6 +10792,23 @@ else:
             # TODO: table names are same on AIDP (just default. prefix for 3-part names), full catalog not needed
             # Full catalog: cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context}"
             cell_migrate_context = f"{cell_plan_text}\n\n{accumulated_ctx}\n\n{bucket_mapping_ctx}\n\n{catalog_context[:2000]}{mirror_ctx}"
+            _group = group_by_cell.get(i)
+            if _group and len(_group["cells"]) > 1:
+                # Give the converter the neighbouring cells' intent without
+                # changing delivery/execution granularity.  This is bounded so
+                # a long group cannot crowd out the per-cell safety context.
+                _companions = []
+                for _group_index in _group["cells"]:
+                    if _group_index == i:
+                        continue
+                    _group_source = "".join(cells[_group_index].get("source", []))
+                    _companions.append(f"--- Group cell {_group_index} ---\n{_group_source}")
+                _group_context = "\n".join(_companions)[:8000]
+                cell_migrate_context += (
+                    f"\n\n=== CONVERSION GROUP {_group['id']} (Python, cells "
+                    f"{_group['cells']}; preserve each cell separately) ===\n{_group_context}"
+                )
+
             # ── Fix 7o (2026-07-26): surgical slack-execution neutralisation ──
             #
             # Previous behaviour (2026-07-25 Sigmoid workaround, kept until the
@@ -12930,8 +13091,37 @@ WHEN TO REWIND: If this is the final attempt and the root cause appears to be up
                 }
                 prepend_cells.append(local_syspath_cell)
             final_nb["cells"] = prepend_cells + stripped_cells
+            # A source-replacement notebook must retain the customer's physical
+            # cell topology.  Existing output-mode behaviour may prepend a
+            # sys.path bootstrap cell; leave that behaviour untouched for output
+            # artifacts, but do not silently publish such a topology change back
+            # over the source notebook.
+            lifecycle_topology_ok = (
+                not lifecycle or (
+                    len(final_nb["cells"]) == len(nb.get("cells", [])) and
+                    all(a.get("cell_type") == b.get("cell_type")
+                        for a, b in zip(final_nb["cells"], nb.get("cells", [])))
+                )
+            )
+            if lifecycle and lifecycle_topology_ok:
+                from notebook_grouping import attach_group_metadata
+                attach_group_metadata(final_nb, conversion_groups,
+                                      lifecycle["source_path"], lifecycle["source_sha256"])
+            elif lifecycle:
+                log.log("LIFECYCLE: final notebook changed cell topology; source publish will be blocked")
             with open(final_nb_path, 'w') as f:
                 json.dump(final_nb, f, indent=1)
+
+            # Update the visible work notebook with the reconstructed notebook
+            # before publishing.  It is always a normal .ipynb and keeps cells
+            # in their original order; only source code and metadata change.
+            if lifecycle:
+                staged_final_text = json.dumps(final_nb, indent=1)
+                await _workspace_write_text_atomic(session, lifecycle["inpro_path"], staged_final_text)
+                await _verify_workspace_notebook(
+                    session, lifecycle["inpro_path"],
+                    hashlib.sha256(staged_final_text.encode("utf-8")).hexdigest())
+                log.log(f"Lifecycle in-progress notebook saved: {lifecycle['inpro_path']}")
 
             log_path = os.path.join(tmpdir, "execution_log.txt")
             with open(log_path, 'w') as f:
@@ -13131,6 +13321,31 @@ print(f'[Fix 7q] sibling-py copy from {{_src_sib!r}} to {{_dst_sib!r}}: copied={
 
         # Update migration registry only if upload succeeded
         if upload_ok:
+            # Publish is the sole destructive lifecycle action.  It is gated by
+            # a clean PASS, an exact source fingerprint (to protect concurrent
+            # edits), a verified numbered backup, and unchanged cell topology.
+            if lifecycle and NOTEBOOK_LIFECYCLE == "replace-source":
+                publish_allowed = overall == "PASS" and lifecycle_topology_ok
+                if not publish_allowed:
+                    log.log(f"LIFECYCLE: source not replaced (status={overall}, topology_ok={lifecycle_topology_ok})")
+                else:
+                    try:
+                        live_source = await download_notebook_async(lifecycle["source_path"])
+                        if not live_source or hashlib.sha256(live_source).hexdigest() != lifecycle["source_sha256"]:
+                            raise RuntimeError("source changed since lifecycle staging; refusing overwrite")
+                        with open(final_nb_path, "r", encoding="utf-8") as final_file:
+                            publish_text = final_file.read()
+                        await _workspace_write_text_atomic(session, lifecycle["source_path"], publish_text)
+                        await _verify_workspace_notebook(
+                            session, lifecycle["source_path"],
+                            hashlib.sha256(publish_text.encode("utf-8")).hexdigest())
+                        log.log(f"LIFECYCLE: source replaced; backup retained at {lifecycle['backup_path']}")
+                    except Exception as publish_error:
+                        # The final artifact remains under MIGRATED_BASE and the
+                        # original remains protected.  Surface the publish failure
+                        # in the task result rather than claiming replacement.
+                        log.log(f"LIFECYCLE PUBLISH FAILED: {publish_error}")
+                        overall = "PUBLISH_FAILED_SOURCE_UNCHANGED"
             try:
                 await registry_update(session, notebook_path, migrated_nb_path, job_name, overall)
                 log.log(f"  Registry updated: {registry_key(notebook_path)} -> {migrated_nb_path}")
@@ -15769,7 +15984,7 @@ with builtins.open('{pkg_path}', 'wb') as f:
 # ─── Main ────────────────────────────────────────────────────────────
 
 async def main():
-    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, ONLY_TASKS, SKIP_MIGRATED, DEPENDENCY_BACKFILL, DIRECT_EXECUTE, CODE_ONLY
+    global AIDP_BASE, DATALAKE_OCID, WORKSPACE_ID, OCI_PROFILE, OUTPUT_BASE, DOWNLOAD_META_URL, _SIGNER, START_TASK, ONLY_TASKS, SKIP_MIGRATED, DEPENDENCY_BACKFILL, DIRECT_EXECUTE, CODE_ONLY, NOTEBOOK_LIFECYCLE
     parser = argparse.ArgumentParser(description="Job Migration Orchestrator")
     parser.add_argument("--parallel", type=int, default=20)
     parser.add_argument("--cluster", default=None,
@@ -15829,6 +16044,14 @@ async def main():
     _mode_grp.add_argument("--code-only", action="store_true",
                         help="Convert every root and dependency notebook without executing cells. "
                              "Results are marked CONVERTED_NOT_VALIDATED and workflows are not promoted.")
+    parser.add_argument(
+        "--notebook-lifecycle", choices=("output", "staged", "replace-source"),
+        default="output",
+        help="Notebook delivery mode: output keeps current separate migrated copies; "
+             "staged creates <name>_bkpvN.ipynb and <name>_inpro.ipynb beside each "
+             "top-level source; replace-source additionally replaces the source only "
+             "after a verified PASS. Default: output.",
+    )
     parser.add_argument("--wave-size", type=int, default=None,
                         help="Max concurrent migration processes per wave (cross-process via "
                              "ThrottleCoordinator). Drives the OCI Object Storage hardening "
@@ -15879,6 +16102,9 @@ async def main():
     DEPENDENCY_BACKFILL = args.dependency_backfill
     DIRECT_EXECUTE = args.direct_execute
     CODE_ONLY = args.code_only
+    NOTEBOOK_LIFECYCLE = args.notebook_lifecycle
+    if NOTEBOOK_LIFECYCLE == "replace-source" and CODE_ONLY:
+        raise StrictPreflightError("--notebook-lifecycle replace-source cannot be used with --code-only")
     # Propagate into agent_migrate (separate module with its own copies)
     import agent_migrate as _am
     _am.AIDP_BASE     = AIDP_BASE
@@ -15926,6 +16152,7 @@ async def main():
     tprint(f"Jobs: {len(jobs)}")
     tprint(f"Cluster: {args.cluster or '(per-task from manifest)'}")
     tprint(f"Output: {OUTPUT_BASE}")
+    tprint(f"Notebook lifecycle: {NOTEBOOK_LIFECYCLE}")
     tprint(f"Started: {datetime.now().isoformat()}")
 
     # Propagate AIDP config into cluster_lifecycle module
