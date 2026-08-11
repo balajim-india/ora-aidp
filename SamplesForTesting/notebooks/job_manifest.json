@@ -1,0 +1,62 @@
+{
+  "jobs": {
+    "NotebookLifecycleFixtureSuite": {
+      "layers": [
+        [
+          {
+            "task_key": "01_python_context_and_write",
+            "notebook_path": "testing/notebooks/01_python_context_and_write.ipynb",
+            "run_deps": [],
+            "parameters": {
+              "run_date": "2026-08-01"
+            }
+          },
+          {
+            "task_key": "02_mixed_python_sql_scala",
+            "notebook_path": "testing/notebooks/02_mixed_python_sql_scala.ipynb",
+            "run_deps": [],
+            "parameters": {}
+          },
+          {
+            "task_key": "03_widgets_task_values_and_dependencies",
+            "notebook_path": "testing/notebooks/03_widgets_task_values_and_dependencies.ipynb",
+            "run_deps": [
+              "testing/notebooks/shared_common.ipynb",
+              "testing/notebooks/child_transform.ipynb"
+            ],
+            "parameters": {
+              "process_date": "2026-08-01",
+              "load_mode": "incremental"
+            }
+          },
+          {
+            "task_key": "04_storage_tables_streaming",
+            "notebook_path": "testing/notebooks/04_storage_tables_streaming.ipynb",
+            "run_deps": [],
+            "parameters": {}
+          },
+          {
+            "task_key": "05_magic_and_side_effect_boundaries",
+            "notebook_path": "testing/notebooks/05_magic_and_side_effect_boundaries.ipynb",
+            "run_deps": [
+              "testing/notebooks/child_transform.ipynb"
+            ],
+            "parameters": {}
+          },
+          {
+            "task_key": "06_native_scala_etl",
+            "notebook_path": "testing/notebooks/06_native_scala_etl.ipynb",
+            "run_deps": [],
+            "parameters": {}
+          },
+          {
+            "task_key": "07_native_sql_ddl_dml",
+            "notebook_path": "testing/notebooks/07_native_sql_ddl_dml.ipynb",
+            "run_deps": [],
+            "parameters": {}
+          }
+        ]
+      ]
+    }
+  }
+}
