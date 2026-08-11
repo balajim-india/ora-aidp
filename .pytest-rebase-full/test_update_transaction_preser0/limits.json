@@ -1,0 +1,20 @@
+{
+  "_meta": {
+    "verified": "x"
+  },
+  "shapeA.generic": {
+    "ocpus_valid": [
+      1
+    ]
+  },
+  "shapeB.generic": {
+    "ocpus_valid": [
+      2
+    ]
+  },
+  "shapeC.generic": {
+    "ocpus_valid": [
+      4
+    ]
+  }
+}

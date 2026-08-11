@@ -1,0 +1,14 @@
+{
+  "budget": 1,
+  "cb_events": [],
+  "in_flight": [
+    {
+      "acquired_at": 1785497079.8106408,
+      "label": "real",
+      "lease_id": "897f0dd72d8f4943a119d00ac1df25fb",
+      "pid": 29028
+    }
+  ],
+  "last_cb_at": 0.0,
+  "original_budget": 1
+}

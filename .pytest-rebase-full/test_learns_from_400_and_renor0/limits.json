@@ -1,0 +1,20 @@
+{
+  "_meta": {
+    "verification": {
+      "amd.generic": {
+        "date": "2026-07-31",
+        "source": "self-heal",
+        "status": "partial"
+      }
+    }
+  },
+  "amd.generic": {
+    "memory_by_ocpu": {
+      "4": [
+        32,
+        64,
+        128
+      ]
+    }
+  }
+}

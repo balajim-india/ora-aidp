@@ -1,0 +1,733 @@
+{
+  "key": "1cf65776-76f4-4510-88a8-02407be17498",
+  "name": "ai_tool_FL_Queries_Run_1785385800049_80184817",
+  "jobKey": "2bb86120-a4e4-459a-8476-209c26506a31",
+  "jobName": "ai_tool_FL_Queries_Run",
+  "parentJobRunKey": null,
+  "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+  "parentTaskRunKey": null,
+  "tasks": [
+    {
+      "type": "IF_ELSE_TASK",
+      "taskKey": "Stop_Queries_Run",
+      "dependsOn": [],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": null,
+      "minRetryIntervalMillis": null,
+      "isRetryOnTimeout": null,
+      "expressions": [
+        {
+          "key": "A",
+          "value": "\"True\" == \"False\""
+        }
+      ],
+      "condition": "A",
+      "parameters": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "get_daily_data",
+      "dependsOn": [
+        {
+          "taskKey": "Stop_Queries_Run",
+          "outcome": "true"
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/1._get_daily_data.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "d29421e4-0803-41cd-9eb1-b19f14cf29e8",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "172"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "batch_dates",
+          "value": "45"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "get_daily_data"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "optimize_tables",
+      "dependsOn": [],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/3._optimize_tables.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "177"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "batch_dates",
+          "value": "45"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "optimize_tables"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "populate_queries_table",
+      "dependsOn": [
+        {
+          "taskKey": "get_daily_data",
+          "outcome": null
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/2._populate_queries_table.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "172"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "batch_dates",
+          "value": "45"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "populate_queries_table"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "weekly_queries_metrics",
+      "dependsOn": [
+        {
+          "taskKey": "populate_queries_table",
+          "outcome": null
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/5._Weekly_Queries_metrics.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "172"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "size_manual_override",
+          "value": "False"
+        },
+        {
+          "name": "batch_dates",
+          "value": "45"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "weekly_queries_metrics"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "generate_base",
+      "dependsOn": [
+        {
+          "taskKey": "weekly_queries_metrics",
+          "outcome": null
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/4._create_base_for_weekly_trigger.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "172"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "unique_key",
+          "value": "weekly_fl_queries_run_158"
+        },
+        {
+          "name": "batch_dates",
+          "value": "45"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "generate_base"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "trigger_auto_fl",
+      "dependsOn": [
+        {
+          "taskKey": "generate_base",
+          "outcome": null
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/4._trigger_autoFL_weekly.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "177"
+        },
+        {
+          "name": "spade_version",
+          "value": "158"
+        },
+        {
+          "name": "unique_key",
+          "value": "weekly_fl_queries_run_158"
+        },
+        {
+          "name": "batch_dates",
+          "value": "3"
+        },
+        {
+          "name": "sources",
+          "value": "['app', 'device_cds', 'device', 'spade_cds', 'bureau', 'loan', 'customer_app', 'cibil_customer', 'cibil_loan', 'prithvi', 'loan_offer', 'bank_statement','derived']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "update_fl_config",
+          "value": "False"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "trigger_auto_fl"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "trigger_auto_fl_143",
+      "dependsOn": [
+        {
+          "taskKey": "generate_base",
+          "outcome": null
+        }
+      ],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/4._trigger_autoFL_weekly.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "5d76464e-e75a-44b7-b578-9504505709bf",
+        "clusterName": null,
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "fl_version",
+          "value": "177"
+        },
+        {
+          "name": "spade_version",
+          "value": "143"
+        },
+        {
+          "name": "unique_key",
+          "value": "weekly_fl_queries_run_143"
+        },
+        {
+          "name": "batch_dates",
+          "value": "3"
+        },
+        {
+          "name": "sources",
+          "value": "['spade_cds','bank_statement']"
+        },
+        {
+          "name": "batch_size",
+          "value": "100000"
+        },
+        {
+          "name": "update_fl_config",
+          "value": "False"
+        },
+        {
+          "name": "migration_task_name",
+          "value": "trigger_auto_fl_143"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    }
+  ],
+  "createdBy": "ocid1.user.oc1..aaaaaaaabuq4knybnmkmvuktqbwalpracsmc2vrbpbbdnup7z2qlv23ctgbq",
+  "createdByName": "siva.bellamkonda@oracle.com",
+  "maxConcurrentRuns": 8,
+  "gitConfig": {
+    "provider": "GITHUB",
+    "credential": "",
+    "repositoryUrl": "",
+    "branch": ""
+  },
+  "queue": null,
+  "originalAttemptRunId": null,
+  "state": {
+    "status": "SUCCESS",
+    "stateMessage": null,
+    "errorTrace": null,
+    "isUserCanceledOrTimedOut": null
+  },
+  "schedule": {
+    "quartzCronExpression": "0 0 10 * * ?",
+    "timezoneId": "Asia/Kolkata",
+    "pauseStatus": "UNPAUSED"
+  },
+  "clusterSpec": null,
+  "clusterInstance": null,
+  "parameters": null,
+  "unifiedJobAndJobRunParameters": [
+    {
+      "name": "batch_size",
+      "value": "100000"
+    },
+    {
+      "name": "sources",
+      "value": "['spade_cds','bank_statement']"
+    },
+    {
+      "name": "size_manual_override",
+      "value": "False"
+    },
+    {
+      "name": "migration_task_name",
+      "value": "trigger_auto_fl_143"
+    },
+    {
+      "name": "unique_key",
+      "value": "weekly_fl_queries_run_143"
+    },
+    {
+      "name": "fl_version",
+      "value": "177"
+    },
+    {
+      "name": "batch_dates",
+      "value": "3"
+    },
+    {
+      "name": "update_fl_config",
+      "value": "False"
+    },
+    {
+      "name": "spade_version",
+      "value": "143"
+    }
+  ],
+  "repairHistory": null,
+  "systemParameters": {
+    "workspace.id": "e186bf66-f1d4-4f2f-9523-7be9cd714982",
+    "aidp.region": "ap-mumbai-1",
+    "job.start_time.is_weekday": "true",
+    "job.id": "2bb86120-a4e4-459a-8476-209c26506a31",
+    "job.start_time.day": "30",
+    "aidp.id": "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq",
+    "job.start_time.year": "2026",
+    "job.trigger_time.iso_datetime": "2026-07-30T04:30:00.049",
+    "job.trigger_time.minute": "30",
+    "job.start_time.iso_date": "2026-07-30",
+    "job.trigger_time.timestamp_ms": "1785385800049",
+    "job.parameters.sources": "['spade_cds','bank_statement']",
+    "job.trigger_time.month": "7",
+    "job.trigger_type": "SCHEDULED",
+    "job.parameters.migration_task_name": "trigger_auto_fl_143",
+    "job.parameters.spade_version": "143",
+    "job.start_time.month": "7",
+    "job.start_time.minute": "30",
+    "job.name": "ai_tool_FL_Queries_Run",
+    "job.trigger_time.hour": "4",
+    "workspace.url": "e186bf66-f1d4-4f2f-9523-7be9cd714982",
+    "job.trigger_time.day": "30",
+    "job.parameters.batch_size": "100000",
+    "job.parameters.update_fl_config": "False",
+    "job.trigger_time.is_weekday": "true",
+    "job.start_time.hour": "4",
+    "job.parameters.batch_dates": "3",
+    "job.trigger_time.iso_weekday": "4",
+    "job.repair_count": "1",
+    "job.start_time.iso_weekday": "4",
+    "job.trigger_time.second": "0",
+    "job.parameters.unique_key": "weekly_fl_queries_run_143",
+    "job.run_id": "1cf65776-76f4-4510-88a8-02407be17498",
+    "job.parameters.size_manual_override": "False",
+    "job.parameters.fl_version": "177",
+    "job.start_time.second": "0",
+    "job.trigger_time.year": "2026",
+    "job.start_time.iso_datetime": "2026-07-30T04:30:00.049",
+    "job.start_time.timestamp_ms": "1785385800049",
+    "job.trigger_time.iso_date": "2026-07-30",
+    "workspace.name": "aidp-test-workspace"
+  },
+  "startTime": 1785385800049,
+  "endTime": 1785386721981,
+  "setupDuration": null,
+  "executionDuration": 921932,
+  "cleanupDuration": null,
+  "runDuration": null,
+  "timeCreated": null,
+  "timeUpdated": null,
+  "launched": "SCHEDULED",
+  "airflowCellConfig": null,
+  "tenantId": null,
+  "isInternalOrchestration": null,
+  "version": 3,
+  "taskToTaskRunMap": {
+    "get_daily_data": "d96199e4-d6b6-4f4d-a02e-f7cafbfb4025",
+    "optimize_tables": "e17f124f-23ed-4369-a2c1-8bced988c40d",
+    "populate_queries_table": "7abf73c3-b099-4497-bf51-f1f7cff958cb",
+    "weekly_queries_metrics": "22d3173f-95b0-48db-9b42-43880bc414a5",
+    "generate_base": "55f55486-b547-48cd-b20e-2c6df0a321a1",
+    "trigger_auto_fl": "fefd855b-86b4-4737-af22-92e7364ca7e7",
+    "Stop_Queries_Run": "dfc65a45-d797-4214-8bfa-fbb9a8d5ae00",
+    "trigger_auto_fl_143": "60759645-5c4a-4f6e-b29d-005fcca61cac"
+  },
+  "taskRunSummaryMap": {
+    "e17f124f-23ed-4369-a2c1-8bced988c40d": {
+      "key": "e17f124f-23ed-4369-a2c1-8bced988c40d",
+      "name": "optimize_tables_1785385800154_18950538",
+      "taskKey": "optimize_tables",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": 1785386712425,
+      "endTime": 1785386721873,
+      "state": {
+        "status": "SUCCESS",
+        "stateMessage": "Successfully executed notebook: /Workspace/testing/Siva/ai_migration_phase/migrated/ai_tool_FL_Queries_Run/notebooks/testing/Siva/FL_Queries_Run/notebooks/Users/kartikeya.agarwal@navi.com/fl_policy_queries_daily/3._optimize_tables.ipynb",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": "2e7da92a-6894-4b45-ad2a-cba6278a8203",
+      "retryAttempt": null,
+      "downstreamTasks": []
+    },
+    "7abf73c3-b099-4497-bf51-f1f7cff958cb": {
+      "key": "7abf73c3-b099-4497-bf51-f1f7cff958cb",
+      "name": "populate_queries_table_1785385800154_80376323",
+      "taskKey": "populate_queries_table",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because upstream task was excluded",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": [
+        "weekly_queries_metrics"
+      ]
+    },
+    "55f55486-b547-48cd-b20e-2c6df0a321a1": {
+      "key": "55f55486-b547-48cd-b20e-2c6df0a321a1",
+      "name": "generate_base_1785385800154_51633230",
+      "taskKey": "generate_base",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because upstream task was excluded",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": [
+        "trigger_auto_fl",
+        "trigger_auto_fl_143"
+      ]
+    },
+    "dfc65a45-d797-4214-8bfa-fbb9a8d5ae00": {
+      "key": "dfc65a45-d797-4214-8bfa-fbb9a8d5ae00",
+      "name": "Stop_Queries_Run_1785385800153_44686263",
+      "taskKey": "Stop_Queries_Run",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": 1785385800446,
+      "endTime": 1785385800497,
+      "state": {
+        "status": "SUCCESS",
+        "stateMessage": null,
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": [
+        "get_daily_data"
+      ]
+    },
+    "d96199e4-d6b6-4f4d-a02e-f7cafbfb4025": {
+      "key": "d96199e4-d6b6-4f4d-a02e-f7cafbfb4025",
+      "name": "get_daily_data_1785385800154_85957388",
+      "taskKey": "get_daily_data",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because preceding IfElse task Stop_Queries_Run expression evaluated to false",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": [
+        "populate_queries_table"
+      ]
+    },
+    "60759645-5c4a-4f6e-b29d-005fcca61cac": {
+      "key": "60759645-5c4a-4f6e-b29d-005fcca61cac",
+      "name": "trigger_auto_fl_143_1785385800154_57744521",
+      "taskKey": "trigger_auto_fl_143",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because upstream task was excluded",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": []
+    },
+    "22d3173f-95b0-48db-9b42-43880bc414a5": {
+      "key": "22d3173f-95b0-48db-9b42-43880bc414a5",
+      "name": "weekly_queries_metrics_1785385800154_58570628",
+      "taskKey": "weekly_queries_metrics",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because upstream task was excluded",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": [
+        "generate_base"
+      ]
+    },
+    "fefd855b-86b4-4737-af22-92e7364ca7e7": {
+      "key": "fefd855b-86b4-4737-af22-92e7364ca7e7",
+      "name": "trigger_auto_fl_1785385800154_01226574",
+      "taskKey": "trigger_auto_fl",
+      "jobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "1cf65776-76f4-4510-88a8-02407be17498",
+      "clusterValidationStartTime": null,
+      "startTime": null,
+      "endTime": null,
+      "state": {
+        "status": "EXCLUDED",
+        "stateMessage": "Excluded because upstream task was excluded",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": null,
+      "retryAttempt": null,
+      "downstreamTasks": []
+    }
+  },
+  "externalRunId": null,
+  "timeoutSeconds": 36000,
+  "repairedTasks": null,
+  "repairMode": null,
+  "lifecycleStates": [
+    {
+      "startTime": 1785385800120,
+      "endTime": 1785385800240,
+      "status": "PENDING",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    },
+    {
+      "startTime": 1785385800240,
+      "endTime": 1785386721990,
+      "status": "RUNNING",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    },
+    {
+      "startTime": 1785386721990,
+      "endTime": 1785386721990,
+      "status": "SUCCESS",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    }
+  ],
+  "jobTag": null,
+  "delegationToken": null,
+  "dhUserPrincipal": null
+}

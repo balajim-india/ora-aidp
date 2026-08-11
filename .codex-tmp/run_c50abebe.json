@@ -1,0 +1,260 @@
+{
+  "key": "c50abebe-7100-4ebb-919a-8dace78ec204",
+  "name": "clone_Subhadip_Sigmoid_Txn_Budget_Monitoring_1785388920040_98187514",
+  "jobKey": "c5b024e8-0767-47f0-982a-702bf301f3a5",
+  "jobName": "clone_Subhadip_Sigmoid_Txn_Budget_Monitoring",
+  "parentJobRunKey": null,
+  "rootJobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+  "parentTaskRunKey": null,
+  "tasks": [
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "budget_deviation_tracking",
+      "dependsOn": [],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/Sim_Monitoring_budget_tracking.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "96717b50-976d-4f6e-a8b7-846e27b82ec9",
+        "clusterName": "Subhadip_Sigmoid_Monitoring_cluster",
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "migration_task_name",
+          "value": "budget_deviation_tracking"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "combined_view",
+      "dependsOn": [],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/Sim_Monitoring_new_construct.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "96717b50-976d-4f6e-a8b7-846e27b82ec9",
+        "clusterName": "Subhadip_Sigmoid_Monitoring_cluster",
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "migration_task_name",
+          "value": "combined_view"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    },
+    {
+      "type": "NOTEBOOK_TASK",
+      "taskKey": "master",
+      "dependsOn": [],
+      "runIf": "ALL_SUCCESS",
+      "maxRetries": 0,
+      "minRetryIntervalMillis": 20,
+      "isRetryOnTimeout": false,
+      "notebookPath": "/Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/master.ipynb",
+      "source": null,
+      "gitConfig": null,
+      "cluster": {
+        "clusterKey": "96717b50-976d-4f6e-a8b7-846e27b82ec9",
+        "clusterName": "Subhadip_Sigmoid_Monitoring_cluster",
+        "newCluster": null
+      },
+      "parameters": [
+        {
+          "name": "migration_task_name",
+          "value": "master"
+        }
+      ],
+      "timeoutSeconds": 36000,
+      "isStreaming": null
+    }
+  ],
+  "createdBy": "ocid1.user.oc1..aaaaaaaa2wt5ud4m5ngyu4gf4jcfslm6jduscyaij7nqexbmv6u5vy5jkpda",
+  "createdByName": "subhadip.pal@oracle.com",
+  "maxConcurrentRuns": 1,
+  "gitConfig": {
+    "provider": "GITHUB",
+    "credential": "",
+    "repositoryUrl": "",
+    "branch": ""
+  },
+  "queue": null,
+  "originalAttemptRunId": null,
+  "state": {
+    "status": "SUCCESS",
+    "stateMessage": null,
+    "errorTrace": null,
+    "isUserCanceledOrTimedOut": null
+  },
+  "schedule": {
+    "quartzCronExpression": "0 52 10 * * ?",
+    "timezoneId": "Asia/Calcutta",
+    "pauseStatus": "UNPAUSED"
+  },
+  "clusterSpec": null,
+  "clusterInstance": null,
+  "parameters": null,
+  "unifiedJobAndJobRunParameters": [],
+  "repairHistory": null,
+  "systemParameters": {
+    "workspace.id": "e186bf66-f1d4-4f2f-9523-7be9cd714982",
+    "aidp.region": "ap-mumbai-1",
+    "job.start_time.is_weekday": "true",
+    "job.id": "c5b024e8-0767-47f0-982a-702bf301f3a5",
+    "job.start_time.day": "30",
+    "aidp.id": "ocid1.aidataplatform.oc1.ap-mumbai-1.amaaaaaas5b5t6qanr5tfj4wujrbtnrkn2vpynxcx36miewqn46veib5jptq",
+    "job.start_time.year": "2026",
+    "job.trigger_time.iso_datetime": "2026-07-30T05:22:00.04",
+    "job.trigger_time.minute": "22",
+    "job.start_time.iso_date": "2026-07-30",
+    "job.trigger_time.timestamp_ms": "1785388920040",
+    "job.trigger_time.month": "7",
+    "job.trigger_type": "SCHEDULED",
+    "job.start_time.month": "7",
+    "job.start_time.minute": "22",
+    "job.name": "clone_Subhadip_Sigmoid_Txn_Budget_Monitoring",
+    "job.trigger_time.hour": "5",
+    "workspace.url": "e186bf66-f1d4-4f2f-9523-7be9cd714982",
+    "job.trigger_time.day": "30",
+    "job.trigger_time.is_weekday": "true",
+    "job.start_time.hour": "5",
+    "job.trigger_time.iso_weekday": "4",
+    "job.repair_count": "1",
+    "job.start_time.iso_weekday": "4",
+    "job.trigger_time.second": "0",
+    "job.run_id": "c50abebe-7100-4ebb-919a-8dace78ec204",
+    "job.start_time.second": "0",
+    "job.trigger_time.year": "2026",
+    "job.start_time.iso_datetime": "2026-07-30T05:22:00.04",
+    "job.start_time.timestamp_ms": "1785388920040",
+    "job.trigger_time.iso_date": "2026-07-30",
+    "workspace.name": "aidp-test-workspace"
+  },
+  "startTime": 1785388920040,
+  "endTime": 1785390567241,
+  "setupDuration": null,
+  "executionDuration": 1647201,
+  "cleanupDuration": null,
+  "runDuration": null,
+  "timeCreated": null,
+  "timeUpdated": null,
+  "launched": "SCHEDULED",
+  "airflowCellConfig": null,
+  "tenantId": null,
+  "isInternalOrchestration": null,
+  "version": 3,
+  "taskToTaskRunMap": {
+    "combined_view": "89a73828-ab2d-405e-923d-4af634eae004",
+    "budget_deviation_tracking": "bc3ccfb1-b741-4ec1-9412-fc1b0a5201ef",
+    "master": "69116ee7-c4a1-44bf-ba4f-58b24fe08f25"
+  },
+  "taskRunSummaryMap": {
+    "69116ee7-c4a1-44bf-ba4f-58b24fe08f25": {
+      "key": "69116ee7-c4a1-44bf-ba4f-58b24fe08f25",
+      "name": "master_1785388920098_35567837",
+      "taskKey": "master",
+      "jobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "clusterValidationStartTime": null,
+      "startTime": 1785389307841,
+      "endTime": 1785390102178,
+      "state": {
+        "status": "SUCCESS",
+        "stateMessage": "Successfully executed notebook: /Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/master.ipynb",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": "f6808793-3b4a-4b10-9d30-8c4970e2402b",
+      "retryAttempt": null,
+      "downstreamTasks": []
+    },
+    "89a73828-ab2d-405e-923d-4af634eae004": {
+      "key": "89a73828-ab2d-405e-923d-4af634eae004",
+      "name": "combined_view_1785388920098_58145456",
+      "taskKey": "combined_view",
+      "jobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "clusterValidationStartTime": null,
+      "startTime": 1785389307841,
+      "endTime": 1785390563627,
+      "state": {
+        "status": "SUCCESS",
+        "stateMessage": "Successfully executed notebook: /Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/Sim_Monitoring_new_construct.ipynb",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": "8af539b2-702d-48ae-b029-deed5994f76c",
+      "retryAttempt": null,
+      "downstreamTasks": []
+    },
+    "bc3ccfb1-b741-4ec1-9412-fc1b0a5201ef": {
+      "key": "bc3ccfb1-b741-4ec1-9412-fc1b0a5201ef",
+      "name": "budget_deviation_tracking_1785388920097_49314650",
+      "taskKey": "budget_deviation_tracking",
+      "jobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "parentJobRunKey": null,
+      "rootJobRunKey": "c50abebe-7100-4ebb-919a-8dace78ec204",
+      "clusterValidationStartTime": null,
+      "startTime": 1785389308164,
+      "endTime": 1785390567128,
+      "state": {
+        "status": "SUCCESS",
+        "stateMessage": "Successfully executed notebook: /Workspace/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_migrate/Sigmoid_Txn_Budget_Monitoring/notebooks/testing/TEST_SUBHADIP/AI_MIGRATION/migration_folder/dbx_export/notebooks/GIT/Hourly_Monitoring/Sim_Monitoring_budget_tracking.ipynb",
+        "errorTrace": null,
+        "isUserCanceledOrTimedOut": null
+      },
+      "externalId": "379fb0d3-2022-4021-8d1c-9f45529e679c",
+      "retryAttempt": null,
+      "downstreamTasks": []
+    }
+  },
+  "externalRunId": null,
+  "timeoutSeconds": null,
+  "repairedTasks": null,
+  "repairMode": null,
+  "lifecycleStates": [
+    {
+      "startTime": 1785388920076,
+      "endTime": 1785388920171,
+      "status": "PENDING",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    },
+    {
+      "startTime": 1785388920171,
+      "endTime": 1785390567246,
+      "status": "RUNNING",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    },
+    {
+      "startTime": 1785390567247,
+      "endTime": 1785390567247,
+      "status": "SUCCESS",
+      "stateMessage": null,
+      "errorTrace": null,
+      "isUserCanceledOrTimedOut": null
+    }
+  ],
+  "jobTag": null,
+  "delegationToken": null,
+  "dhUserPrincipal": null
+}

@@ -1,0 +1,11 @@
+{
+  "_meta": {
+    "verified": "2026-07-29"
+  },
+  "amd.generic": {
+    "ocpus_valid": [
+      1,
+      2
+    ]
+  }
+}

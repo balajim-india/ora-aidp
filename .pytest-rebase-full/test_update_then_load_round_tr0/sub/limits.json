@@ -1,0 +1,12 @@
+{
+  "amd.generic": {
+    "memory_by_ocpu": {
+      "2": [
+        32
+      ]
+    },
+    "ocpus_valid": [
+      2
+    ]
+  }
+}

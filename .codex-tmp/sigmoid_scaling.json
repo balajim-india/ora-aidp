@@ -1,0 +1,118 @@
+[
+  {
+    "time": 1785389263306,
+    "message": "Starting ClusterDriverDaemon...."
+  },
+  {
+    "time": 1785389272004,
+    "message": "Starting ClusterDriverDaemon\nData Flow Cluster"
+  },
+  {
+    "time": 1785389272648,
+    "message": "Starting compute cluster driver."
+  },
+  {
+    "time": 1785389275867,
+    "message": "Going to request 25 executors from Kubernetes for ResourceProfile Id: 0, target: 25, known: 0, sharedSlotFromPendingPods: 25."
+  },
+  {
+    "time": 1785389321130,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.204.97:55422) with ID 6,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389321675,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.174.25:43188) with ID 17,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389321677,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.121.252:43412) with ID 19,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389322309,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.221.119:48414) with ID 16,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389322693,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.151.88:42316) with ID 12,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389322711,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.146.154:57570) with ID 15,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389322724,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.15.198:49760) with ID 14,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389323304,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.132.150:48172) with ID 20,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389323603,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.131.119:53100) with ID 5,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389323609,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.145.125:33530) with ID 1,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389323932,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.134.210:33022) with ID 9,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324287,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.179.190:60458) with ID 4,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324287,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.108.2:57748) with ID 3,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324328,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.184.147:38114) with ID 18,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324423,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.195.161:44980) with ID 11,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324735,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.151.73:41878) with ID 10,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389324783,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.123.187:41722) with ID 25,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389325451,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.181.125:36886) with ID 24,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389325593,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.198.233:48858) with ID 23,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389326264,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.194.196:35068) with ID 2,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389326611,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.237.91:36120) with ID 8,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389327207,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.192.205:36360) with ID 21,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389327394,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.113.9:53314) with ID 13,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389329354,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.152.184:49640) with ID 7,  ResourceProfileId 0"
+  },
+  {
+    "time": 1785389332072,
+    "message": "Registered executor NettyRpcEndpointRef(spark-client://Executor) (10.111.108.173:40618) with ID 22,  ResourceProfileId 0"
+  }
+]

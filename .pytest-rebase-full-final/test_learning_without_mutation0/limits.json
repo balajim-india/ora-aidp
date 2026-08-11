@@ -1,0 +1,17 @@
+{
+  "_meta": {
+    "verification": {
+      "gpu.a10": {
+        "date": "2026-07-31",
+        "source": "self-heal",
+        "status": "partial"
+      }
+    }
+  },
+  "gpu.a10": {
+    "ocpus_valid": [
+      15,
+      30
+    ]
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "sourceApi": "CLUSTER_API",
+  "key": "5d76464e-e75a-44b7-b578-9504505709bf",
+  "displayName": "ai_tool_FL_queries_db",
+  "description": "Exported from DBX cluster: FL_queries_db",
+  "type": "USER",
+  "timeCreated": "2026-07-24T02:00:31.052Z",
+  "timeUpdated": "2026-07-30T05:02:14.837Z",
+  "state": "STOPPED",
+  "stateDetails": "Successfully stopped compute cluster",
+  "nodeType": null,
+  "driverConfig": {
+    "driverNodeType": null,
+    "driverShape": "amd.generic",
+    "driverShapeConfig": {
+      "ocpus": 2,
+      "gpus": 0,
+      "memoryInGBs": 32
+    }
+  },
+  "activeClusterResources": {
+    "activeExecutorCount": 0.0,
+    "activeCores": 0.0,
+    "activeGpuCores": 0.0,
+    "activeMemoryInGBs": 0.0,
+    "activeGpuMemoryInGBs": 0.0
+  },
+  "createdBy": "ocid1.user.oc1..aaaaaaaa2nyinzsjmdnhuufjrfujm6eoiizkqrvrhuoahbjfw3juqj7siarq",
+  "createdByName": "nishant.p@oracle.com",
+  "updatedBy": null,
+  "updatedByName": null,
+  "stoppedBy": "SYSTEM",
+  "stoppedByName": "SYSTEM",
+  "workerConfig": {
+    "workerShape": "amd.generic",
+    "workerShapeConfig": {
+      "ocpus": 2,
+      "gpus": 0,
+      "memoryInGBs": 16
+    },
+    "minWorkerCount": 1,
+    "maxWorkerCount": 40
+  },
+  "clusterRuntimeConfig": {
+    "type": "SPARK",
+    "initScripts": [],
+    "sparkVersion": "3.5.0",
+    "sparkAdvancedConfigurations": {
+      "spark.sql.execution.arrow.pyspark.enabled": "true",
+      "spark.executor.memoryOverheadFactor": "0.2",
+      "spark.kryoserializer.buffer.max": "512m",
+      "spark.sql.adaptive.advisoryPartitionSizeInBytes": "64m",
+      "spark.hadoop.fs.oci.io.read.ahead.blocksize": "33554432",
+      "spark.hadoop.fs.oci.io.read.ahead.numthreads": "48",
+      "spark.sql.files.maxPartitionBytes": "512m",
+      "spark.hadoop.fs.oci.client.jersey.default.connector.enabled": "true",
+      "spark.sql.manifest.file.commit.protocol.enabled": "true",
+      "spark.sql.shuffle.partitions": "2048",
+      "spark.hadoop.fs.oci.io.read.ahead": "true",
+      "spark.hadoop.fs.oci.caching.object.parquet.enabled": "true",
+      "spark.driver.memoryOverheadFactor": "0.2",
+      "spark.hadoop.fs.oci.io.read.ahead.blockcount": "16",
+      "spark.sql.execution.arrow.maxRecordsPerBatch": "50000",
+      "spark.sql.autoBroadcastJoinThreshold": "200m",
+      "spark.sql.adaptive.coalescePartitions.minPartitionSize": "8m",
+      "spark.serializer": "org.apache.spark.serializer.KryoSerializer",
+      "spark.sql.execution.arrow.pyspark.fallback.enabled": "true",
+      "spark.hadoop.fs.oci.caching.object.metadata.enabled": "true",
+      "spark.sql.parquet.enableVectorizedReader": "true"
+    },
+    "sparkEnvVariables": {}
+  },
+  "loggingConfig": null,
+  "autoTerminationMinutes": 15,
+  "attachedNotebooks": [],
+  "attachedSessions": [],
+  "attachedAgentFlowCount": null,
+  "jdbcEndpointUrl": "jdbc:spark://gateway.aidp.ap-mumbai-1.oci.oraclecloud.com/default;SparkServerType=AIDP;httpPath=cliservice/5d76464e-e75a-44b7-b578-9504505709bf",
+  "logId": "ocid1.log.oc1.ap-mumbai-1.amaaaaaas5b5t6qa6e5ot6r3ff3hv6k7z6eteb7dsaima5w66chcpyd5ne2q",
+  "logGroupId": "ocid1.loggroup.oc1.ap-mumbai-1.amaaaaaas5b5t6qadlehs7xd7ljughsjo4fix4plyro3oullpebm5xvrdunq",
+  "subscription": null
+}
