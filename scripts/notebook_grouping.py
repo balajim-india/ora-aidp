@@ -37,7 +37,7 @@ def _is_side_effecting(plan: dict[str, Any], source: str = "") -> bool:
     lowered = source.lower()
     return any(token in lowered for token in (
         ".write.", ".save(", ".saveastable(", "insert into", "merge into",
-        "delete from", "update ", "notebook.run(", "notebook.exit(",
+        ".writestream", "delete from", "update ", "notebook.run(", "notebook.exit(",
         "chat_postmessage", "requests.post(",
     ))
 

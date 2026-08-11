@@ -29,6 +29,16 @@ def test_write_and_magic_cells_are_group_boundaries():
     assert [group["cells"] for group in groups] == [[0]]
 
 
+def test_streaming_write_cell_is_a_group_boundary():
+    cells = [
+        _cell("prepared = spark.read.json('oci://source')\n"),
+        _cell("prepared.writeStream.format('delta').toTable('catalog.events')\n"),
+        _cell("after_stream = spark.table('catalog.events')\n"),
+    ]
+    groups = build_groups(cells, [{"action": "execute"}] * len(cells))
+    assert [group["cells"] for group in groups] == [[0], [2]]
+
+
 def test_metadata_does_not_change_cell_order_or_cell_count():
     notebook = {"cells": [_cell("x = 1\n"), _cell("# heading\n", "markdown")]}
     groups = build_groups(notebook["cells"], [{"action": "execute"}, {"action": "skip_markdown"}])
